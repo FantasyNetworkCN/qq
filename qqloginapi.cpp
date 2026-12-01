@@ -1,0 +1,267 @@
+#include "qqloginapi.h"
+
+#include <node.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <json-c/json.h>
+#include <thread>
+#include <unistd.h>
+
+extern "C" void qq_magic_napi_register(napi_module *module)
+{
+    napi_module_register(module);
+}
+
+extern "C" int node_environment_stopping_shim(void *isolate)
+    __asm__("_ZN4node21IsEnvironmentStoppingEPN2v87IsolateE");
+
+extern "C" int node_environment_stopping_shim(void *isolate)
+{
+    (void)isolate;
+    return 0;
+}
+
+namespace {
+constexpr auto kBootstrap = R"JS(
+const fs=require("fs"),readline=require("readline");
+const outFd=+process.env.QQ_LOGIN_EVENT_FD,inFd=+process.env.QQ_LOGIN_COMMAND_FD;
+const emit=(type,p={})=>fs.writeSync(outFd,JSON.stringify({type,...p})+"\n");
+let s;
+try{
+ const w=require(process.env.QQ_WRAPPER_NODE);s=w.NodeIKernelLoginService.get();
+ s.initConfig({machineId:"qq-desktop-"+process.pid,platVer:"linux",clientVer:"3.2.35-54395",hostName:"linux",externalVersion:"3.2.35"});
+ s.addKernelLoginListener({
+  onQRCodeGetPicture:i=>{const u=i?.pngBase64QrcodeData||"",m="base64,";const p=u.indexOf(m);emit("qr",{url:i?.qrcodeUrl||"",png:p>=0?u.slice(p+m.length):u})},
+  onQRCodeLoginPollingStarted:()=>{},
+  onQRCodeSessionUserScaned:()=>emit("scanned"),
+  onUserLoggedIn:(...a)=>emit("logged_in",{data:JSON.stringify(a,(k,v)=>typeof v==="bigint"?v.toString():Buffer.isBuffer(v)?{buffer:v.length}:v)}),
+  onQRCodeSessionFailed:(...a)=>emit("qr_failed"),onQRCodeSessionQuickLoginFailed:()=>emit("login_failed"),
+  onLoginFailed:()=>emit("login_failed"),onPasswordLoginFailed:()=>emit("login_failed"),
+  onChange:()=>{},onDelete:()=>{},onLoginDisConnected:()=>{},onLoginConnecting:()=>{},
+  onLoginState:()=>{},onUnusualDeviceVerifyState:()=>{},onUnusualDeviceVerifyResult:()=>{},
+  onQQLoginNumLimited:()=>{},onLogoutSucceed:()=>{},onLogoutFailed:()=>{}
+ });emit("ready");s.getQRCodePicture();
+}catch(e){emit("fatal",{message:String(e.message||e)})}
+const input=readline.createInterface({input:fs.createReadStream(null,{fd:inFd}),crlfDelay:Infinity});
+input.on("line",line=>{try{const c=JSON.parse(line);if(c.type==="get_qr"){s.abortPolling();emit("qr_requested",{ok:!!s.getQRCodePicture()})}else if(c.type==="cancel"){s.abortPolling();emit("cancelled")}}catch(e){emit("fatal",{message:String(e.message||e)})}});
+input.on("line",line=>{if(line.includes('"shutdown"')){try{s.abortPolling()}catch{};try{s.destroy()}catch{};process.exit(0)}});
+input.on("close",()=>{try{s.abortPolling()}catch{};try{s.destroy()}catch{}});
+)JS";
+
+void writeAll(int fd, const std::string &text)
+{
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const ssize_t count = ::write(fd, text.data() + offset, text.size() - offset);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return;
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+}
+
+std::vector<std::uint8_t> decodeBase64(const std::string &input)
+{
+    static constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    int table[256];
+    std::fill(std::begin(table), std::end(table), -1);
+    for (int i = 0; i < 64; ++i) {
+        table[static_cast<unsigned char>(alphabet[i])] = i;
+    }
+
+    std::vector<std::uint8_t> result;
+    result.reserve(input.size() * 3 / 4);
+    int value = 0;
+    int bits = -8;
+    for (const unsigned char character : input) {
+        if (character == '=') {
+            break;
+        }
+        if (table[character] < 0) {
+            continue;
+        }
+        value = (value << 6) | table[character];
+        bits += 6;
+        if (bits >= 0) {
+            result.push_back(static_cast<std::uint8_t>((value >> bits) & 0xff));
+            bits -= 8;
+        }
+    }
+    return result;
+}
+} // namespace
+
+QqLoginApi::QqLoginApi() = default;
+
+QqLoginApi::~QqLoginApi()
+{
+    if (commandWriteFd_ >= 0) {
+        ::close(commandWriteFd_);
+    }
+}
+
+bool QqLoginApi::start()
+{
+    const char *configured = std::getenv("QQ_WRAPPER_NODE");
+    std::string wrapper = configured ? configured : "/opt/QQ/resources/app/wrapper.node";
+    if (::access(wrapper.c_str(), R_OK) != 0) {
+        fail("未找到 QQ 客户端 wrapper.node");
+        return false;
+    }
+
+    int commands[2];
+    int events[2];
+    if (::pipe2(commands, O_CLOEXEC) != 0 || ::pipe2(events, O_CLOEXEC) != 0) {
+        fail("无法创建进程内通信通道");
+        return false;
+    }
+    commandWriteFd_ = commands[1];
+    eventReadFd_ = events[0];
+    ::fcntl(eventReadFd_, F_SETFL, ::fcntl(eventReadFd_, F_GETFL, 0) | O_NONBLOCK);
+
+    ::dlopen("libgnutls.so.30", RTLD_NOW | RTLD_GLOBAL);
+    ::setenv("QQ_WRAPPER_NODE", wrapper.c_str(), 1);
+    ::setenv("QQ_LOGIN_COMMAND_FD", std::to_string(commands[0]).c_str(), 1);
+    ::setenv("QQ_LOGIN_EVENT_FD", std::to_string(events[1]).c_str(), 1);
+
+    setState(State::Starting, "正在启动 QQ 客户端登录服务…");
+    return true;
+}
+
+int QqLoginApi::runNodeMain()
+{
+    std::string code(kBootstrap);
+    std::string name("qq");
+    std::string eval("-e");
+    char *argv[] = {name.data(), eval.data(), code.data()};
+    return node::Start(3, argv);
+}
+
+void QqLoginApi::refresh()
+{
+    if (!ready_) {
+        qrPending_ = true;
+        return;
+    }
+    cancelled_ = false;
+    send(R"({"type":"get_qr"})");
+}
+
+void QqLoginApi::cancel()
+{
+    cancelled_ = true;
+    send(R"({"type":"cancel"})");
+    setState(State::Cancelled, "已取消登录");
+}
+
+void QqLoginApi::shutdown()
+{
+    send(R"({"type":"shutdown"})");
+}
+
+int QqLoginApi::eventFd() const
+{
+    return eventReadFd_;
+}
+
+void QqLoginApi::readEvents()
+{
+    char buffer[8192];
+    for (;;) {
+        const ssize_t count = ::read(eventReadFd_, buffer, sizeof(buffer));
+        if (count > 0) {
+            inputBuffer_.append(buffer, static_cast<std::size_t>(count));
+            continue;
+        }
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+
+    std::size_t newline;
+    while ((newline = inputBuffer_.find('\n')) != std::string::npos) {
+        const std::string line = inputBuffer_.substr(0, newline);
+        inputBuffer_.erase(0, newline + 1);
+        if (line.empty() || line.front() != '{') {
+            continue;
+        }
+
+        json_object *root = json_tokener_parse(line.c_str());
+        if (!root) {
+            continue;
+        }
+        json_object *type = nullptr;
+        if (json_object_object_get_ex(root, "type", &type) && type) {
+            const std::string kind(json_object_get_string(type));
+            if (kind == "ready") {
+                ready_ = true;
+                setState(State::Starting, "QQ 客户端登录服务已连接");
+                if (qrPending_) {
+                    refresh();
+                }
+            } else if (kind == "qr") {
+                json_object *png = nullptr;
+                json_object *url = nullptr;
+                json_object_object_get_ex(root, "png", &png);
+                json_object_object_get_ex(root, "url", &url);
+                if (png) {
+                    auto bytes = decodeBase64(json_object_get_string(png));
+                    if (bytes.size() > 8 && bytes[0] == 0x89 && bytes[1] == 'P') {
+                        setState(State::WaitingForScan, "请使用手机 QQ 扫描客户端二维码");
+                        if (onQrCode) {
+                            onQrCode(std::move(bytes),
+                                     url ? json_object_get_string(url) : "");
+                        }
+                    }
+                }
+            } else if (kind == "scanned") {
+                setState(State::WaitingForConfirm, "已扫描，请在手机上确认登录");
+            } else if (kind == "logged_in") {
+                json_object *data = nullptr;
+                json_object_object_get_ex(root, "data", &data);
+                setState(State::Succeeded, "QQ 客户端登录成功");
+                if (onLogin) {
+                    onLogin(data ? json_object_get_string(data) : "{}");
+                }
+            } else if (kind == "cancelled") {
+                setState(State::Cancelled, "已取消登录");
+            } else if (kind == "fatal" || kind == "login_failed") {
+                json_object *message = nullptr;
+                json_object_object_get_ex(root, "message", &message);
+                fail(message ? json_object_get_string(message) : "QQ 客户端登录失败");
+            } else if (kind == "qr_failed" && !cancelled_) {
+                fail("二维码登录会话已结束");
+            }
+        }
+        json_object_put(root);
+    }
+}
+
+void QqLoginApi::send(const std::string &json)
+{
+    if (commandWriteFd_ >= 0) {
+        writeAll(commandWriteFd_, json + "\n");
+    }
+}
+
+void QqLoginApi::setState(State state, const std::string &message)
+{
+    state_ = state;
+    if (onState) {
+        onState(state, message);
+    }
+}
+
+void QqLoginApi::fail(const std::string &message)
+{
+    setState(State::Failed, message);
+}
