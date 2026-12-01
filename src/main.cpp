@@ -9,6 +9,7 @@
 #include "ui/image_picker.h"
 #include "ui/photo_viewer.h"
 #include "ui/video_player.h"
+#include "ui/voice_audio.h"
 #include "ui/x11composer.h"
 
 #include <X11/Xlib.h>
@@ -63,6 +64,9 @@ constexpr int kFileCardWidth = 340;
 constexpr int kFileCardHeight = 78;
 constexpr int kForwardCardWidth = 320;
 constexpr int kForwardCardHeight = 84;
+constexpr int kVoiceCardHeight = 46;
+constexpr int kVoiceCardMinWidth = 150;
+constexpr int kVoiceCardMaxWidth = 340;
 // Leave room under the application's 100 MiB budget for image caches and I/O.
 constexpr std::size_t kMessageCacheBytes = 48 * 1024 * 1024;
 
@@ -188,6 +192,7 @@ struct ChatItem
         std::uint64_t messageId = 0;
         std::uint64_t random = 0;
         std::uint64_t clientSequence = 0;
+        std::uint32_t voiceDuration = 0;
         std::uint64_t uiId = 0;
         bool recalled = false;
         bool recalling = false;
@@ -259,6 +264,15 @@ struct App
     };
     std::vector<PhotoCard> photoCards;
     qq::ui::PhotoClick photoClick;
+    struct VoiceCard
+    {
+        qq::ui::ComposerBox bounds;
+        std::uint64_t id = 0;
+        std::uint64_t mediaId = 0;
+        std::string url;
+        std::uint32_t duration = 0;
+    };
+    std::vector<VoiceCard> voiceCards;
     struct FileCard
     {
         qq::ui::ComposerBox bounds;
@@ -293,6 +307,9 @@ struct App
     };
     std::unordered_map<std::uint64_t, FileState> fileStates;
     qq::ui::FileDownloader fileDownloader;
+    qq::ui::VoiceAudio voiceAudio;
+    std::unique_ptr<qq::ui::VideoPlayer> voicePlayer;
+    std::uint64_t activeVoiceId = 0;
     struct ForwardViewer
     {
         bool open = false;
@@ -325,12 +342,14 @@ struct App
             std::string fileHash;
             std::string fileMd5;
             bool animated = false;
+            std::uint32_t voiceDuration = 0;
             std::string forwardResId;
             std::vector<qq::FaceSpan> faces;
         };
         std::vector<Item> items;
         std::vector<PhotoCard> photoCards;
         std::vector<FileCard> fileCards;
+        std::vector<VoiceCard> voiceCards;
         struct NestedCard
         {
             qq::ui::ComposerBox bounds;
@@ -486,6 +505,11 @@ struct App
     int bufferHeight = 0;
     QqLoginApi api;
 };
+
+std::uint64_t messageVoiceId(const ChatItem::Message &message);
+std::uint64_t forwardedVoiceId(std::uint64_t mediaId);
+int voiceCardWidth(std::uint32_t duration);
+void toggleVoice(App &app, const App::VoiceCard &card);
 
 int visibleChatRows(const App &app)
 {
@@ -662,7 +686,8 @@ void startReply(App &app, const ChatItem::Message &source)
     app.pendingReply.quote.messageId = source.messageId;
     app.pendingReply.quote.senderUid = source.fromUid;
     app.pendingReply.quote.text = source.text.empty()
-        ? (source.mediaKind == MediaKind::Image ? "[图片]"
+        ? (source.mediaKind == MediaKind::Voice ? "[语音]"
+           : source.mediaKind == MediaKind::Image ? "[图片]"
            : source.mediaKind == MediaKind::Video ? "[视频]"
            : source.mediaKind == MediaKind::File ? "[文件]" : "[消息]")
         : source.text;
@@ -1788,6 +1813,7 @@ void drawForwardWindow(App &app, App::ForwardViewer &viewer)
     XftDrawChange(app.textDraw, app.canvas);
     viewer.photoCards.clear();
     viewer.fileCards.clear();
+    viewer.voiceCards.clear();
     viewer.nestedCards.clear();
 
     XSetForeground(app.display, app.gc, rgb(kSurface));
@@ -1834,10 +1860,13 @@ void drawForwardWindow(App &app, App::ForwardViewer &viewer)
         for (const auto &item : viewer.items) {
             const bool media = item.kind == MediaKind::Image
                 || item.kind == MediaKind::Video;
+            const bool voice = item.kind == MediaKind::Voice;
             const bool nested = !item.forwardResId.empty();
             int rowHeight = 42;
             if (media) {
                 rowHeight += 174;
+            } else if (voice) {
+                rowHeight += 72;
             } else if (item.kind == MediaKind::File) {
                 rowHeight += 92;
             } else if (nested) {
@@ -1859,9 +1888,11 @@ void drawForwardWindow(App &app, App::ForwardViewer &viewer)
         for (const auto &item : viewer.items) {
             const bool media = item.kind == MediaKind::Image
                 || item.kind == MediaKind::Video;
+            const bool voice = item.kind == MediaKind::Voice;
             const bool nested = !item.forwardResId.empty();
             int rowHeight = 42;
             if (media) rowHeight += 174;
+            else if (voice) rowHeight += 72;
             else if (item.kind == MediaKind::File) rowHeight += 92;
             else if (nested) rowHeight += 92;
             else {
@@ -1994,6 +2025,72 @@ void drawForwardWindow(App &app, App::ForwardViewer &viewer)
                         item.fileName, item.fileId, item.fileUuid,
                         item.fileHash, item.fileMd5, item.fileSize,
                         0, 0});
+                } else if (voice) {
+                    const int cardWidth =
+                        std::min(300, viewer.width - 100);
+                    const qq::ui::ComposerBox card{
+                        68, y + 40, cardWidth, 42};
+                    fillRoundedRect(app, card.x, card.y, card.width,
+                                    card.height, 12,
+                                    kSurfaceContainerHighest);
+                    const auto voiceId = forwardedVoiceId(item.mediaId);
+                    const auto snapshot = app.voiceAudio.snapshot(voiceId);
+                    const bool active = app.activeVoiceId == voiceId;
+                    const bool playing = active && app.voicePlayer
+                        && !app.voicePlayer->failed()
+                        && !app.voicePlayer->ended()
+                        && !app.voicePlayer->paused();
+                    const int controlX = card.x + 22;
+                    const int controlY = card.y + card.height / 2;
+                    fillCircle(app, controlX, controlY, 13, kPrimary);
+                    XSetForeground(app.display, app.gc, kOnPrimary);
+                    if (playing) {
+                        XFillRectangle(app.display, app.canvas, app.gc,
+                                       controlX - 5, controlY - 6, 3, 12);
+                        XFillRectangle(app.display, app.canvas, app.gc,
+                                       controlX + 2, controlY - 6, 3, 12);
+                    } else {
+                        XPoint play[] = {
+                            {static_cast<short>(controlX - 4),
+                             static_cast<short>(controlY - 7)},
+                            {static_cast<short>(controlX - 4),
+                             static_cast<short>(controlY + 7)},
+                            {static_cast<short>(controlX + 7),
+                             static_cast<short>(controlY)},
+                        };
+                        XFillPolygon(app.display, app.canvas, app.gc,
+                                     play, 3, Convex, CoordModeOrigin);
+                    }
+                    for (int index = 0; index < 10; ++index) {
+                        static constexpr std::array<int, 10> wave{
+                            7, 14, 9, 18, 11, 16, 8, 13, 6, 10};
+                        fillRoundedRect(
+                            app, card.x + 46 + index * 9,
+                            controlY - wave[index] / 2, 2,
+                            wave[index], 1, kOnSurfaceVariant);
+                    }
+                    std::uint32_t duration = item.voiceDuration;
+                    if (snapshot && snapshot->duration != 0) {
+                        duration = snapshot->duration;
+                    }
+                    std::string detail = duration == 0
+                        ? "语音" : std::to_string(duration) + "\"";
+                    if (snapshot) {
+                        if (snapshot->state
+                            == qq::ui::VoiceAudio::State::Loading) {
+                            detail = "加载中…";
+                        } else if (snapshot->state
+                                   == qq::ui::VoiceAudio::State::Failed) {
+                            detail = "失败 · 重试";
+                        }
+                    }
+                    drawText(app, app.bodyFont, app.mutedColor,
+                             card.x + card.width - 12
+                                 - textWidth(app, app.bodyFont, detail),
+                             card.y + 26, detail);
+                    viewer.voiceCards.push_back({
+                        card, voiceId, item.mediaId, item.mediaUrl,
+                        item.voiceDuration});
                 } else if (nested) {
                     const int cardWidth =
                         std::min(390, viewer.width - 100);
@@ -2294,6 +2391,7 @@ void renderMain(App &app)
     app.photoCards.clear();
     app.fileCards.clear();
     app.forwardCards.clear();
+    app.voiceCards.clear();
     app.messageHits.clear();
     app.replyHits.clear();
     app.messageTextLayouts.clear();
@@ -2469,6 +2567,7 @@ void renderMain(App &app)
                 MediaImage *media = nullptr;
                 bool photo = false;
                 bool file = false;
+                bool voice = false;
                 bool forward = false;
                 bool recalled = false;
                 std::vector<MessageLine> lines;
@@ -2504,6 +2603,7 @@ void renderMain(App &app)
                 bubble.photo = iterator->mediaKind == MediaKind::Image
                     || iterator->mediaKind == MediaKind::Video;
                 bubble.file = iterator->mediaKind == MediaKind::File;
+                bubble.voice = iterator->mediaKind == MediaKind::Voice;
                 bubble.forward = !iterator->forwardResId.empty();
                 bubble.recalled = iterator->recalled;
                 bubble.media = app.thumbnails.get(iterator->mediaId);
@@ -2517,7 +2617,8 @@ void renderMain(App &app)
                 bubble.mediaGridHeight = bubble.mediaRows * bubble.mediaTile
                     + std::max(0, bubble.mediaRows - 1) * 6;
                 const bool visual =
-                    bubble.photo || bubble.media || bubble.file || bubble.forward;
+                    bubble.photo || bubble.media || bubble.file
+                    || bubble.voice || bubble.forward;
                 if (!bubble.forward && !iterator->text.empty()
                     && (!visual || !iterator->mediaOnly)) {
                     bubble.lines = wrapMessageText(app, *iterator, wrapWidth);
@@ -2548,6 +2649,8 @@ void renderMain(App &app)
                             + std::max(0, bubble.mediaColumns - 1) * 6
                         : bubble.media ? bubble.media->width
                         : bubble.file ? kFileCardWidth
+                        : bubble.voice
+                            ? voiceCardWidth(iterator->voiceDuration)
                         : bubble.forward ? kForwardCardWidth : 0;
                 if (iterator->reply) {
                     const auto &quote = *iterator->reply;
@@ -2567,6 +2670,7 @@ void renderMain(App &app)
                     (bubble.photo ? bubble.mediaGridHeight
                                   : bubble.media ? bubble.media->height
                                   : bubble.file ? kFileCardHeight
+                                  : bubble.voice ? kVoiceCardHeight
                                   : bubble.forward ? kForwardCardHeight : 0)
                     + (visual ? 20 : 0);
                 bubble.statusHeight =
@@ -2867,6 +2971,109 @@ void renderMain(App &app)
                             message.fileHash, message.fileMd5, message.fileSize,
                             selected->uin, selected->type});
                     }
+                } else if (bubble.voice) {
+                    const int cardX = bubbleX + 10;
+                    const int cardY = contentY + 10;
+                    const int cardWidth = bubble.width - 20;
+                    const int cardHeight = kVoiceCardHeight - 6;
+                    if (std::getenv("QQ_MEDIA_DEBUG")) {
+                        std::fprintf(
+                            stderr,
+                            "draw-voice ui=%llu x=%d y=%d w=%d h=%d "
+                            "duration=%u url=%d\n",
+                            static_cast<unsigned long long>(message.uiId),
+                            cardX, cardY, cardWidth, cardHeight,
+                            message.voiceDuration,
+                            message.mediaUrl.empty() ? 0 : 1);
+                    }
+                    fillRoundedRect(
+                        app, cardX, cardY, cardWidth, cardHeight, 12,
+                        incoming ? kSurfaceContainerHighest : 0x0b5d91);
+
+                    const auto snapshot =
+                        app.voiceAudio.snapshot(messageVoiceId(message));
+                    const bool active =
+                        app.activeVoiceId == messageVoiceId(message);
+                    const bool playing = active && app.voicePlayer
+                        && !app.voicePlayer->failed()
+                        && !app.voicePlayer->ended()
+                        && !app.voicePlayer->paused();
+                    const int controlX = cardX + 24;
+                    const int controlY = cardY + cardHeight / 2;
+                    fillCircle(
+                        app, controlX, controlY, 14,
+                        incoming ? kPrimary : kOnPrimary);
+                    XSetForeground(
+                        app.display, app.gc,
+                        incoming ? kOnPrimary : kPrimary);
+                    if (playing) {
+                        XFillRectangle(
+                            app.display, app.canvas, app.gc,
+                            controlX - 5, controlY - 6, 3, 12);
+                        XFillRectangle(
+                            app.display, app.canvas, app.gc,
+                            controlX + 2, controlY - 6, 3, 12);
+                    } else {
+                        XPoint play[] = {
+                            {static_cast<short>(controlX - 4),
+                             static_cast<short>(controlY - 7)},
+                            {static_cast<short>(controlX - 4),
+                             static_cast<short>(controlY + 7)},
+                            {static_cast<short>(controlX + 7),
+                             static_cast<short>(controlY)},
+                        };
+                        XFillPolygon(app.display, app.canvas, app.gc,
+                                     play, 3, Convex, CoordModeOrigin);
+                    }
+
+                    static constexpr std::array<int, 12> wave{
+                        6, 12, 18, 10, 16, 8, 14, 20, 9, 15, 7, 12};
+                    const int waveLeft = cardX + 48;
+                    const int waveWidth =
+                        std::max(24, cardWidth - 118);
+                    const int spacing = std::max(4, waveWidth / 12);
+                    XSetForeground(
+                        app.display, app.gc,
+                        incoming ? kOnSurfaceVariant : kOnPrimaryContainer);
+                    for (int index = 0; index < 12; ++index) {
+                        const int height = wave[index];
+                        const int x = waveLeft + index * spacing;
+                        fillRoundedRect(
+                            app, x, controlY - height / 2, 2,
+                            height, 1,
+                            incoming ? kOnSurfaceVariant
+                                     : kOnPrimaryContainer);
+                    }
+
+                    std::uint32_t duration = message.voiceDuration;
+                    if (snapshot && snapshot->duration != 0) {
+                        duration = snapshot->duration;
+                    }
+                    std::string detail = duration == 0
+                        ? "语音" : std::to_string(duration) + "\"";
+                    if (snapshot) {
+                        if (snapshot->state
+                            == qq::ui::VoiceAudio::State::Loading) {
+                            detail = "加载中…";
+                        } else if (snapshot->state
+                                   == qq::ui::VoiceAudio::State::Failed) {
+                            detail = "失败 · 重试";
+                        }
+                    } else if (active) {
+                        detail = "加载中…";
+                    }
+                    drawText(
+                        app, app.bodyFont,
+                        incoming ? app.mutedColor
+                                 : app.onPrimaryContainerColor,
+                        cardX + cardWidth - 12
+                            - textWidth(app, app.bodyFont, detail),
+                        cardY + 27, detail);
+                    app.voiceCards.push_back({
+                        {cardX, cardY, cardWidth,
+                         std::min(cardHeight, messageBottom - cardY)},
+                        messageVoiceId(message), message.mediaId,
+                        message.mediaUrl, message.voiceDuration});
                 }
                 if (bubble.photo) {
                     if (bubble.mediaCount > 1) {
@@ -3002,6 +3209,7 @@ void renderMain(App &app)
                 int textY = contentY + (bubble.photo ? bubble.mediaGridHeight + 38
                                        : bubble.media ? bubble.media->height + 38
                                        : bubble.file ? kFileCardHeight + 38
+                                       : bubble.voice ? kVoiceCardHeight + 38
                                        : bubble.forward ? kForwardCardHeight + 38
                                        : 25);
                 std::size_t layoutIndex =
@@ -3883,6 +4091,12 @@ bool handleForwardWindowEvent(App &app, const XEvent &event)
         closeForwardWindow(app, viewer.id);
         return true;
     }
+    for (const auto &voice : viewer.voiceCards) {
+        if (!voice.bounds.contains(mouse.x, mouse.y)) continue;
+        toggleVoice(app, voice);
+        drawForwardWindow(app, viewer);
+        return true;
+    }
     for (const auto &file : viewer.fileCards) {
         if (!file.bounds.contains(mouse.x, mouse.y)) continue;
         startFileDownload(app, file);
@@ -4017,7 +4231,8 @@ bool handleMessageMenuClick(App &app, const XButtonEvent &mouse)
             std::string text = hasTextSelection(app)
                 ? selectedMessageText(app) : message->text;
             if (text.empty()) {
-                text = message->mediaKind == MediaKind::Image ? "[图片]"
+                text = message->mediaKind == MediaKind::Voice ? "[语音]"
+                    : message->mediaKind == MediaKind::Image ? "[图片]"
                     : message->mediaKind == MediaKind::Video ? "[视频]"
                     : message->mediaKind == MediaKind::File
                         ? "[文件] " + message->fileName
@@ -4079,6 +4294,65 @@ bool handleReplyClick(App &app, const XButtonEvent &mouse)
     return false;
 }
 
+std::uint64_t messageVoiceId(const ChatItem::Message &message)
+{
+    return (1ULL << 63) | message.uiId;
+}
+
+std::uint64_t forwardedVoiceId(std::uint64_t mediaId)
+{
+    return (1ULL << 62) | mediaId;
+}
+
+int voiceCardWidth(std::uint32_t duration)
+{
+    const int seconds = std::clamp(
+        static_cast<int>(duration == 0 ? 1 : duration), 1, 60);
+    return std::clamp(
+        kVoiceCardMinWidth + seconds * 3,
+        kVoiceCardMinWidth, kVoiceCardMaxWidth);
+}
+
+void stopVoicePlayback(App &app)
+{
+    app.voicePlayer.reset();
+    app.activeVoiceId = 0;
+}
+
+void toggleVoice(App &app, const App::VoiceCard &card)
+{
+    if (app.activeVoiceId == card.id && app.voicePlayer) {
+        if (!app.voicePlayer->failed()) {
+            app.voicePlayer->togglePause();
+            return;
+        }
+        stopVoicePlayback(app);
+    }
+    stopVoicePlayback(app);
+    if (const auto snapshot = app.voiceAudio.snapshot(card.id);
+        snapshot && snapshot->state == qq::ui::VoiceAudio::State::Ready) {
+        auto player = std::make_unique<qq::ui::VideoPlayer>();
+        if (player->openAudio(snapshot->path)) {
+            app.voicePlayer = std::move(player);
+            app.activeVoiceId = card.id;
+            return;
+        }
+    }
+    app.voiceAudio.request(card.id, card.url);
+    app.activeVoiceId = card.id;
+}
+
+bool handleVoiceClick(App &app, const XButtonEvent &mouse)
+{
+    if (mouse.button != Button1) return false;
+    for (const auto &voice : app.voiceCards) {
+        if (!voice.bounds.contains(mouse.x, mouse.y)) continue;
+        toggleVoice(app, voice);
+        return true;
+    }
+    return false;
+}
+
 bool handlePhotoClick(App &app, const XButtonEvent &mouse)
 {
     if (mouse.button != Button1) {
@@ -4126,6 +4400,7 @@ void render(App &app)
 void selectChat(App &app, int index)
 {
     if (app.selectedChat != index) {
+        stopVoicePlayback(app);
         app.pendingReply = {};
         app.pendingJump.reset();
         app.selectedMessageId = 0;
@@ -4414,6 +4689,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.photoCards.clear();
     app.fileCards.clear();
     app.forwardCards.clear();
+    app.voiceCards.clear();
     closeAllForwardWindows(app);
     app.fileStates.clear();
     app.messageHits.clear();
@@ -4427,6 +4703,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.pendingReply = {};
     app.pendingJump.reset();
     app.photoClick = {};
+    stopVoicePlayback(app);
     closePhotoViewer(app);
     app.canvas = app.mainBuffer;
     XftDrawChange(app.textDraw, app.canvas);
@@ -4664,7 +4941,8 @@ int main()
                                const std::string &fromUid,
                                std::uint64_t messageId,
                                std::uint64_t random,
-                               std::uint64_t clientSequence) {
+                               std::uint64_t clientSequence,
+                               std::uint32_t voiceDuration) {
         if (chatUin == 0) return;
         const bool viewingThisChat = app.windowFocused
             && app.selectedChat >= 0
@@ -4745,6 +5023,16 @@ int main()
                         || message.messageId != messageId) return false;
                     return true;
                 });
+        if (mediaKind == MediaKind::Voice
+            && std::getenv("QQ_MEDIA_DEBUG")) {
+            std::fprintf(
+                stderr,
+                "ui-voice-seen time=%lld sequence=%llu duplicate=%d "
+                "optimistic=%d\n",
+                static_cast<long long>(time),
+                static_cast<unsigned long long>(sequence),
+                duplicate ? 1 : 0, optimistic ? 1 : 0);
+        }
         if (optimistic) {
             app.messageBytes -= optimistic->storageSize();
             optimistic->pending = false;
@@ -4775,7 +5063,8 @@ int main()
             }
             ChatItem::Message message{outgoing, fromUin, std::move(sender), text, time,
                  mediaKind,
-                 mediaUrl.empty() && mediaDownloadUrl.empty()
+                 mediaKind != MediaKind::Voice
+                         && mediaUrl.empty() && mediaDownloadUrl.empty()
                          && fileName.empty() && forwardResId.empty()
                      ? 0 : ++app.nextMediaId,
                  mediaUrl,
@@ -4787,6 +5076,7 @@ int main()
             message.messageId = messageId;
             message.random = random;
             message.clientSequence = clientSequence;
+            message.voiceDuration = voiceDuration;
             message.uiId = ++app.nextUiMessageId;
             const auto size = message.storageSize();
             if (app.messageBytes + size > kMessageCacheBytes) {
@@ -4819,6 +5109,18 @@ int main()
                                        position - iterator->messages.begin());
             const auto inserted = iterator->messages.insert(position, std::move(message));
             app.messageBytes += inserted->storageSize();
+            if (inserted->mediaKind == MediaKind::Voice
+                && std::getenv("QQ_MEDIA_DEBUG")) {
+                std::fprintf(
+                    stderr,
+                    "ui-voice-inserted ui=%llu time=%lld duration=%u "
+                    "url=%d history=%d\n",
+                    static_cast<unsigned long long>(inserted->uiId),
+                    static_cast<long long>(inserted->time),
+                    inserted->voiceDuration,
+                    inserted->mediaUrl.empty() ? 0 : 1,
+                    history ? 1 : 0);
+            }
             if (!history && !outgoing && !viewingThisChat) {
                 iterator->unreadCount =
                     std::min(999999, iterator->unreadCount + 1);
@@ -5033,7 +5335,7 @@ int main()
         const std::string &fileName, const std::string &fileId,
         const std::string &fileUuid, const std::string &fileHash,
         const std::string &fileMd5, bool animated,
-        const std::string &forwardResId,
+        const std::string &forwardResId, std::uint32_t voiceDuration,
         std::vector<qq::FaceSpan> faces) {
         const auto found = std::find_if(
             app.forwardViewers.begin(), app.forwardViewers.end(),
@@ -5043,12 +5345,14 @@ int main()
         if (found == app.forwardViewers.end()) return;
         const std::uint64_t mediaId =
             kind == MediaKind::Image || kind == MediaKind::Video
-                || kind == MediaKind::File || !forwardResId.empty()
+                || kind == MediaKind::File || kind == MediaKind::Voice
+                || !forwardResId.empty()
             ? ++app.nextMediaId : 0;
         found->items.push_back({
             fromUin, outgoing, sender, text, time, kind, mediaId,
             mediaUrl, mediaDownloadUrl, fileSize, fileName, fileId,
-            fileUuid, fileHash, fileMd5, animated, forwardResId,
+            fileUuid, fileHash, fileMd5, animated, voiceDuration,
+            forwardResId,
             std::move(faces)});
         app.mainDirty = true;
     };
@@ -5116,6 +5420,7 @@ int main()
     };
     app.assetLoader.start();
     app.fileDownloader.start();
+    app.voiceAudio.start();
     app.api.start();
     render(app);
 
@@ -5123,16 +5428,21 @@ int main()
     int eventFd = app.api.eventFd();
     const int assetFd = app.assetLoader.eventFd();
     const int fileFd = app.fileDownloader.eventFd();
+    const int voiceFd = app.voiceAudio.eventFd();
     bool running = true;
     while (running) {
         const int videoFd = app.photoViewer && app.photoViewer->videoPlayer
             ? app.photoViewer->videoPlayer->eventFd() : -1;
+        const int voicePlayerFd =
+            app.voicePlayer ? app.voicePlayer->eventFd() : -1;
         pollfd fds[] = {
             {x11Fd, POLLIN, 0},
             {eventFd, POLLIN, 0},
             {assetFd, POLLIN, 0},
             {videoFd, POLLIN, 0},
             {fileFd, POLLIN, 0},
+            {voiceFd, POLLIN, 0},
+            {voicePlayerFd, POLLIN, 0},
         };
         int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
         if (app.page == Page::Main && app.nextAvatarRetry != Clock::time_point::max()) {
@@ -5223,6 +5533,39 @@ int main()
                 drawForwardWindow(app, forward);
             }
         }
+        if (voiceFd >= 0 && (fds[5].revents & POLLIN)) {
+            app.voiceAudio.readEvents();
+            if (app.activeVoiceId != 0) {
+                const auto snapshot =
+                    app.voiceAudio.snapshot(app.activeVoiceId);
+                if (snapshot
+                    && snapshot->state == qq::ui::VoiceAudio::State::Ready) {
+                    auto player = std::make_unique<qq::ui::VideoPlayer>();
+                    if (player->openAudio(snapshot->path)) {
+                        app.voicePlayer = std::move(player);
+                    } else {
+                        app.activeVoiceId = 0;
+                    }
+                } else if (snapshot
+                           && snapshot->state
+                                  == qq::ui::VoiceAudio::State::Failed) {
+                    app.activeVoiceId = 0;
+                }
+            }
+            if (app.page == Page::Main) render(app);
+            for (auto &forward : app.forwardViewers) {
+                drawForwardWindow(app, forward);
+            }
+        }
+        if (voicePlayerFd >= 0 && (fds[6].revents & POLLIN)
+            && app.voicePlayer) {
+            app.voicePlayer->readEvents();
+            if (app.voicePlayer->failed()) stopVoicePlayback(app);
+            if (app.page == Page::Main) render(app);
+            for (auto &forward : app.forwardViewers) {
+                drawForwardWindow(app, forward);
+            }
+        }
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
@@ -5296,6 +5639,7 @@ int main()
                 }
                 if (handleForwardClick(app, mouse)
                     || handleFileClick(app, mouse)
+                    || handleVoiceClick(app, mouse)
                     || handlePhotoClick(app, mouse)) {
                     render(app);
                     continue;
@@ -5442,6 +5786,8 @@ int main()
     app.api.shutdown();
     app.assetLoader.shutdown();
     app.fileDownloader.shutdown();
+    stopVoicePlayback(app);
+    app.voiceAudio.shutdown();
     closeAllForwardWindows(app);
     closePhotoViewer(app);
     if (app.qrImage) {

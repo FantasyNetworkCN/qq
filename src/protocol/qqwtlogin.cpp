@@ -1385,6 +1385,51 @@ void parseFileExtra(const Bytes &data, IncomingMessage &message)
     }
 }
 
+void parseVoiceMsgInfo(const Bytes &payload, IncomingMessage &message)
+{
+    try {
+        const auto bodies = readProtoMessages(payload, 1);
+        if (bodies.empty()) return;
+        const auto node = readProtoStringAt(bodies.front(), std::array{1});
+        message.mediaNode.assign(node.begin(), node.end());
+        const auto duration =
+            readProtoUIntAt(bodies.front(), std::array{1, 1, 8});
+        message.voiceDuration =
+            duration ? static_cast<std::uint32_t>(*duration) : 0;
+        message.mediaKind = MediaKind::Voice;
+        if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+            std::fprintf(stderr, "voice-info node=%zu duration=%u\n",
+                         message.mediaNode.size(), message.voiceDuration);
+        }
+    } catch (const std::exception &) {
+    }
+}
+
+bool parseLegacyVoice(const Bytes &data, IncomingMessage &message)
+{
+    std::string url;
+    std::uint32_t duration = 0;
+    bool voiceFields = false;
+    try {
+        for (const auto &field : parseProtoFields(data)) {
+            if (field.number == 1) voiceFields = true;
+            if (field.number == 19 && field.wire == 0) {
+                duration = static_cast<std::uint32_t>(field.value);
+            } else if ((field.number == 17 || field.number == 31)
+                       && field.wire == 2 && url.empty()) {
+                url = urlFromBytes(field.data);
+            }
+        }
+    } catch (const std::exception &) {
+    }
+    if (duration == 0 && (url.empty() || !voiceFields)) return false;
+    if (url.empty()) url = urlFromProto(data);
+    message.mediaKind = MediaKind::Voice;
+    message.voiceDuration = duration;
+    if (!url.empty()) message.mediaUrl = std::move(url);
+    return true;
+}
+
 void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowReply = true)
 {
     debugDump("rich-text", richText);
@@ -1510,6 +1555,11 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                 }
                 case 4:
                 case 8: {
+                    if (element.number == 4
+                        && parseLegacyVoice(element.data, message)) {
+                        remember("[语音]", MediaKind::Voice);
+                        break;
+                    }
                     remember("[图片]", MediaKind::Image);
                     setMedia(MediaKind::Image,
                              imageUrl(parseProtoFields(element.data),
@@ -1642,7 +1692,17 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                         break;
                     }
                     if (business == 12 || business == 22) {
-                        remember("[语音]");
+                        parseVoiceMsgInfo(payload, message);
+                        remember("[语音]", MediaKind::Voice);
+                        if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+                            std::fprintf(
+                                stderr,
+                                "voice-element service=48 business=%llu "
+                                "kind=%d duration=%u\n",
+                                static_cast<unsigned long long>(business),
+                                static_cast<int>(message.mediaKind),
+                                message.voiceDuration);
+                        }
                         break;
                     }
                     const bool video = business == 11 || business == 21;
@@ -3908,6 +3968,14 @@ HistoryPage parseDirectHistoryResponse(const Bytes &response, std::uint64_t self
             BinaryWriter wrapper;
             writeProtoMessage(wrapper, 1, field.data);
             auto message = Session::parseMessagePush(wrapper.data(), selfUin);
+            if (std::getenv("QQ_HISTORY_DEBUG")) {
+                std::fprintf(
+                    stderr,
+                    "direct-record chat=%llu type=%d kind=%d text=%s\n",
+                    static_cast<unsigned long long>(message.chatUin),
+                    message.type, static_cast<int>(message.mediaKind),
+                    message.text.empty() ? "-" : message.text.c_str());
+            }
             if (message.chatUin != 0) page.messages.push_back(std::move(message));
         }
     }
@@ -4034,7 +4102,7 @@ IncomingMessage withForwardMediaContext(IncomingMessage message,
                                        std::uint64_t chatUin, int chatType,
                                        const std::string &peerUid)
 {
-    if (message.type == 529) message.type = 166;
+    if (message.type == 208 || message.type == 529) message.type = 166;
     else if (message.type != 82 && message.type != 166) message.type = chatType;
     if (message.mediaKind == MediaKind::Image
         && message.mediaUrl.starts_with("https://multimedia.nt.qq.com.cn/")) {
@@ -4055,9 +4123,12 @@ std::string Session::refreshMediaUrl(const IncomingMessage &message)
     if (message.mediaNode.empty()) return {};
     const bool group = message.type == 82;
     const bool video = message.mediaKind == MediaKind::Video;
-    const std::uint32_t command = group
-        ? (video ? 0x11ea : 0x11c4)
-        : (video ? 0x11e9 : 0x11c5);
+    const bool voice = message.mediaKind == MediaKind::Voice;
+    const std::uint32_t command = voice
+        ? (group ? 0x126e : 0x126d)
+        : group
+            ? (video ? 0x11ea : 0x11c4)
+            : (video ? 0x11e9 : 0x11c5);
     const std::string service =
         "OidbSvcTrpcTcp.0x" + [&] {
             static constexpr char hex[] = "0123456789abcdef";
@@ -4074,7 +4145,7 @@ std::string Session::refreshMediaUrl(const IncomingMessage &message)
 
     BinaryWriter scene;
     writeProtoUInt(scene, 101, 2);
-    writeProtoUInt(scene, 102, video ? 2 : 1);
+    writeProtoUInt(scene, 102, voice ? 3 : video ? 2 : 1);
     if (group) {
         BinaryWriter groupInfo;
         writeProtoUInt(groupInfo, 1, message.chatUin);
@@ -4597,15 +4668,17 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
 
     result.fromUin = fromUin;
     result.outgoing =
-        (result.type == 166 || result.type == 82 || result.type == 529)
+        (result.type == 166 || result.type == 208 || result.type == 82
+         || result.type == 529)
         && fromUin == selfUin;
     if (result.type == 82 && groupUin != 0) {
         result.chatUin = groupUin;
         result.chatName = groupName;
-    } else if (result.type == 166 || result.type == 529) {
+    } else if (result.type == 166 || result.type == 208
+               || result.type == 529) {
         result.chatUin = fromUin == selfUin ? toUin : fromUin;
         if (result.chatUin == 0) result.chatUin = toUin;
-        // QQ uses type 529 for C2C file messages. They still belong to a
+        // QQ uses 208 for C2C voice and 529 for C2C files. Both belong to the
         // normal private-chat timeline and must page with type 166 history.
         result.type = 166;
     }
@@ -4622,6 +4695,21 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
             result.fileName.empty() ? "-" : result.fileName.c_str(),
             static_cast<unsigned long long>(result.fileSize),
             result.text.empty() ? "-" : result.text.c_str());
+    }
+    if (result.mediaKind == MediaKind::Voice
+        && std::getenv("QQ_PROTOCOL_DEBUG")) {
+        debugDump("voice-routing", routing);
+        std::fprintf(
+            stderr,
+            "voice-parsed type=%d self=%llu from=%llu to=%llu chat=%llu "
+            "text=%s duration=%u node=%zu\n",
+            result.type,
+            static_cast<unsigned long long>(selfUin),
+            static_cast<unsigned long long>(result.fromUin),
+            static_cast<unsigned long long>(toUin),
+            static_cast<unsigned long long>(result.chatUin),
+            result.text.empty() ? "-" : result.text.c_str(),
+            result.voiceDuration, result.mediaNode.size());
     }
     return result;
 }

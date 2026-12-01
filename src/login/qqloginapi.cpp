@@ -587,19 +587,52 @@ void QqLoginApi::readEvents()
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
         } else if ((kind == "message" || kind == "history_message")
-                   && fields.size() == 28) {
+                   && fields.size() == 29) {
             try {
+                const auto parseUnsigned = [](std::string_view value)
+                    -> std::uint64_t {
+                    try {
+                        return std::stoull(std::string(value));
+                    } catch (const std::exception &) {
+                        return std::uint64_t{0};
+                    }
+                };
+                const auto parseSigned = [](std::string_view value)
+                    -> std::int64_t {
+                    try {
+                        return std::stoll(std::string(value));
+                    } catch (const std::exception &) {
+                        return std::int64_t{0};
+                    }
+                };
+                const auto parseInt = [](std::string_view value) {
+                    try {
+                        return std::stoi(std::string(value));
+                    } catch (const std::exception &) {
+                        return 0;
+                    }
+                };
                 const std::uint64_t chatUin =
-                    std::stoull(std::string(fields[1]));
-                const int type = std::stoi(std::string(fields[2]));
+                    parseUnsigned(fields[1]);
+                const int type = parseInt(fields[2]);
                 const std::uint64_t fromUin =
-                    std::stoull(std::string(fields[3]));
-                const std::int64_t time =
-                    std::stoll(std::string(fields[4]));
+                    parseUnsigned(fields[3]);
+                const std::int64_t time = parseSigned(fields[4]);
                 const bool outgoing = fields[5] == "1";
                 const auto mediaKind = static_cast<qq::MediaKind>(
-                    std::stoi(std::string(fields[9])));
+                    parseInt(fields[9]));
                 if (onMessage) {
+                    if (mediaKind == qq::MediaKind::Voice
+                        && std::getenv("QQ_MEDIA_DEBUG")) {
+                        std::fprintf(
+                            stderr,
+                            "api-voice-dispatch chat=%llu from=%llu "
+                            "history=%d duration=%s\n",
+                            static_cast<unsigned long long>(chatUin),
+                            static_cast<unsigned long long>(fromUin),
+                            kind == "history_message" ? 1 : 0,
+                            std::string(fields[28]).c_str());
+                    }
                     onMessage(chatUin, type, fromUin, time,
                               std::string(fields[6]), std::string(fields[7]),
                               decodeText(std::string(fields[8])),
@@ -608,22 +641,29 @@ void QqLoginApi::readEvents()
                               decodeText(std::string(fields[11])),
                               fields[12] == "1",
                               fields[13] == "1",
-                              std::stoull(std::string(fields[14])),
+                              parseUnsigned(fields[14]),
                               decodeFaces(fields[15]), decodeReply(fields[16]),
                               decodeText(std::string(fields[17])),
-                              std::stoull(std::string(fields[18])),
+                              parseUnsigned(fields[18]),
                               decodeText(std::string(fields[19])),
                               decodeText(std::string(fields[20])),
                               decodeText(std::string(fields[21])),
                               decodeText(std::string(fields[22])),
                               decodeText(std::string(fields[23])),
                               decodeText(std::string(fields[24])),
-                              std::stoull(std::string(fields[25])),
-                              std::stoull(std::string(fields[26])),
-                              std::stoull(std::string(fields[27])));
+                              parseUnsigned(fields[25]),
+                              parseUnsigned(fields[26]),
+                              parseUnsigned(fields[27]),
+                              static_cast<std::uint32_t>(
+                                  parseUnsigned(fields[28])));
                 }
             } catch (const std::exception &) {
             }
+        } else if ((kind == "message" || kind == "history_message")
+                   && std::getenv("QQ_MEDIA_DEBUG")) {
+            std::fprintf(stderr, "api-message-field-count=%zu text=%s\n",
+                         fields.size(),
+                         fields.size() > 8 ? std::string(fields[8]).c_str() : "");
         } else if (kind == "history_done" && fields.size() >= 5) {
             try {
                 if (onHistoryDone) {
@@ -641,7 +681,7 @@ void QqLoginApi::readEvents()
                           166, 0, 0, "", "", std::string(fields[2]),
                           true, false, qq::MediaKind::NoMedia, {}, {}, false,
                           false, 0, {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0,
-                          0, 0);
+                          0, 0, 0);
             }
         } else if (kind == "file_url" && fields.size() >= 4) {
             try {
@@ -652,7 +692,7 @@ void QqLoginApi::readEvents()
                 }
             } catch (const std::exception &) {
             }
-        } else if (kind == "forward_message" && fields.size() >= 19) {
+        } else if (kind == "forward_message" && fields.size() >= 20) {
             try {
                 if (onForwardMessage) {
                     onForwardMessage(
@@ -674,7 +714,9 @@ void QqLoginApi::readEvents()
                         decodeText(std::string(fields[15])),
                         fields[16] == "1",
                         decodeText(std::string(fields[17])),
-                        decodeFaces(fields[18]));
+                        static_cast<std::uint32_t>(
+                            std::stoul(std::string(fields[18]))),
+                        decodeFaces(fields[19]));
                 }
             } catch (const std::exception &) {
             }
@@ -1119,7 +1161,8 @@ void QqLoginApi::messageLoop()
                     auto outgoing = qq::wtlogin::withForwardMediaContext(
                         message, forward.chatUin, forward.chatType, forward.peerUid);
                     if ((outgoing.mediaKind == qq::MediaKind::Video
-                         || outgoing.mediaKind == qq::MediaKind::Image)
+                         || outgoing.mediaKind == qq::MediaKind::Image
+                         || outgoing.mediaKind == qq::MediaKind::Voice)
                         && !outgoing.mediaNode.empty()) {
                         std::string refreshedUrl;
                         try {
@@ -1213,6 +1256,7 @@ void QqLoginApi::messageLoop()
                         + encodeText(outgoing.fileMd5) + "\t"
                         + (outgoing.mediaAnimated ? "1" : "0") + "\t"
                         + encodeText(outgoing.forwardResId) + "\t"
+                        + std::to_string(outgoing.voiceDuration) + "\t"
                         + encodeFaces(outgoing.faces));
                 }
                 emitEvent("forward_done\t"
@@ -1478,6 +1522,13 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
             // Keep the signed URL from the message as a fallback.
         }
     }
+    if (outgoing.mediaKind == qq::MediaKind::Voice
+        && std::getenv("QQ_PROTOCOL_DEBUG")) {
+        std::fprintf(
+            stderr, "voice-url duration=%u node=%zu url=%s\n",
+            outgoing.voiceDuration, outgoing.mediaNode.size(),
+            outgoing.mediaUrl.empty() ? "-" : outgoing.mediaUrl.c_str());
+    }
     const auto messageTime = outgoing.time > 0
         ? message.time : static_cast<std::int64_t>(std::time(nullptr));
     if (std::getenv("QQ_PROTOCOL_DEBUG")) {
@@ -1522,7 +1573,8 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
               + encodeText(outgoing.fromUid) + "\t"
               + std::to_string(outgoing.messageId) + "\t"
               + std::to_string(outgoing.random) + "\t"
-              + std::to_string(outgoing.clientSequence));
+              + std::to_string(outgoing.clientSequence) + "\t"
+              + std::to_string(outgoing.voiceDuration));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)

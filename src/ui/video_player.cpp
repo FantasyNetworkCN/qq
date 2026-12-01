@@ -45,8 +45,19 @@ VideoPlayer::~VideoPlayer()
 
 bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
 {
+    return openInternal(window, url, false);
+}
+
+bool VideoPlayer::openAudio(const std::string &url)
+{
+    return openInternal(0, url, true);
+}
+
+bool VideoPlayer::openInternal(
+    std::uintptr_t window, const std::string &url, bool audioOnly)
+{
     close();
-    if (window == 0 || url.empty()) return false;
+    if ((!audioOnly && window == 0) || url.empty()) return false;
     std::string cleanUrl = url;
     const std::string cookie = takeInternalCookie(cleanUrl);
     // libmpv parses media timestamps and filters with the C numeric locale.
@@ -101,6 +112,11 @@ bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
             return false;
         }
     }
+    if (audioOnly) {
+        mpv_set_option_string(player_, "vo", "null");
+        mpv_set_option_string(player_, "vid", "no");
+        mpv_set_option_string(player_, "force-window", "no");
+    }
     std::string headers =
         "User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1),"
         "Referer: https://im.qq.com/";
@@ -111,7 +127,8 @@ bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
         return false;
     }
     std::int64_t windowId = static_cast<std::int64_t>(window);
-    if (mpv_set_option(player_, "wid", MPV_FORMAT_INT64, &windowId) < 0
+    if ((!audioOnly
+         && mpv_set_option(player_, "wid", MPV_FORMAT_INT64, &windowId) < 0)
         || mpv_initialize(player_) < 0) {
         close();
         return false;
@@ -180,6 +197,7 @@ bool VideoPlayer::readEvents()
     while (::eventfd_read(eventFd_, &count) < 0 && errno == EINTR) {}
     const bool wasPaused = paused_;
     const bool wasFailed = failed_;
+    const bool wasEnded = ended_;
     const int oldVolume = volume_;
     for (;;) {
         const auto *event = mpv_wait_event(player_, 0);
@@ -197,7 +215,8 @@ bool VideoPlayer::readEvents()
     if (mpv_get_property(player_, "volume", MPV_FORMAT_DOUBLE, &volume) >= 0) {
         volume_ = static_cast<int>(std::clamp(volume, 0.0, 100.0));
     }
-    return wasPaused != paused_ || wasFailed != failed_ || oldVolume != volume_;
+    return wasPaused != paused_ || wasFailed != failed_
+        || wasEnded != ended_ || oldVolume != volume_;
 }
 
 } // namespace qq::ui

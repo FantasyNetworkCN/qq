@@ -1173,6 +1173,53 @@ void testGroupHistory()
                 && animatedImage.mediaAnimated,
             "GIF image metadata was not retained for animated chat loading");
 
+    qq::BinaryWriter voiceInfo;
+    writeProtoUInt(voiceInfo, 8, 7);
+    qq::BinaryWriter voiceIndexNode;
+    writeProtoMessage(voiceIndexNode, 1, voiceInfo.data());
+    writeProtoString(voiceIndexNode, 2, "voice-node");
+    qq::BinaryWriter voiceBody;
+    writeProtoMessage(voiceBody, 1, voiceIndexNode.data());
+    qq::BinaryWriter voicePayload;
+    writeProtoMessage(voicePayload, 1, voiceBody.data());
+    const auto voice = qq::wtlogin::Session::parseMessagePush(
+        messagePush(mediaMessage(voicePayload.data(), 998, 22)), selfUin);
+    require(voice.mediaKind == qq::MediaKind::Voice && voice.mediaOnly
+                && voice.text == "[语音]" && voice.voiceDuration == 7
+                && !voice.mediaNode.empty(),
+            "modern group voice metadata was not retained");
+    const auto directBase = parseProto(messageCommon(
+        senderUin, selfUin, 0, 208, "", 100, 998));
+    qq::BinaryWriter directRich;
+    addCommonElement(directRich, 48, 12, voicePayload.data());
+    qq::BinaryWriter directBody;
+    writeProtoMessage(directBody, 1, directRich.data());
+    qq::BinaryWriter directCommon;
+    writeProtoMessage(directCommon, 1, protoField(directBase, 1, 2).data);
+    writeProtoMessage(directCommon, 2, protoField(directBase, 2, 2).data);
+    writeProtoMessage(directCommon, 3, directBody.data());
+    const auto directVoice = qq::wtlogin::Session::parseMessagePush(
+        messagePush(directCommon.take()), selfUin);
+    require(directVoice.mediaKind == qq::MediaKind::Voice
+                && directVoice.type == 166
+                && directVoice.chatUin == senderUin
+                && directVoice.text == "[语音]",
+            "C2C voice type 208 was not mapped to the private timeline");
+
+    qq::BinaryWriter legacyPtt;
+    writeProtoUInt(legacyPtt, 1, 1);
+    writeProtoUInt(legacyPtt, 19, 4);
+    writeProtoString(legacyPtt, 17, "https://example.test/voice.amr");
+    qq::BinaryWriter legacyVoice;
+    addRichElement(legacyVoice, 4, legacyPtt.data());
+    const auto oldVoice = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(senderUin, groupUin, 998,
+                                     legacyVoice.data())), selfUin);
+    require(oldVoice.mediaKind == qq::MediaKind::Voice
+                && oldVoice.mediaOnly && oldVoice.voiceDuration == 4
+                && oldVoice.mediaUrl == "https://example.test/voice.amr",
+            "legacy PTT voice metadata was not retained");
+
     qq::BinaryWriter variants;
     writeProtoString(variants, 3, "&spec=720");
     qq::BinaryWriter signedDownload;

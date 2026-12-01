@@ -7,7 +7,7 @@
 
 namespace qq {
 
-enum class MediaKind { NoMedia, Image, Sticker, Video, File };
+enum class MediaKind { NoMedia, Image, Sticker, Video, File, Voice };
 
 inline constexpr std::string_view facePlaceholder = "[表情]";
 

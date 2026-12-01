@@ -133,6 +133,7 @@ struct IncomingMessage
     std::string fileUuid;
     std::string fileHash;
     std::string fileMd5;
+    std::uint32_t voiceDuration = 0;
     std::string forwardResId;
     std::string forwardFileName;
     bool mediaOnly = false;

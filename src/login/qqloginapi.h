@@ -60,7 +60,7 @@ public:
         std::optional<qq::ReplyQuote>, const std::string &, std::uint64_t,
         const std::string &, const std::string &, const std::string &,
         const std::string &, const std::string &, const std::string &,
-        std::uint64_t, std::uint64_t, std::uint64_t)>;
+        std::uint64_t, std::uint64_t, std::uint64_t, std::uint32_t)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using SendErrorCallback = std::function<void(
@@ -82,7 +82,7 @@ public:
         const std::string &, const std::string &, std::uint64_t,
         const std::string &, const std::string &, const std::string &,
         const std::string &, const std::string &, bool,
-        const std::string &,
+        const std::string &, std::uint32_t,
         std::vector<qq::FaceSpan>)>;
     using ForwardDoneCallback = std::function<void(
         std::uint64_t, std::size_t, const std::string &)>;

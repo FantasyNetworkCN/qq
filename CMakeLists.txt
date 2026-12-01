@@ -89,6 +89,16 @@ target_link_libraries(qq_file_downloader PUBLIC
         Threads::Threads
 )
 
+# QQ's SILK SDK lives in the official AVSDK library. The plugin also links
+# Tencent's crash reporter, whose distribution expects libraries that are not
+# present in a normal desktop process. Preload a SONAME-compatible, no-op
+# shim so only the in-process codec is used.
+add_library(qq_bugly_stub SHARED src/ui/bugly_stub.c)
+set_target_properties(qq_bugly_stub PROPERTIES
+        OUTPUT_NAME bugly
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+)
+
 add_executable(qq
         src/main.cpp
         src/ui/x11composer.cpp
@@ -96,6 +106,8 @@ add_executable(qq
         src/ui/desktop_notify.h
         src/ui/video_player.cpp
         src/ui/video_player.h
+        src/ui/voice_audio.cpp
+        src/ui/voice_audio.h
         src/ui/image_picker.cpp
         src/ui/image_picker.h
         src/login/qqloginapi.cpp
@@ -129,6 +141,7 @@ target_link_libraries(qq PRIVATE
         qq_image_loader
         qq_gif
         qq_file_downloader
+        qq_bugly_stub
         PkgConfig::DBUS
         PkgConfig::JSONC
         PkgConfig::MPV

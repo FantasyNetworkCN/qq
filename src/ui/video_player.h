@@ -18,16 +18,20 @@ public:
     VideoPlayer &operator=(const VideoPlayer &) = delete;
 
     bool open(std::uintptr_t window, const std::string &url);
+    bool openAudio(const std::string &url);
     void close();
     bool togglePause();
     bool setVolume(int volume);
     bool paused() const { return paused_; }
+    bool ended() const { return ended_; }
     int volume() const { return volume_; }
     bool failed() const { return failed_; }
     int eventFd() const { return eventFd_; }
     bool readEvents();
 
 private:
+    bool openInternal(std::uintptr_t window, const std::string &url,
+                      bool audioOnly);
     mpv_handle *player_ = nullptr;
     int eventFd_ = -1;
     bool paused_ = false;

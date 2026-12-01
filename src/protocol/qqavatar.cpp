@@ -828,4 +828,17 @@ std::vector<std::uint8_t> fetchVideoThumbnailPng(const std::string &url)
     return png;
 }
 
+std::vector<std::uint8_t> fetchMediaBytes(const std::string &url,
+                                          std::size_t maxBytes)
+{
+    constexpr std::string_view prefix = "https://";
+    if (url.rfind(prefix, 0) != 0 || maxBytes == 0) return {};
+    std::string remaining = url.substr(prefix.size());
+    const std::string cookie = takeInternalCookie(remaining);
+    const std::size_t slash = remaining.find('/');
+    if (slash == std::string::npos || slash == 0) return {};
+    return httpsGet(remaining.substr(0, slash), remaining.substr(slash),
+                    maxBytes, 0, cookie);
+}
+
 } // namespace qq::avatar
