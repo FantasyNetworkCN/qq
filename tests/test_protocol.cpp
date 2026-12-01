@@ -891,7 +891,7 @@ void testForwardedChatRecord()
     const std::string xml =
         "<?xml version='1.0' encoding='UTF-8' standalone=\"yes\"?> "
         "<msg serviceID=\"35\" templateID=\"1\" action=\"viewMultiMsg\" "
-        "brief=\"[聊天记录]\" tSum=\"3\"><item layout=\"1\">"
+        "brief=\"[聊天记录]\" m_resid=\"forward-token\" tSum=\"3\"><item layout=\"1\">"
         "<title color=\"#000000\" size=\"34\">群聊的聊天记录</title>"
         "<title color=\"#777777\" size=\"26\">成员: [图片]</title>"
         "<summary>查看3条转发消息</summary></item>"
@@ -909,6 +909,8 @@ void testForwardedChatRecord()
             "forwarded chat record was mistaken for an attachment");
     require(message.text == "[聊天记录] 群聊的聊天记录",
             "forwarded chat record label was not decoded");
+    require(message.forwardResId == "forward-token",
+            "forwarded chat record resource id was not retained");
 }
 
 void testGroupHistory()

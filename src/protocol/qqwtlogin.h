@@ -130,6 +130,7 @@ struct IncomingMessage
     std::string fileUuid;
     std::string fileHash;
     std::string fileMd5;
+    std::string forwardResId;
     bool mediaOnly = false;
     bool mediaAnimated = false;
     std::vector<FaceSpan> faces;
@@ -243,6 +244,8 @@ public:
     std::string refreshMediaUrl(const IncomingMessage &message);
     std::string resolveFileUrl(const IncomingMessage &message,
                                const std::string &peerUid);
+    std::vector<IncomingMessage> fetchForwardedMessages(
+        const std::string &resId, bool group);
     static IncomingMessage parseMessagePush(
         const std::vector<std::uint8_t> &payload, std::uint64_t selfUin);
     static std::vector<RecentChat> parseInfoSyncPush(

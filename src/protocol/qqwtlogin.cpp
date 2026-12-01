@@ -1137,7 +1137,37 @@ std::string decodeRichTemplate(Bytes data)
     return status == Z_STREAM_END ? result : std::string{};
 }
 
-std::string richMessageLabel(const Bytes &data)
+Bytes inflateGzip(const Bytes &data)
+{
+    if (data.empty()) return {};
+    z_stream stream{};
+    stream.next_in = const_cast<Bytef *>(data.data());
+    stream.avail_in = static_cast<uInt>(
+        std::min<std::size_t>(data.size(), std::numeric_limits<uInt>::max()));
+    if (inflateInit2(&stream, 15 + 32) != Z_OK) return {};
+    Bytes result;
+    std::array<std::uint8_t, 16384> buffer{};
+    int status = Z_OK;
+    while (status == Z_OK && result.size() < 16 * 1024 * 1024) {
+        stream.next_out = buffer.data();
+        stream.avail_out = static_cast<uInt>(buffer.size());
+        status = inflate(&stream, Z_NO_FLUSH);
+        const std::size_t produced = buffer.size() - stream.avail_out;
+        result.insert(result.end(), buffer.begin(), buffer.begin() + produced);
+        if (stream.avail_in == 0 && produced == 0) break;
+    }
+    inflateEnd(&stream);
+    return status == Z_STREAM_END ? result : Bytes{};
+}
+
+struct RichMessageMeta
+{
+    std::string label;
+    std::string resId;
+    bool forwarded = false;
+};
+
+RichMessageMeta richMessageMeta(const Bytes &data)
 {
     std::string xml;
     try {
@@ -1154,15 +1184,20 @@ std::string richMessageLabel(const Bytes &data)
     const std::string brief = xmlAttribute(xml, "brief");
     const std::string action = xmlAttribute(xml, "action");
     const std::string title = firstXmlText(xml, "title");
+    RichMessageMeta result;
     if (action == "viewMultiMsg" || brief.find("聊天记录") != std::string::npos) {
+        result.forwarded = true;
+        result.resId = xmlAttribute(xml, "m_resid");
         if (!title.empty() && title != "聊天记录") {
-            return "[聊天记录] " + title;
+            result.label = "[聊天记录] " + title;
+        } else {
+            result.label = "[聊天记录]";
         }
-        return "[聊天记录]";
+        return result;
     }
-    if (!brief.empty()) return "[卡片消息] " + brief;
-    if (!title.empty()) return "[卡片消息] " + title;
-    return {};
+    if (!brief.empty()) result.label = "[卡片消息] " + brief;
+    else if (!title.empty()) result.label = "[卡片消息] " + title;
+    return result;
 }
 
 void assignFileMetadata(IncomingMessage &message, std::string name,
@@ -1462,8 +1497,12 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     }
                     break;
                 case 12: {
-                    auto label = richMessageLabel(element.data);
-                    remember(label.empty() ? "[卡片消息]" : std::move(label));
+                    auto meta = richMessageMeta(element.data);
+                    if (meta.forwarded) {
+                        message.forwardResId = std::move(meta.resId);
+                    }
+                    remember(meta.label.empty()
+                                 ? "[卡片消息]" : std::move(meta.label));
                     break;
                 }
                 case 19: remember("[视频]", MediaKind::Video); break;
@@ -4100,6 +4139,71 @@ std::string Session::resolveFileUrl(const IncomingMessage &message,
     const std::string fallback = urlFromProto(response);
     if (!fallback.empty()) return appendInternalCookie(fallback, cookie);
     throw std::runtime_error("QQ file download URL is unavailable");
+}
+
+std::vector<IncomingMessage> Session::fetchForwardedMessages(
+    const std::string &resId, bool group)
+{
+    if (resId.empty()) return {};
+    BinaryWriter peerInfo;
+    writeProtoString(peerInfo, 2, state_.uid);
+    BinaryWriter receive;
+    writeProtoMessage(receive, 1, peerInfo.data());
+    writeProtoString(receive, 2, resId);
+    writeProtoUInt(receive, 3, group ? 1 : 3);
+
+    BinaryWriter attr;
+    writeProtoUInt(attr, 1, 2);
+    writeProtoUInt(attr, 2, 1);
+    writeProtoUInt(attr, 3, 6);
+    writeProtoUInt(attr, 4, 0);
+
+    BinaryWriter request;
+    writeProtoMessage(request, 1, receive.data());
+    writeProtoMessage(request, 15, attr.data());
+    const Bytes response = requestService(
+        "trpc.group.long_msg_interface.MsgService.SsoRecvLongMsg",
+        request.take());
+    debugDump("forward-response", response);
+
+    Bytes payload;
+    for (const auto &field : parseProtoFields(response)) {
+        if (field.number != 1 || field.wire != 2) continue;
+        for (const auto &entry : parseProtoFields(field.data)) {
+            if (entry.number == 4 && entry.wire == 2) payload = entry.data;
+        }
+    }
+    const Bytes decoded = inflateGzip(payload);
+    if (decoded.empty()) {
+        throw std::runtime_error("QQ forwarded chat record payload is invalid");
+    }
+
+    std::vector<IncomingMessage> messages;
+    for (const auto &item : parseProtoFields(decoded)) {
+        if (item.number != 2 || item.wire != 2) continue;
+        std::string fileName;
+        Bytes buffer;
+        for (const auto &entry : parseProtoFields(item.data)) {
+            if (entry.number == 1 && entry.wire == 2) {
+                fileName.assign(entry.data.begin(), entry.data.end());
+            } else if (entry.number == 2 && entry.wire == 2) {
+                buffer = entry.data;
+            }
+        }
+        if (!fileName.empty() && fileName != "MultiMsg") continue;
+        for (const auto &entry : parseProtoFields(buffer)) {
+            if (entry.number != 1 || entry.wire != 2) continue;
+            BinaryWriter wrapped;
+            writeProtoMessage(wrapped, 1, entry.data);
+            try {
+                messages.push_back(
+                    parseMessagePush(wrapped.data(), state_.uin));
+            } catch (const std::exception &) {
+            }
+        }
+        if (!messages.empty()) break;
+    }
+    return messages;
 }
 
 bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload,

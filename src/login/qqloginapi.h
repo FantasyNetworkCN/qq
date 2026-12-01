@@ -58,7 +58,7 @@ public:
         bool, bool, std::uint64_t, std::vector<qq::FaceSpan>,
         std::optional<qq::ReplyQuote>, const std::string &, std::uint64_t,
         const std::string &, const std::string &, const std::string &,
-        const std::string &)>;
+        const std::string &, const std::string &)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using SendErrorCallback = std::function<void(
@@ -74,6 +74,16 @@ public:
         int, std::uint64_t, int, const std::string &)>;
     using FileUrlCallback = std::function<void(
         std::uint64_t, const std::string &, const std::string &)>;
+    using ForwardMessageCallback = std::function<void(
+        std::uint64_t, std::uint64_t, bool, const std::string &,
+        const std::string &, std::int64_t, qq::MediaKind,
+        const std::string &, const std::string &, std::uint64_t,
+        const std::string &, const std::string &, const std::string &,
+        const std::string &, const std::string &, bool,
+        const std::string &,
+        std::vector<qq::FaceSpan>)>;
+    using ForwardDoneCallback = std::function<void(
+        std::uint64_t, std::size_t, const std::string &)>;
 
     QqLoginApi();
     ~QqLoginApi();
@@ -100,6 +110,8 @@ public:
                         const std::string &fileMd5,
                         const std::string &fileName,
                         std::uint64_t fileSize);
+    void loadForwarded(std::uint64_t localId, const std::string &resId,
+                       bool group);
     void shutdown();
     void readEvents();
     int eventFd() const;
@@ -118,6 +130,8 @@ public:
     RecentCallback onRecent;
     PinnedCallback onPinned;
     FileUrlCallback onFileUrl;
+    ForwardMessageCallback onForwardMessage;
+    ForwardDoneCallback onForwardDone;
 
 private:
     void workerLoop();
@@ -186,6 +200,14 @@ private:
     };
     std::mutex fileUrlMutex_;
     std::deque<FileUrlRequest> fileUrlRequests_;
+    struct ForwardRequest
+    {
+        std::uint64_t localId = 0;
+        std::string resId;
+        bool group = false;
+    };
+    std::mutex forwardMutex_;
+    std::deque<ForwardRequest> forwardRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;
     std::unordered_set<std::string> emittedPinned_;
 };
