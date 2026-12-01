@@ -985,6 +985,7 @@ void testInfoSyncParsing()
                 && recent[0].lastSequence == 320
                 && recent[0].unreadCount == 2
                 && recent[0].muted
+                && recent[0].muteKnown
                 && recent[0].name == "recent group"
                 && recent[0].lastText == "group last",
             "recent group data mismatch");
@@ -992,6 +993,7 @@ void testInfoSyncParsing()
                 && recent[1].lastActivity == 280
                 && recent[1].unreadCount == 0
                 && !recent[1].muted
+                && !recent[1].muteKnown
                 && recent[1].lastText == "friend last",
             "recent direct chat data mismatch");
 }

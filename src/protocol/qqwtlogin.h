@@ -145,6 +145,7 @@ struct RecentChat
     std::uint64_t lastSequence = 0;
     int unreadCount = 0;
     bool muted = false;
+    bool muteKnown = false;
 };
 
 struct ChatGroup

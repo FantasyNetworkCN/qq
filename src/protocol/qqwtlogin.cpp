@@ -2456,7 +2456,10 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
         current.lastSequence = std::max(current.lastSequence, chat.lastSequence);
         if (chat.unreadCount >= current.unreadCount) {
             current.unreadCount = chat.unreadCount;
+        }
+        if (chat.muteKnown) {
             current.muted = chat.muted;
+            current.muteKnown = true;
         }
         if (chat.lastActivity >= current.lastActivity) {
             current.lastActivity = chat.lastActivity;
@@ -2494,6 +2497,7 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
                       std::numeric_limits<int>::max()))
                 : 0;
             chat.muted = (messageMask & 4U) != 0;
+            chat.muteKnown = true;
             merge(std::move(chat));
         } else if (field.number == 7 && field.wire == 2) {
             for (const auto &notification : parseProtoFields(field.data)) {

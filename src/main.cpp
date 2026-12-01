@@ -2448,7 +2448,7 @@ int main()
                               const std::string &lastText,
                               std::int64_t time,
                               std::uint64_t lastSequence,
-                              int unreadCount, bool muted) {
+                              int unreadCount, bool muted, bool muteKnown) {
         if (uin == 0) return;
         auto iterator = findChat(app, uin, type);
         if (iterator == app.chats.end()) {
@@ -2478,7 +2478,7 @@ int main()
             std::max(iterator->lastSequence, lastSequence);
         iterator->unreadCount = std::max(
             iterator->unreadCount, std::min(unreadCount, 999999));
-        iterator->muted = muted;
+        if (muteKnown) iterator->muted = muted;
         if (!lastText.empty()) iterator->preview = lastText;
         if (app.selectedChat < 0) {
             app.selectedChat =
