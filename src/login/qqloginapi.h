@@ -57,6 +57,7 @@ private:
     void emitEvent(const std::string &event);
     void emitState(const std::string &message);
     void emitFatal(const std::string &message);
+    void syncContacts(std::uint64_t uin);
     void saveSession();
     void setState(State state, const std::string &message);
     void fail(const std::string &message);

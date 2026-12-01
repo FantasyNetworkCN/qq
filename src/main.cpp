@@ -582,6 +582,15 @@ int main()
             ? "已同步 " + std::to_string(count) + " 个会话"
             : message + "，" + std::to_string(count) + " 个会话";
         if (app.selectedChat < 0 && !app.chats.empty()) app.selectedChat = 0;
+        if (!app.chats.empty()) {
+            constexpr int visibleRows = 6;
+            if (app.selectedChat < app.chatScroll) {
+                app.chatScroll = app.selectedChat;
+            } else if (app.selectedChat >= app.chatScroll + visibleRows) {
+                app.chatScroll =
+                    std::max(0, app.selectedChat - visibleRows + 1);
+            }
+        }
         if (app.page == Page::Main) render(app);
     };
     app.api.start();

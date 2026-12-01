@@ -14,8 +14,12 @@
 
 #include <algorithm>
 #include <array>
+#include <ctime>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 
@@ -115,6 +119,62 @@ void writeBlob(Writer &writer, const Bytes &value)
 void writeBlob(BinaryWriter &writer, const std::string &value)
 {
     writeBlob(writer, Bytes(value.begin(), value.end()));
+}
+
+std::string localHostName()
+{
+    std::array<char, 256> hostname{};
+    if (::gethostname(hostname.data(), hostname.size() - 1) == 0) {
+        hostname.back() = '\0';
+        if (hostname[0]) return hostname.data();
+    }
+    return "Linux";
+}
+
+std::optional<qq::wtlogin::SessionState> readSessionFile()
+{
+    std::ifstream file(cachePath(), std::ios::binary);
+    if (!file) return std::nullopt;
+    Bytes data((std::istreambuf_iterator<char>(file)),
+               std::istreambuf_iterator<char>());
+    if (data.size() < 4 || std::string(data.begin(), data.begin() + 4) != "QQN1") {
+        return std::nullopt;
+    }
+    try {
+        qq::BinaryReader reader(data.data() + 4, data.size() - 4);
+        auto blob = [&] { return reader.readLengthPrefixedU32(); };
+        qq::wtlogin::SessionState state;
+        state.uin = reader.readU64();
+        state.guid = blob();
+        state.randomKey = blob();
+        state.keyPair.privateKey = blob();
+        state.keyPair.publicKey = blob();
+        state.keyPair.compressedPublicKey = blob();
+        state.tgtgtKey = blob();
+        state.a1 = blob();
+        state.a1Key = blob();
+        state.a2 = blob();
+        state.a2Key = blob();
+        state.d2 = blob();
+        state.d2Key = blob();
+        state.skey = blob();
+        state.st = blob();
+        state.stKey = blob();
+        state.wtSessionTicket = blob();
+        state.wtSessionTicketKey = blob();
+        const Bytes uid = blob();
+        state.uid.assign(uid.begin(), uid.end());
+        state.deviceName = localHostName();
+        state.connectionSequence =
+            static_cast<std::uint32_t>(std::time(nullptr));
+        if (state.uin == 0 || state.guid.size() != 16
+            || state.d2.empty() || state.d2Key.size() != 16) {
+            return std::nullopt;
+        }
+        return state;
+    } catch (const std::exception &) {
+        return std::nullopt;
+    }
 }
 
 bool writeSessionFile(const qq::wtlogin::SessionState &state)
@@ -330,6 +390,7 @@ void QqLoginApi::workerLoop()
 {
     bool requestNewCode = true;
     bool scanReported = false;
+    bool attemptedResume = false;
     auto sleepShort = [] {
         std::this_thread::sleep_for(std::chrono::milliseconds(120));
     };
@@ -350,6 +411,36 @@ void QqLoginApi::workerLoop()
         if (!requestNewCode) {
             sleepShort();
             continue;
+        }
+
+        if (!attemptedResume) {
+            attemptedResume = true;
+            if (const auto saved = readSessionFile()) {
+                try {
+                    emitState("正在恢复已保存的 QQ 会话…");
+                    session_ = std::make_unique<qq::wtlogin::Session>();
+                    session_->state() = *saved;
+                    if (!session_->connect()) {
+                        throw std::runtime_error("无法连接 QQ 登录服务器");
+                    }
+                    std::string onlineMessage;
+                    if (!session_->registerOnline(onlineMessage)) {
+                        throw std::runtime_error(
+                            onlineMessage.empty() ? "已保存会话无法在线注册"
+                                                  : onlineMessage);
+                    }
+                    saveSession();
+                    emitEvent("logged_in\tuin=" + std::to_string(saved->uin)
+                              + "\tdevice=" + cleanField(saved->deviceName));
+                    syncContacts(saved->uin);
+                    requestNewCode = false;
+                    continue;
+                } catch (const std::exception &) {
+                    if (session_) session_->close();
+                    session_.reset();
+                    emitState("已保存会话已失效，请重新扫码");
+                }
+            }
         }
 
         try {
@@ -381,40 +472,7 @@ void QqLoginApi::workerLoop()
                     saveSession();
                     emitEvent("logged_in\tuin=" + std::to_string(poll.uin)
                               + "\tdevice=" + cleanField(session_->state().deviceName));
-                    try {
-                        std::string onlineMessage;
-                        if (!session_->registerOnline(onlineMessage)) {
-                            throw std::runtime_error(
-                                onlineMessage.empty() ? "QQ 在线注册失败"
-                                                      : onlineMessage);
-                        }
-                        const auto contacts = session_->fetchChatContacts();
-                        emitEvent("contacts_begin\t" + std::to_string(contacts.size()));
-                        const auto selfAvatar = qq::avatar::fetchPng(poll.uin);
-                        if (!selfAvatar.empty()) {
-                            emitEvent("avatar\t" + std::to_string(poll.uin) + "\t"
-                                      + encodeBase64(selfAvatar));
-                        }
-                        for (const auto &contact : contacts) {
-                            emitEvent("contact\t" + std::to_string(contact.uin) + "\t"
-                                      + cleanField(contact.nickname) + "\t"
-                                      + cleanField(contact.uid));
-                        }
-                        const std::size_t avatarCount =
-                            std::min<std::size_t>(contacts.size(), 32);
-                        for (std::size_t i = 0; i < avatarCount; ++i) {
-                            const auto image = qq::avatar::fetchPng(contacts[i].uin);
-                            if (!image.empty()) {
-                                emitEvent("avatar\t"
-                                          + std::to_string(contacts[i].uin) + "\t"
-                                          + encodeBase64(image));
-                            }
-                        }
-                        emitEvent("contacts_done\t" + std::to_string(contacts.size())
-                                  + "\t同步完成");
-                    } catch (const std::exception &error) {
-                        emitEvent("contacts_done\t0\t" + cleanField(error.what()));
-                    }
+                    syncContacts(poll.uin);
                     requestNewCode = false;
                     break;
                 }
@@ -436,6 +494,37 @@ void QqLoginApi::workerLoop()
             requestNewCode = false;
             scanReported = false;
         }
+    }
+}
+
+void QqLoginApi::syncContacts(std::uint64_t uin)
+{
+    try {
+        const auto contacts = session_->fetchChatContacts();
+        emitEvent("contacts_begin\t" + std::to_string(contacts.size()));
+        const auto selfAvatar = qq::avatar::fetchPng(uin);
+        if (!selfAvatar.empty()) {
+            emitEvent("avatar\t" + std::to_string(uin) + "\t"
+                      + encodeBase64(selfAvatar));
+        }
+        for (const auto &contact : contacts) {
+            emitEvent("contact\t" + std::to_string(contact.uin) + "\t"
+                      + cleanField(contact.nickname) + "\t"
+                      + cleanField(contact.uid));
+        }
+        const std::size_t avatarCount =
+            std::min<std::size_t>(contacts.size(), 32);
+        for (std::size_t i = 0; i < avatarCount; ++i) {
+            const auto image = qq::avatar::fetchPng(contacts[i].uin);
+            if (!image.empty()) {
+                emitEvent("avatar\t" + std::to_string(contacts[i].uin) + "\t"
+                          + encodeBase64(image));
+            }
+        }
+        emitEvent("contacts_done\t" + std::to_string(contacts.size())
+                  + "\t同步完成");
+    } catch (const std::exception &error) {
+        emitEvent("contacts_done\t0\t" + cleanField(error.what()));
     }
 }
 
