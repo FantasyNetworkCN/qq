@@ -923,8 +923,384 @@ std::optional<std::uint64_t> readProtoUIntAt(
     return std::nullopt;
 }
 
+std::string lowercaseAscii(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
+    return value;
+}
+
+std::string urlExtension(std::string value)
+{
+    const std::size_t query = value.find_first_of("?#");
+    if (query != std::string::npos) value.resize(query);
+    const std::size_t slash = value.find_last_of('/');
+    if (slash != std::string::npos) value.erase(0, slash + 1);
+    const std::size_t dot = value.find_last_of('.');
+    if (dot == std::string::npos || dot + 1 == value.size()) return {};
+    return lowercaseAscii(value.substr(dot + 1));
+}
+
+bool imageExtension(const std::string &extension)
+{
+    static constexpr std::array<std::string_view, 12> extensions{
+        "jpg", "jpeg", "png", "gif", "webp", "bmp",
+        "avif", "heic", "heif", "jxl", "tif", "tiff"};
+    return std::find(extensions.begin(), extensions.end(), extension)
+        != extensions.end();
+}
+
+bool videoExtension(const std::string &extension)
+{
+    static constexpr std::array<std::string_view, 14> extensions{
+        "mp4", "m4v", "mov", "mkv", "avi", "webm", "wmv", "flv",
+        "3gp", "ts", "m2ts", "mpeg", "mpg", "ogv"};
+    return std::find(extensions.begin(), extensions.end(), extension)
+        != extensions.end();
+}
+
+MediaKind mediaKindForFile(const std::string &name, const std::string &url)
+{
+    std::string extension = urlExtension(name);
+    if (extension.empty()) extension = urlExtension(url);
+    if (imageExtension(extension)) return MediaKind::Image;
+    if (videoExtension(extension)) return MediaKind::Video;
+    return MediaKind::File;
+}
+
+bool gifMediaUrl(std::string_view url)
+{
+    const std::size_t query = url.find_first_of("?#");
+    if (query != std::string_view::npos) url = url.substr(0, query);
+    if (url.size() < 4) return false;
+    const std::string_view suffix = url.substr(url.size() - 4);
+    return suffix[0] == '.'
+        && std::tolower(static_cast<unsigned char>(suffix[1])) == 'g'
+        && std::tolower(static_cast<unsigned char>(suffix[2])) == 'i'
+        && std::tolower(static_cast<unsigned char>(suffix[3])) == 'f';
+}
+
+std::string urlFromBytes(const Bytes &bytes)
+{
+    for (std::size_t offset = 0; offset + 4 <= bytes.size(); ++offset) {
+        const bool secure = offset + 8 <= bytes.size()
+            && std::string_view(
+                   reinterpret_cast<const char *>(bytes.data() + offset), 8)
+                == "https://";
+        const bool plain = offset + 7 <= bytes.size()
+            && std::string_view(
+                   reinterpret_cast<const char *>(bytes.data() + offset), 7)
+                == "http://";
+        if (!secure && !plain) continue;
+        const std::size_t schemeSize = secure ? 8 : 7;
+        if (offset + schemeSize >= bytes.size()
+            || bytes[offset + schemeSize] <= 0x20) {
+            continue;
+        }
+        std::size_t end = offset;
+        while (end < bytes.size()) {
+            const unsigned char character = bytes[end];
+            if (character <= 0x20 || character == 0x7f || character == '"'
+                || character == '\'' || character == '\\') {
+                break;
+            }
+            ++end;
+        }
+        std::string url(bytes.begin() + offset, bytes.begin() + end);
+        if (!secure) url = "https://" + url.substr(7);
+        return url;
+    }
+    return {};
+}
+
+std::string appendInternalCookie(std::string url, const std::string &cookie)
+{
+    if (cookie.empty()) return url;
+    const auto encoded = hexLower(
+        Bytes(cookie.begin(), cookie.end()));
+    url += "#qqcookie=";
+    url.append(encoded.begin(), encoded.end());
+    return url;
+}
+
+std::string percentEncodeFileName(const std::string &value)
+{
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string result;
+    for (const unsigned char character : value) {
+        if (std::isalnum(character) || character == '-' || character == '_'
+            || character == '.' || character == '~') {
+            result.push_back(static_cast<char>(character));
+        } else {
+            result.push_back('%');
+            result.push_back(hex[character >> 4]);
+            result.push_back(hex[character & 0x0f]);
+        }
+    }
+    return result;
+}
+
+std::string urlFromProto(const Bytes &data, int depth = 0)
+{
+    if (depth > 5) return {};
+    std::string direct = urlFromBytes(data);
+    if (!direct.empty()) return direct;
+    try {
+        for (const auto &field : parseProtoFields(data)) {
+            if (field.wire != 2 || field.data.empty()) continue;
+            if (auto url = urlFromProto(field.data, depth + 1); !url.empty()) {
+                return url;
+            }
+        }
+    } catch (const std::exception &) {
+    }
+    return {};
+}
+
+std::string decodeXmlEntities(std::string value)
+{
+    const std::array<std::pair<std::string_view, std::string_view>, 5> entities{{
+        {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""},
+        {"&apos;", "'"}, {"&amp;", "&"},
+    }};
+    for (const auto &[encoded, decoded] : entities) {
+        std::size_t position = 0;
+        while ((position = value.find(encoded, position)) != std::string::npos) {
+            value.replace(position, encoded.size(), decoded);
+            position += decoded.size();
+        }
+    }
+    return value;
+}
+
+std::string xmlAttribute(std::string_view xml, std::string_view name)
+{
+    const std::string key = " " + std::string(name) + "=\"";
+    const std::size_t start = xml.find(key);
+    if (start == std::string_view::npos) return {};
+    const std::size_t valueStart = start + key.size();
+    const std::size_t end = xml.find('"', valueStart);
+    if (end == std::string_view::npos) return {};
+    return decodeXmlEntities(
+        std::string(xml.substr(valueStart, end - valueStart)));
+}
+
+std::string firstXmlText(std::string_view xml, std::string_view tag)
+{
+    const std::string open = "<" + std::string(tag);
+    const std::string close = "</" + std::string(tag) + ">";
+    const std::size_t start = xml.find(open);
+    if (start == std::string_view::npos) return {};
+    const std::size_t contentStart = xml.find('>', start);
+    if (contentStart == std::string_view::npos) return {};
+    const std::size_t end = xml.find(close, contentStart + 1);
+    if (end == std::string_view::npos) return {};
+    std::string value(xml.substr(
+        contentStart + 1, end - contentStart - 1));
+    const std::size_t first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const std::size_t last = value.find_last_not_of(" \t\r\n");
+    value = value.substr(first, last - first + 1);
+    return decodeXmlEntities(std::move(value));
+}
+
+std::string decodeRichTemplate(Bytes data)
+{
+    if (data.empty()) return {};
+    if (data.size() > 1 && data[0] == 0x01
+        && static_cast<unsigned char>(data[1]) == 0x78) {
+        data.erase(data.begin());
+    }
+    if (!data.empty() && data.front() == '<') {
+        return std::string(data.begin(), data.end());
+    }
+
+    z_stream stream{};
+    stream.next_in = data.data();
+    stream.avail_in = static_cast<uInt>(
+        std::min<std::size_t>(data.size(), std::numeric_limits<uInt>::max()));
+    if (inflateInit2(&stream, 15 + 32) != Z_OK) return {};
+    std::string result;
+    std::array<std::uint8_t, 16384> buffer{};
+    int status = Z_OK;
+    while (status == Z_OK && result.size() < 1024 * 1024) {
+        stream.next_out = buffer.data();
+        stream.avail_out = static_cast<uInt>(buffer.size());
+        status = inflate(&stream, Z_NO_FLUSH);
+        const std::size_t produced = buffer.size() - stream.avail_out;
+        result.append(reinterpret_cast<const char *>(buffer.data()), produced);
+        if (stream.avail_in == 0 && produced == 0) break;
+    }
+    inflateEnd(&stream);
+    return status == Z_STREAM_END ? result : std::string{};
+}
+
+std::string richMessageLabel(const Bytes &data)
+{
+    std::string xml;
+    try {
+        for (const auto &field : parseProtoFields(data)) {
+            if (field.number == 1 && field.wire == 2) {
+                xml = decodeRichTemplate(field.data);
+                break;
+            }
+        }
+    } catch (const std::exception &) {
+        return {};
+    }
+    if (xml.empty()) return {};
+    const std::string brief = xmlAttribute(xml, "brief");
+    const std::string action = xmlAttribute(xml, "action");
+    const std::string title = firstXmlText(xml, "title");
+    if (action == "viewMultiMsg" || brief.find("聊天记录") != std::string::npos) {
+        if (!title.empty() && title != "聊天记录") {
+            return "[聊天记录] " + title;
+        }
+        return "[聊天记录]";
+    }
+    if (!brief.empty()) return "[卡片消息] " + brief;
+    if (!title.empty()) return "[卡片消息] " + title;
+    return {};
+}
+
+void assignFileMetadata(IncomingMessage &message, std::string name,
+                        std::uint64_t size, std::string fileId,
+                        std::string fileUuid, std::string fileHash,
+                        std::string fileMd5, std::string url)
+{
+    message.fileName = std::move(name);
+    message.fileSize = size;
+    message.fileId = std::move(fileId);
+    message.fileUuid = std::move(fileUuid);
+    message.fileHash = std::move(fileHash);
+    message.fileMd5 = std::move(fileMd5);
+    message.mediaKind = mediaKindForFile(message.fileName, url);
+    if (message.mediaKind == MediaKind::Video) {
+        message.mediaDownloadUrl = std::move(url);
+    } else if (message.mediaKind == MediaKind::Image) {
+        message.mediaUrl = url;
+        message.mediaAnimated = gifMediaUrl(url);
+    } else {
+        message.mediaDownloadUrl = std::move(url);
+    }
+    if (message.fileName.empty()) {
+        message.fileName = message.mediaKind == MediaKind::Video ? "视频"
+            : message.mediaKind == MediaKind::Image ? "图片"
+            : "QQ 文件";
+    }
+}
+
+void parseNotOnlineFile(const Bytes &data, IncomingMessage &message)
+{
+    std::string name;
+    std::string uuid;
+    std::string fileHash;
+    std::string md5;
+    std::string url;
+    std::uint64_t size = 0;
+    try {
+        for (const auto &field : parseProtoFields(data)) {
+            if (field.number == 3 && field.wire == 2) {
+                uuid.assign(field.data.begin(), field.data.end());
+            } else if (field.number == 4 && field.wire == 2) {
+                const auto encoded = hexLower(field.data);
+                md5.assign(encoded.begin(), encoded.end());
+            } else if (field.number == 5 && field.wire == 2) {
+                name.assign(field.data.begin(), field.data.end());
+            } else if (field.number == 6 && field.wire == 0) {
+                size = field.value;
+            } else if (field.number == 11 && field.wire == 2) {
+                if (url.empty()) url = urlFromBytes(field.data);
+            } else if (field.number == 57 && field.wire == 2) {
+                fileHash.assign(field.data.begin(), field.data.end());
+            }
+        }
+    } catch (const std::exception &) {
+        return;
+    }
+    if (url.empty()) url = urlFromProto(data);
+    if (name.empty() && uuid.empty() && size == 0 && url.empty()) return;
+    assignFileMetadata(message, std::move(name), size, {}, std::move(uuid),
+                       std::move(fileHash), std::move(md5), std::move(url));
+}
+
+void parseTransElemFile(const Bytes &data, IncomingMessage &message)
+{
+    std::uint64_t type = 0;
+    Bytes value;
+    try {
+        for (const auto &field : parseProtoFields(data)) {
+            if (field.number == 1 && field.wire == 0) type = field.value;
+            if (field.number == 2 && field.wire == 2) value = field.data;
+        }
+    } catch (const std::exception &) {
+        return;
+    }
+    if (type != 24 || value.size() < 3) return;
+    const std::size_t packedSize =
+        static_cast<std::size_t>(value[1]) << 8 | value[2];
+    if (packedSize == 0 || packedSize > value.size() - 3) return;
+    const Bytes packed(value.begin() + 3, value.begin() + 3 + packedSize);
+
+    Bytes info;
+    std::string outerName;
+    try {
+        for (const auto &field : parseProtoFields(packed)) {
+            if (field.number == 2 && field.wire == 2) {
+                outerName.assign(field.data.begin(), field.data.end());
+            } else if (field.number == 7 && field.wire == 2) {
+                for (const auto &inner : parseProtoFields(field.data)) {
+                    if (inner.number == 2 && inner.wire == 2) info = inner.data;
+                }
+            }
+        }
+    } catch (const std::exception &) {
+        return;
+    }
+    if (info.empty()) return;
+
+    std::string fileId;
+    std::string name = std::move(outerName);
+    std::string md5;
+    std::uint64_t size = 0;
+    try {
+        for (const auto &field : parseProtoFields(info)) {
+            if (field.number == 2 && field.wire == 2) {
+                fileId.assign(field.data.begin(), field.data.end());
+            } else if (field.number == 3 && field.wire == 0) {
+                size = field.value;
+            } else if (field.number == 4 && field.wire == 2) {
+                name.assign(field.data.begin(), field.data.end());
+            } else if (field.number == 8 && field.wire == 2) {
+                md5.assign(field.data.begin(), field.data.end());
+            }
+        }
+    } catch (const std::exception &) {
+        return;
+    }
+    if (fileId.empty()) return;
+    assignFileMetadata(message, std::move(name), size, std::move(fileId), {},
+                       {}, std::move(md5), {});
+}
+
+void parseFileExtra(const Bytes &data, IncomingMessage &message)
+{
+    try {
+        for (const auto &field : parseProtoFields(data)) {
+            if (field.number == 1 && field.wire == 2) {
+                parseNotOnlineFile(field.data, message);
+                return;
+            }
+        }
+    } catch (const std::exception &) {
+    }
+}
+
 void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowReply = true)
 {
+    debugDump("rich-text", richText);
     std::string fallback;
     MediaKind fallbackKind = MediaKind::NoMedia;
     bool modernMedia = false;
@@ -943,21 +1319,11 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
         }
         message.text += facePlaceholder;
     };
-    const auto gifUrl = [](std::string_view url) {
-        const std::size_t query = url.find_first_of("?#");
-        if (query != std::string_view::npos) url = url.substr(0, query);
-        if (url.size() < 4) return false;
-        const std::string_view suffix = url.substr(url.size() - 4);
-        return (suffix[0] == '.')
-            && std::tolower(static_cast<unsigned char>(suffix[1])) == 'g'
-            && std::tolower(static_cast<unsigned char>(suffix[2])) == 'i'
-            && std::tolower(static_cast<unsigned char>(suffix[3])) == 'f';
-    };
     auto setMedia = [&](MediaKind kind, std::string url, bool modern) {
         if (url.empty() || (!message.mediaUrl.empty() && (!modern || modernMedia))) return;
         message.mediaKind = kind;
         message.mediaAnimated =
-            kind != MediaKind::Video && gifUrl(url);
+            kind != MediaKind::Video && gifMediaUrl(url);
         message.mediaUrl = std::move(url);
         modernMedia = modern;
     };
@@ -975,6 +1341,17 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
     };
 
     for (const auto &field : parseProtoFields(richText)) {
+        if (field.number == 3 && field.wire == 2) {
+            parseNotOnlineFile(field.data, message);
+            if (message.mediaKind == MediaKind::File) {
+                remember("[文件] " + message.fileName, MediaKind::File);
+            } else if (message.mediaKind == MediaKind::Video) {
+                remember("[视频]", MediaKind::Video);
+            } else if (message.mediaKind == MediaKind::Image) {
+                remember("[图片]", MediaKind::Image);
+            }
+            continue;
+        }
         if (field.number != 2 || field.wire != 2) continue;
         try {
             for (const auto &element : parseProtoFields(field.data)) {
@@ -1078,7 +1455,17 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     }
                     break;
                 }
-                case 12: remember("[卡片消息]"); break;
+                case 5:
+                    parseTransElemFile(element.data, message);
+                    if (!message.fileId.empty()) {
+                        remember("[文件] " + message.fileName, MediaKind::File);
+                    }
+                    break;
+                case 12: {
+                    auto label = richMessageLabel(element.data);
+                    remember(label.empty() ? "[卡片消息]" : std::move(label));
+                    break;
+                }
                 case 19: remember("[视频]", MediaKind::Video); break;
                 case 45: {
                     if (!allowReply || message.reply) break;
@@ -1147,7 +1534,28 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     }
                     const bool video = business == 11 || business == 21;
                     if (!video && business != 10 && business != 20) {
-                        remember("[附件]");
+                        IncomingMessage file;
+                        parseNotOnlineFile(payload, file);
+                        if (file.mediaKind != MediaKind::NoMedia) {
+                            message.mediaKind = file.mediaKind;
+                            message.mediaUrl = std::move(file.mediaUrl);
+                            message.mediaDownloadUrl =
+                                std::move(file.mediaDownloadUrl);
+                            message.fileName = std::move(file.fileName);
+                            message.fileSize = file.fileSize;
+                            message.fileId = std::move(file.fileId);
+                            message.fileUuid = std::move(file.fileUuid);
+                            message.fileHash = std::move(file.fileHash);
+                            message.fileMd5 = std::move(file.fileMd5);
+                            remember(
+                                message.mediaKind == MediaKind::File
+                                    ? "[文件] " + message.fileName
+                                    : message.mediaKind == MediaKind::Video
+                                        ? "[视频]" : "[图片]",
+                                message.mediaKind);
+                        } else {
+                            remember("[附件]");
+                        }
                         break;
                     }
                     const auto kind = video ? MediaKind::Video : MediaKind::Image;
@@ -3508,6 +3916,192 @@ std::string Session::refreshMediaUrl(const IncomingMessage &message)
     return url;
 }
 
+std::string Session::resolveFileUrl(const IncomingMessage &message,
+                                    const std::string &peerUid)
+{
+    if (!message.mediaDownloadUrl.empty()) return message.mediaDownloadUrl;
+    if (message.type == 82) {
+        if (message.chatUin == 0 || message.fileId.empty()) return {};
+        BinaryWriter download;
+        writeProtoUInt(download, 1, message.chatUin);
+        writeProtoUInt(download, 2, 7);
+        writeProtoUInt(download, 3, 102);
+        writeProtoString(download, 4, message.fileId);
+        writeProtoUInt(download, 5, 0);
+        writeProtoUInt(download, 6, 0);
+        writeProtoUInt(download, 7, 0);
+        writeProtoUInt(download, 8, 0);
+
+        BinaryWriter request;
+        writeProtoMessage(request, 3, download.data());
+        const Bytes response = requestService(
+            "OidbSvcTrpcTcp.0x6d6_2",
+            buildOidbEnvelope(0x6d6, 2, request.take()));
+        std::int32_t result = 0;
+        std::string error;
+        Bytes body;
+        for (const auto &field : parseProtoFields(response)) {
+            if (field.number == 3 && field.wire == 0) {
+                result = static_cast<std::int32_t>(field.value);
+            } else if (field.number == 4 && field.wire == 2) {
+                body = field.data;
+            } else if (field.number == 5 && field.wire == 2) {
+                error.assign(field.data.begin(), field.data.end());
+            }
+        }
+        if (result != 0) {
+            throw std::runtime_error(error.empty()
+                ? "QQ group file URL request failed: " + std::to_string(result)
+                : error);
+        }
+
+        Bytes downloadResponse;
+        for (const auto &field : parseProtoFields(body)) {
+            if (field.number == 3 && field.wire == 2) {
+                downloadResponse = field.data;
+            }
+        }
+        if (downloadResponse.empty()) return {};
+        std::int32_t downloadResult = 0;
+        std::string downloadError;
+        std::string domain;
+        Bytes encodedPath;
+        for (const auto &field : parseProtoFields(downloadResponse)) {
+            if (field.number == 1 && field.wire == 0) {
+                downloadResult = static_cast<std::int32_t>(field.value);
+            } else if (field.number == 2 && field.wire == 2) {
+                downloadError.assign(field.data.begin(), field.data.end());
+            } else if (field.number == 5 && field.wire == 2) {
+                domain.assign(field.data.begin(), field.data.end());
+            } else if (field.number == 6 && field.wire == 2) {
+                encodedPath = field.data;
+            } else if ((field.number == 13 || field.number == 4)
+                       && field.wire == 2 && domain.empty()) {
+                domain.assign(field.data.begin(), field.data.end());
+            }
+        }
+        if (downloadResult != 0) {
+            throw std::runtime_error(downloadError.empty()
+                ? "QQ group file URL rejected: "
+                    + std::to_string(downloadResult)
+                : downloadError);
+        }
+        if (auto direct = urlFromBytes(encodedPath); !direct.empty()) {
+            return direct;
+        }
+        if (domain.empty() || encodedPath.empty()) {
+            return urlFromProto(downloadResponse);
+        }
+        if (domain.rfind("https://", 0) == 0) domain.erase(0, 8);
+        else if (domain.rfind("http://", 0) == 0) domain.erase(0, 7);
+        const auto encoded = hexLower(encodedPath);
+        return "https://" + domain + "/ftn_handler/"
+            + std::string(encoded.begin(), encoded.end())
+            + "/?fname=" + percentEncodeFileName(message.fileName);
+    }
+
+    if (message.fileUuid.empty()) return {};
+    BinaryWriter apply;
+    writeProtoString(apply, 10, peerUid);
+    writeProtoString(apply, 20, message.fileUuid);
+    writeProtoUInt(apply, 30, 2);
+    const std::string &fileIdCrc =
+        message.fileHash.empty() ? message.fileMd5 : message.fileHash;
+    writeProtoString(apply, 60, fileIdCrc);
+    writeProtoUInt(apply, 601, 0);
+
+    BinaryWriter request;
+    writeProtoUInt(request, 1, 1200);
+    writeProtoUInt(request, 2, 1);
+    writeProtoMessage(request, 14, apply.data());
+    writeProtoUInt(request, 101, 3);
+    writeProtoUInt(request, 102, 1);
+    writeProtoUInt(request, 200, 1);
+    const Bytes response = requestService(
+        "OidbSvcTrpcTcp.0xe37_1200",
+        buildOidbEnvelope(0xe37, 1200, request.take()));
+    debugDump("file-url-response", response);
+    Bytes oidbBody;
+    for (const auto &field : parseProtoFields(response)) {
+        if (field.number == 4 && field.wire == 2) oidbBody = field.data;
+    }
+    Bytes applyResponse;
+    for (const auto &field : parseProtoFields(oidbBody)) {
+        if (field.number == 14 && field.wire == 2) applyResponse = field.data;
+    }
+    std::string downloadUrl;
+    std::string domain;
+    std::string fileDomain;
+    std::string cookie;
+    Bytes downloadKey;
+    for (const auto &field : parseProtoFields(applyResponse)) {
+        if (field.number != 30 || field.wire != 2) continue;
+        for (const auto &info : parseProtoFields(field.data)) {
+            if (info.number == 50 && info.wire == 2) {
+                downloadUrl.assign(info.data.begin(), info.data.end());
+            } else if (info.number == 90 && info.wire == 2) {
+                domain.assign(info.data.begin(), info.data.end());
+            } else if (info.number == 120 && info.wire == 2) {
+                for (const auto &cookieField : parseProtoFields(info.data)) {
+                    if (cookieField.number != 102
+                        || cookieField.wire != 2) continue;
+                    for (const auto &entry :
+                         parseProtoFields(cookieField.data)) {
+                        if (entry.number == 9 && entry.wire == 2) {
+                            cookie.assign(
+                                entry.data.begin(), entry.data.end());
+                        } else if (entry.number == 8 && entry.wire == 2) {
+                            downloadKey = entry.data;
+                        } else if (entry.number == 11 && entry.wire == 2) {
+                            fileDomain.assign(
+                                entry.data.begin(), entry.data.end());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!downloadKey.empty() && !fileDomain.empty()) {
+        const auto encodedKey = hexLower(downloadKey);
+        std::string url = "https://" + fileDomain + "/ftn_handler/"
+            + std::string(encodedKey.begin(), encodedKey.end())
+            + "/?fname=" + percentEncodeFileName(message.fileName);
+        return appendInternalCookie(std::move(url), cookie);
+    }
+    if (!downloadUrl.empty()) {
+        const auto replaceSchemeSpace = [&](std::string_view prefix) {
+            const std::string spaced(prefix);
+            const std::size_t position = downloadUrl.find(spaced);
+            if (position != std::string::npos) {
+                downloadUrl.replace(position, spaced.size(),
+                                    prefix.substr(0, prefix.size() - 1));
+            }
+        };
+        replaceSchemeSpace("http:// ");
+        replaceSchemeSpace("https:// ");
+        if (!domain.empty()) {
+            const std::size_t scheme = downloadUrl.find("://");
+            const std::size_t path = scheme == std::string::npos
+                ? std::string::npos
+                : downloadUrl.find('/', scheme + 3);
+            if (path != std::string::npos) {
+                if (domain.rfind("https://", 0) == 0) {
+                    downloadUrl = domain + downloadUrl.substr(path);
+                } else if (domain.rfind("http://", 0) == 0) {
+                    downloadUrl =
+                        "https://" + domain.substr(7) + downloadUrl.substr(path);
+                } else {
+                    downloadUrl = "https://" + domain + downloadUrl.substr(path);
+                }
+            }
+        }
+        return appendInternalCookie(std::move(downloadUrl), cookie);
+    }
+    const std::string fallback = urlFromProto(response);
+    if (!fallback.empty()) return appendInternalCookie(fallback, cookie);
+    throw std::runtime_error("QQ file download URL is unavailable");
+}
+
 bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload,
                           int wakeFd)
 {
@@ -3600,6 +4194,17 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
                 }
             }
         }
+        if (field.number == 15 && field.wire == 2) {
+            for (const auto &transfer : parseProtoFields(field.data)) {
+                if (transfer.number == 1 && transfer.wire == 0
+                    && transfer.value != 0) {
+                    toUin = transfer.value;
+                } else if (transfer.number == 8 && transfer.wire == 2) {
+                    result.toUid.assign(
+                        transfer.data.begin(), transfer.data.end());
+                }
+            }
+        }
     }
     for (const auto &field : parseProtoFields(content)) {
         if (field.number == 1 && field.wire == 0) {
@@ -3612,19 +4217,50 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
     }
 
     Bytes richText;
+    Bytes msgContent;
     for (const auto &field : parseProtoFields(body)) {
         if (field.number == 1 && field.wire == 2) richText = field.data;
+        if (field.number == 2 && field.wire == 2) msgContent = field.data;
     }
     if (!richText.empty()) parseRichText(richText, result);
+    if (!msgContent.empty()) {
+        debugDump("message-content", msgContent);
+        parseFileExtra(msgContent, result);
+        if (result.mediaKind != MediaKind::NoMedia && result.text.empty()) {
+            result.mediaOnly = true;
+            result.text = result.mediaKind == MediaKind::File
+                ? "[文件] " + result.fileName
+                : result.mediaKind == MediaKind::Video ? "[视频]" : "[图片]";
+        }
+    }
 
     result.fromUin = fromUin;
     result.outgoing =
-        (result.type == 166 || result.type == 82) && fromUin == selfUin;
+        (result.type == 166 || result.type == 82 || result.type == 529)
+        && fromUin == selfUin;
     if (result.type == 82 && groupUin != 0) {
         result.chatUin = groupUin;
         result.chatName = groupName;
-    } else if (result.type == 166) {
+    } else if (result.type == 166 || result.type == 529) {
         result.chatUin = fromUin == selfUin ? toUin : fromUin;
+        if (result.chatUin == 0) result.chatUin = toUin;
+        // QQ uses type 529 for C2C file messages. They still belong to a
+        // normal private-chat timeline and must page with type 166 history.
+        result.type = 166;
+    }
+    if (!msgContent.empty() && std::getenv("QQ_PROTOCOL_DEBUG")) {
+        std::fprintf(
+            stderr,
+            "file-content parsed type=%d from=%llu to=%llu chat=%llu "
+            "kind=%d file=%s size=%llu text=%s\n",
+            result.type,
+            static_cast<unsigned long long>(fromUin),
+            static_cast<unsigned long long>(toUin),
+            static_cast<unsigned long long>(result.chatUin),
+            static_cast<int>(result.mediaKind),
+            result.fileName.empty() ? "-" : result.fileName.c_str(),
+            static_cast<unsigned long long>(result.fileSize),
+            result.text.empty() ? "-" : result.text.c_str());
     }
     return result;
 }

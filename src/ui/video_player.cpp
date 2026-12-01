@@ -6,11 +6,37 @@
 #include <cerrno>
 #include <clocale>
 #include <cstdint>
+#include <string_view>
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <utility>
 
 namespace qq::ui {
+namespace {
+std::string takeInternalCookie(std::string &url)
+{
+    constexpr std::string_view marker = "#qqcookie=";
+    const std::size_t position = url.find(marker);
+    if (position == std::string::npos) return {};
+    std::string encoded = url.substr(position + marker.size());
+    url.resize(position);
+    if (encoded.size() % 2 != 0) return {};
+    std::string cookie;
+    const auto digit = [](char character) -> int {
+        if (character >= '0' && character <= '9') return character - '0';
+        if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+        if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t offset = 0; offset < encoded.size(); offset += 2) {
+        const int high = digit(encoded[offset]);
+        const int low = digit(encoded[offset + 1]);
+        if (high < 0 || low < 0) return {};
+        cookie.push_back(static_cast<char>((high << 4) | low));
+    }
+    return cookie;
+}
+} // namespace
 
 VideoPlayer::~VideoPlayer()
 {
@@ -21,6 +47,8 @@ bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
 {
     close();
     if (window == 0 || url.empty()) return false;
+    std::string cleanUrl = url;
+    const std::string cookie = takeInternalCookie(cleanUrl);
     // libmpv parses media timestamps and filters with the C numeric locale.
     std::setlocale(LC_NUMERIC, "C");
     player_ = mpv_create();
@@ -66,15 +94,21 @@ bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
         {"sub-auto", "no"},
         {"cover-art-auto", "no"},
         {"audio-client-name", "QQ"},
-        {"http-header-fields",
-         "User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1),"
-         "Referer: https://im.qq.com/"},
     };
     for (const auto &[name, value] : options) {
         if (mpv_set_option_string(player_, name, value) < 0) {
             close();
             return false;
         }
+    }
+    std::string headers =
+        "User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1),"
+        "Referer: https://im.qq.com/";
+    if (!cookie.empty()) headers += ",Cookie: " + cookie;
+    if (mpv_set_option_string(
+            player_, "http-header-fields", headers.c_str()) < 0) {
+        close();
+        return false;
     }
     std::int64_t windowId = static_cast<std::int64_t>(window);
     if (mpv_set_option(player_, "wid", MPV_FORMAT_INT64, &windowId) < 0
@@ -92,7 +126,8 @@ bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
         close();
         return false;
     }
-    const char *command[] = {"loadfile", url.c_str(), "replace", nullptr};
+    const char *command[] = {
+        "loadfile", cleanUrl.c_str(), "replace", nullptr};
     const int result = mpv_command(player_, command);
     if (result < 0) {
         close();

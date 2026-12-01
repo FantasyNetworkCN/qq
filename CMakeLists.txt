@@ -80,6 +80,14 @@ add_library(qq_gif STATIC src/ui/gif_image.cpp)
 target_include_directories(qq_gif PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qq_gif PUBLIC ${GIF_LIBRARY})
 
+add_library(qq_file_downloader STATIC src/ui/file_downloader.cpp)
+target_include_directories(qq_file_downloader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qq_file_downloader PUBLIC
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+)
+
 add_executable(qq
         src/main.cpp
         src/ui/x11composer.cpp
@@ -119,6 +127,7 @@ target_link_libraries(qq PRIVATE
         qq_composer
         qq_image_loader
         qq_gif
+        qq_file_downloader
         PkgConfig::DBUS
         PkgConfig::MPV
         PkgConfig::AVFORMAT
@@ -150,6 +159,10 @@ if(BUILD_TESTING)
     add_executable(qq_chat_history_tests tests/test_chat_history.cpp)
     target_include_directories(qq_chat_history_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME qq_chat_history_tests COMMAND qq_chat_history_tests)
+
+    add_executable(qq_file_downloader_tests tests/test_file_downloader.cpp)
+    target_link_libraries(qq_file_downloader_tests PRIVATE qq_file_downloader)
+    add_test(NAME qq_file_downloader_tests COMMAND qq_file_downloader_tests)
 
     add_executable(qq_photo_viewer_tests tests/test_photo_viewer.cpp)
     target_include_directories(qq_photo_viewer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

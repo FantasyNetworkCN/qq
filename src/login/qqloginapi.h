@@ -56,7 +56,9 @@ public:
         const std::string &, const std::string &, const std::string &,
         bool, bool, qq::MediaKind, const std::string &, const std::string &,
         bool, bool, std::uint64_t, std::vector<qq::FaceSpan>,
-        std::optional<qq::ReplyQuote>)>;
+        std::optional<qq::ReplyQuote>, const std::string &, std::uint64_t,
+        const std::string &, const std::string &, const std::string &,
+        const std::string &)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using SendErrorCallback = std::function<void(
@@ -70,6 +72,8 @@ public:
         std::int64_t, std::uint64_t, int, bool, bool)>;
     using PinnedCallback = std::function<void(
         int, std::uint64_t, int, const std::string &)>;
+    using FileUrlCallback = std::function<void(
+        std::uint64_t, const std::string &, const std::string &)>;
 
     QqLoginApi();
     ~QqLoginApi();
@@ -88,6 +92,14 @@ public:
                    int type, std::uint64_t localId);
     void loadHistory(std::uint64_t uin, const std::string &uid, int type,
                      qq::HistoryCursor cursor);
+    void resolveFileUrl(std::uint64_t localId, std::uint64_t chatUin,
+                        int type, const std::string &peerUid,
+                        const std::string &fileId,
+                        const std::string &fileUuid,
+                        const std::string &fileHash,
+                        const std::string &fileMd5,
+                        const std::string &fileName,
+                        std::uint64_t fileSize);
     void shutdown();
     void readEvents();
     int eventFd() const;
@@ -105,6 +117,7 @@ public:
     HistoryDoneCallback onHistoryDone;
     RecentCallback onRecent;
     PinnedCallback onPinned;
+    FileUrlCallback onFileUrl;
 
 private:
     void workerLoop();
@@ -158,6 +171,21 @@ private:
     };
     std::mutex historyMutex_;
     std::deque<HistoryRequest> historyRequests_;
+    struct FileUrlRequest
+    {
+        std::uint64_t localId = 0;
+        std::uint64_t chatUin = 0;
+        int type = 0;
+        std::string peerUid;
+        std::string fileId;
+        std::string fileUuid;
+        std::string fileHash;
+        std::string fileMd5;
+        std::string fileName;
+        std::uint64_t fileSize = 0;
+    };
+    std::mutex fileUrlMutex_;
+    std::deque<FileUrlRequest> fileUrlRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;
     std::unordered_set<std::string> emittedPinned_;
 };

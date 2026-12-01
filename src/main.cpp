@@ -3,6 +3,7 @@
 #include "qqsign.h"
 #include "ui/chat_history.h"
 #include "ui/desktop_notify.h"
+#include "ui/file_downloader.h"
 #include "ui/gif_image.h"
 #include "ui/image_loader.h"
 #include "ui/image_picker.h"
@@ -57,6 +58,8 @@ constexpr int kSendSide = 52;
 constexpr int kAttachSide = 44;
 constexpr int kPhotoCardSide = 148;
 constexpr int kQuoteHeight = 58;
+constexpr int kFileCardWidth = 340;
+constexpr int kFileCardHeight = 78;
 // Leave room under the application's 100 MiB budget for image caches and I/O.
 constexpr std::size_t kMessageCacheBytes = 48 * 1024 * 1024;
 
@@ -166,6 +169,12 @@ struct ChatItem
         std::uint64_t mediaId = 0;
         std::string mediaUrl;
         std::string mediaDownloadUrl;
+        std::string fileName;
+        std::uint64_t fileSize = 0;
+        std::string fileId;
+        std::string fileUuid;
+        std::string fileHash;
+        std::string fileMd5;
         bool mediaOnly = false;
         bool mediaAnimated = false;
         std::uint64_t sequence = 0;
@@ -181,6 +190,9 @@ struct ChatItem
             return 2 * sizeof(Message) + senderName.capacity()
                 + text.capacity() + mediaUrl.capacity()
                 + mediaDownloadUrl.capacity()
+                + fileName.capacity() + fileId.capacity()
+                + fileUuid.capacity() + fileHash.capacity()
+                + fileMd5.capacity()
                 + extraMediaIds.capacity() * sizeof(std::uint64_t)
                 + faces.capacity() * sizeof(qq::FaceSpan)
                 + (reply ? reply->text.capacity() : 0);
@@ -235,6 +247,30 @@ struct App
     };
     std::vector<PhotoCard> photoCards;
     qq::ui::PhotoClick photoClick;
+    struct FileCard
+    {
+        qq::ui::ComposerBox bounds;
+        std::uint64_t id = 0;
+        std::string url;
+        std::string fileName;
+        std::string fileId;
+        std::string fileUuid;
+        std::string fileHash;
+        std::string fileMd5;
+        std::uint64_t fileSize = 0;
+        std::uint64_t chatUin = 0;
+        int chatType = 0;
+    };
+    std::vector<FileCard> fileCards;
+    struct FileState
+    {
+        bool resolving = false;
+        std::string error;
+        std::string fileName;
+        std::uint64_t fileSize = 0;
+    };
+    std::unordered_map<std::uint64_t, FileState> fileStates;
+    qq::ui::FileDownloader fileDownloader;
     struct PhotoViewer
     {
         enum class State { Loading, Ready, Failed };
@@ -847,6 +883,32 @@ std::string formatChatTime(std::int64_t epoch)
         std::strftime(buffer, sizeof(buffer), "%Y/%m/%d", &local);
     }
     return buffer;
+}
+
+std::string formatFileSize(std::uint64_t bytes)
+{
+    if (bytes == 0) return "大小未知";
+    static constexpr std::array<const char *, 5> units{
+        "B", "KiB", "MiB", "GiB", "TiB"};
+    double value = static_cast<double>(bytes);
+    std::size_t unit = 0;
+    while (value >= 1024.0 && unit + 1 < units.size()) {
+        value /= 1024.0;
+        ++unit;
+    }
+    char buffer[48]{};
+    if (unit == 0) {
+        std::snprintf(buffer, sizeof(buffer), "%.0f %s", value, units[unit]);
+    } else {
+        std::snprintf(buffer, sizeof(buffer), "%.1f %s", value, units[unit]);
+    }
+    return buffer;
+}
+
+std::string formatDownloadSpeed(double bytesPerSecond)
+{
+    if (bytesPerSecond < 0.1) return "0 B/s";
+    return formatFileSize(static_cast<std::uint64_t>(bytesPerSecond)) + "/s";
 }
 
 std::string topBarChatName(const ChatItem &chat)
@@ -1467,6 +1529,7 @@ void renderMain(App &app)
 {
     ensureMainBuffer(app);
     app.photoCards.clear();
+    app.fileCards.clear();
     app.animatedMedia.clear();
     app.nextAvatarRetry = Clock::time_point::max();
     const int width = app.windowWidth;
@@ -1638,6 +1701,7 @@ void renderMain(App &app)
                 const ChatItem::Message *message = nullptr;
                 MediaImage *media = nullptr;
                 bool photo = false;
+                bool file = false;
                 std::vector<MessageLine> lines;
                 std::string sender;
                 int statusHeight = 0;
@@ -1669,6 +1733,7 @@ void renderMain(App &app)
                 bubble.message = &*iterator;
                 bubble.photo = iterator->mediaKind == MediaKind::Image
                     || iterator->mediaKind == MediaKind::Video;
+                bubble.file = iterator->mediaKind == MediaKind::File;
                 bubble.media = app.thumbnails.get(iterator->mediaId);
                 bubble.mediaCount = iterator->mediaKind == MediaKind::Image
                     ? 1 + static_cast<int>(iterator->extraMediaIds.size()) : 1;
@@ -1679,9 +1744,20 @@ void renderMain(App &app)
                 bubble.mediaTile = bubble.mediaCount > 1 ? 112 : kPhotoCardSide;
                 bubble.mediaGridHeight = bubble.mediaRows * bubble.mediaTile
                     + std::max(0, bubble.mediaRows - 1) * 6;
-                const bool visual = bubble.photo || bubble.media;
+                const bool visual = bubble.photo || bubble.media || bubble.file;
                 if (!iterator->text.empty() && (!visual || !iterator->mediaOnly)) {
                     bubble.lines = wrapMessageText(app, *iterator, wrapWidth);
+                }
+                if (bubble.photo && iterator->mediaOnly
+                    && !iterator->fileName.empty()) {
+                    ChatItem::Message caption = *iterator;
+                    caption.faces.clear();
+                    caption.text = iterator->fileName;
+                    if (iterator->fileSize != 0) {
+                        caption.text += "\n"
+                            + formatFileSize(iterator->fileSize);
+                    }
+                    bubble.lines = wrapMessageText(app, caption, wrapWidth);
                 }
                 if (!iterator->outgoing) {
                     bubble.sender = iterator->senderName;
@@ -1696,7 +1772,8 @@ void renderMain(App &app)
                     bubble.photo
                         ? bubble.mediaColumns * bubble.mediaTile
                             + std::max(0, bubble.mediaColumns - 1) * 6
-                        : bubble.media ? bubble.media->width : 0;
+                        : bubble.media ? bubble.media->width
+                        : bubble.file ? kFileCardWidth : 0;
                 if (iterator->reply) {
                     const auto &quote = *iterator->reply;
                     const auto previewWidth = textWidth(app, app.bodyFont, quote.text);
@@ -1713,7 +1790,8 @@ void renderMain(App &app)
                     std::clamp(maximumLineWidth + 40, 140, maximumBubbleWidth);
                 const int mediaHeight =
                     (bubble.photo ? bubble.mediaGridHeight
-                                  : bubble.media ? bubble.media->height : 0)
+                                  : bubble.media ? bubble.media->height
+                                  : bubble.file ? kFileCardHeight : 0)
                     + (visual ? 20 : 0);
                 bubble.statusHeight =
                     iterator->outgoing && iterator->statusVisible
@@ -1819,6 +1897,124 @@ void renderMain(App &app)
                              incoming ? app.mutedColor : app.onPrimaryContainerColor,
                              quoteX + 14, quoteY + 37,
                              fitQuoteLine(app, preview, bubble.width - 48));
+                }
+                if (bubble.file) {
+                    const int cardX = bubbleX + 10;
+                    const int cardY = contentY + 10;
+                    const int cardHeight = kFileCardHeight - 6;
+                    const int cardWidth = bubble.width - 20;
+                    fillRoundedRect(app, cardX, cardY, cardWidth, cardHeight,
+                                    12, incoming ? kSurfaceContainerHighest
+                                                 : 0x0b5d91);
+                    fillRoundedRect(app, cardX + 10, cardY + 10, 38, 46,
+                                    9, incoming ? kSurfaceContainer : 0x0a527f);
+
+                    std::string extension = "FILE";
+                    const std::size_t dot = message.fileName.find_last_of('.');
+                    if (dot != std::string::npos
+                        && dot + 1 < message.fileName.size()) {
+                        extension = message.fileName.substr(dot + 1);
+                        if (extension.size() > 4) extension.resize(4);
+                        std::transform(
+                            extension.begin(), extension.end(),
+                            extension.begin(), [](unsigned char character) {
+                                return static_cast<char>(std::toupper(character));
+                            });
+                    }
+                    drawText(app, app.bodyFont,
+                             incoming ? app.buttonColor
+                                      : app.onPrimaryContainerColor,
+                             cardX + 29
+                                 - textWidth(app, app.bodyFont, extension) / 2,
+                             cardY + 38, extension);
+                    drawText(app, app.titleFont,
+                             incoming ? app.textColor
+                                      : app.onPrimaryContainerColor,
+                             cardX + 60, cardY + 27,
+                             ellipsizeText(app, app.titleFont,
+                                           message.fileName,
+                                           cardWidth - 76));
+
+                    std::string detail = formatFileSize(message.fileSize);
+                    double progress = -1.0;
+                    if (const auto state = app.fileStates.find(message.mediaId);
+                        state != app.fileStates.end() && state->second.resolving) {
+                        detail = "正在获取下载地址…";
+                    } else if (state != app.fileStates.end()
+                               && !state->second.error.empty()) {
+                        detail = state->second.error + " · 点击重试";
+                    }
+                    if (const auto downloading =
+                            app.fileDownloader.snapshot(message.mediaId)) {
+                        if (downloading->total) {
+                            progress = std::clamp(
+                                static_cast<double>(downloading->bytes)
+                                    / static_cast<double>(downloading->total),
+                                0.0, 1.0);
+                        }
+                        switch (downloading->state) {
+                        case qq::ui::FileDownloader::State::Queued:
+                            detail = formatFileSize(message.fileSize)
+                                + " · 等待下载…";
+                            break;
+                        case qq::ui::FileDownloader::State::Downloading:
+                            detail = formatFileSize(message.fileSize) + " · "
+                                + formatDownloadSpeed(
+                                    downloading->bytesPerSecond);
+                            if (progress >= 0.0) {
+                                detail += " · "
+                                    + std::to_string(static_cast<int>(
+                                        progress * 100.0)) + "%";
+                            }
+                            break;
+                        case qq::ui::FileDownloader::State::Completed:
+                            detail = formatFileSize(message.fileSize)
+                                + " · 已保存到下载目录/QQ";
+                            progress = 1.0;
+                            break;
+                        case qq::ui::FileDownloader::State::Failed:
+                            detail = downloading->error.empty()
+                                ? "下载失败，点击重试"
+                                : downloading->error + "，点击重试";
+                            progress = 0.0;
+                            break;
+                        case qq::ui::FileDownloader::State::Idle:
+                            break;
+                        }
+                    }
+                    if (detail == formatFileSize(message.fileSize)) {
+                        detail += " · 点击下载";
+                    }
+                    drawText(app, app.bodyFont,
+                             incoming ? app.mutedColor
+                                      : app.onPrimaryContainerColor,
+                             cardX + 60, cardY + 49,
+                             ellipsizeText(app, app.bodyFont, detail,
+                                           cardWidth - 76));
+                    if (progress >= 0.0) {
+                        const int barX = cardX + 12;
+                        const int barY = cardY + cardHeight - 10;
+                        const int barWidth = cardWidth - 24;
+                        fillRoundedRect(app, barX, barY, barWidth, 4, 2,
+                                        incoming ? kSurfaceContainer
+                                                 : 0x0a527f);
+                        if (progress > 0.0) {
+                            fillRoundedRect(
+                                app, barX, barY,
+                                std::max(2, static_cast<int>(
+                                    barWidth * progress)),
+                                4, 2, incoming ? kPrimary : 0xffffff);
+                        }
+                    }
+                    if (message.mediaId && cardY < messageBottom) {
+                        app.fileCards.push_back({
+                            {cardX, cardY, cardWidth,
+                             std::min(cardHeight, messageBottom - cardY)},
+                            message.mediaId, message.mediaDownloadUrl,
+                            message.fileName, message.fileId, message.fileUuid,
+                            message.fileHash, message.fileMd5, message.fileSize,
+                            selected->uin, selected->type});
+                    }
                 }
                 if (bubble.photo) {
                     if (bubble.mediaCount > 1) {
@@ -1952,7 +2148,8 @@ void renderMain(App &app)
                     }
                 }
                 int textY = contentY + (bubble.photo ? bubble.mediaGridHeight + 38
-                                       : bubble.media ? bubble.media->height + 38 : 25);
+                                       : bubble.media ? bubble.media->height + 38
+                                       : bubble.file ? kFileCardHeight + 38 : 25);
                 for (const auto &line : bubble.lines) {
                     int textX = bubbleX + 18;
                     for (const auto &run : line) {
@@ -2592,6 +2789,55 @@ bool handlePhotoWindowEvent(App &app, const XEvent &event)
     return true;
 }
 
+void startFileDownload(App &app, const App::FileCard &file)
+{
+    if (file.id == 0) return;
+    if (const auto snapshot = app.fileDownloader.snapshot(file.id)) {
+        if (snapshot->state == qq::ui::FileDownloader::State::Queued
+            || snapshot->state == qq::ui::FileDownloader::State::Downloading
+            || snapshot->state == qq::ui::FileDownloader::State::Completed) {
+            return;
+        }
+    }
+    auto &state = app.fileStates[file.id];
+    if (state.resolving) return;
+    state.error.clear();
+    state.fileName = file.fileName;
+    state.fileSize = file.fileSize;
+    if (!file.url.empty()) {
+        state.resolving = false;
+        app.fileDownloader.request(
+            file.id, file.url, file.fileName, file.fileSize);
+        return;
+    }
+    if ((file.chatType == 82 && file.fileId.empty())
+        || (file.chatType != 82 && file.fileUuid.empty())) {
+        state.error = "文件下载地址不可用";
+        return;
+    }
+    std::string peerUid;
+    if (file.chatType != 82) {
+        const auto contact = app.contacts.find(file.chatUin);
+        if (contact != app.contacts.end()) peerUid = contact->second.uid;
+    }
+    state.resolving = true;
+    app.api.resolveFileUrl(
+        file.id, file.chatUin, file.chatType, peerUid,
+        file.fileId, file.fileUuid, file.fileHash,
+        file.fileMd5, file.fileName, file.fileSize);
+}
+
+bool handleFileClick(App &app, const XButtonEvent &mouse)
+{
+    if (mouse.button != Button1) return false;
+    for (const auto &file : app.fileCards) {
+        if (!file.bounds.contains(mouse.x, mouse.y)) continue;
+        startFileDownload(app, file);
+        return true;
+    }
+    return false;
+}
+
 bool handlePhotoClick(App &app, const XButtonEvent &mouse)
 {
     if (mouse.button != Button1) {
@@ -2907,6 +3153,8 @@ void showMainPage(App &app, const std::string &loginPayload)
     }
     app.page = Page::Main;
     app.photoCards.clear();
+    app.fileCards.clear();
+    app.fileStates.clear();
     app.photoClick = {};
     closePhotoViewer(app);
     app.canvas = app.mainBuffer;
@@ -3131,7 +3379,13 @@ int main()
                                bool mediaOnly,
                                bool mediaAnimated,
                                std::uint64_t sequence, std::vector<qq::FaceSpan> faces,
-                               std::optional<qq::ReplyQuote> reply) {
+                               std::optional<qq::ReplyQuote> reply,
+                               const std::string &fileName,
+                               std::uint64_t fileSize,
+                               const std::string &fileId,
+                               const std::string &fileUuid,
+                               const std::string &fileHash,
+                               const std::string &fileMd5) {
         if (chatUin == 0) return;
         const bool viewingThisChat = app.windowFocused
             && app.selectedChat >= 0
@@ -3202,7 +3456,11 @@ int main()
                     if (message.sequence && sequence) return message.sequence == sequence;
                     if (message.faces != faces || message.reply != reply
                         || message.mediaUrl != mediaUrl
-                        || message.mediaDownloadUrl != mediaDownloadUrl) return false;
+                        || message.mediaDownloadUrl != mediaDownloadUrl
+                        || message.fileName != fileName
+                        || message.fileSize != fileSize
+                        || message.fileId != fileId
+                        || message.fileUuid != fileUuid) return false;
                     return true;
                 });
         if (optimistic) {
@@ -3232,9 +3490,11 @@ int main()
             ChatItem::Message message{outgoing, fromUin, std::move(sender), text, time,
                  mediaKind,
                  mediaUrl.empty() && mediaDownloadUrl.empty()
+                         && fileName.empty()
                      ? 0 : ++app.nextMediaId,
                  mediaUrl,
-                 mediaDownloadUrl, mediaOnly, mediaAnimated, sequence,
+                 mediaDownloadUrl, fileName, fileSize, fileId, fileUuid,
+                 fileHash, fileMd5, mediaOnly, mediaAnimated, sequence,
                  std::move(faces), std::move(reply)};
             const auto size = message.storageSize();
             if (app.messageBytes + size > kMessageCacheBytes) {
@@ -3442,13 +3702,29 @@ int main()
         }
         app.mainDirty = true;
     };
+    app.api.onFileUrl = [&app](std::uint64_t localId, const std::string &url,
+                               const std::string &error) {
+        auto &state = app.fileStates[localId];
+        state.resolving = false;
+        if (!url.empty()) {
+            state.error.clear();
+            app.fileDownloader.request(
+                localId, url, state.fileName, state.fileSize);
+        } else {
+            state.error =
+                error.empty() ? "无法获取文件下载地址" : error;
+        }
+        app.mainDirty = true;
+    };
     app.assetLoader.start();
+    app.fileDownloader.start();
     app.api.start();
     render(app);
 
     int x11Fd = ConnectionNumber(app.display);
     int eventFd = app.api.eventFd();
     const int assetFd = app.assetLoader.eventFd();
+    const int fileFd = app.fileDownloader.eventFd();
     bool running = true;
     while (running) {
         const int videoFd = app.photoViewer && app.photoViewer->videoPlayer
@@ -3458,6 +3734,7 @@ int main()
             {eventFd, POLLIN, 0},
             {assetFd, POLLIN, 0},
             {videoFd, POLLIN, 0},
+            {fileFd, POLLIN, 0},
         };
         int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
         if (app.page == Page::Main && app.nextAvatarRetry != Clock::time_point::max()) {
@@ -3531,6 +3808,10 @@ int main()
             }
             if (!results.empty() && app.page == Page::Main) render(app);
         }
+        if (fileFd >= 0 && (fds[4].revents & POLLIN)) {
+            app.fileDownloader.readEvents();
+            if (app.page == Page::Main) render(app);
+        }
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
@@ -3579,7 +3860,8 @@ int main()
                     }
                     continue;
                 }
-                if (handlePhotoClick(app, mouse)) {
+                if (handleFileClick(app, mouse)
+                    || handlePhotoClick(app, mouse)) {
                     render(app);
                     continue;
                 }
@@ -3703,6 +3985,7 @@ int main()
     }
     app.api.shutdown();
     app.assetLoader.shutdown();
+    app.fileDownloader.shutdown();
     closePhotoViewer(app);
     if (app.qrImage) {
         app.qrImage->data = nullptr;

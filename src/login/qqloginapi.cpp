@@ -430,6 +430,23 @@ void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
     wakeWorker();
 }
 
+void QqLoginApi::resolveFileUrl(
+    std::uint64_t localId, std::uint64_t chatUin, int type,
+    const std::string &peerUid, const std::string &fileId,
+    const std::string &fileUuid, const std::string &fileHash,
+    const std::string &fileMd5, const std::string &fileName,
+    std::uint64_t fileSize)
+{
+    if (localId == 0 || chatUin == 0
+        || (type == 82 && fileId.empty())
+        || (type != 82 && fileUuid.empty())) return;
+    const std::lock_guard lock(fileUrlMutex_);
+    fileUrlRequests_.push_back({
+        localId, chatUin, type, peerUid, fileId, fileUuid,
+        fileHash, fileMd5, fileName, fileSize});
+    wakeWorker();
+}
+
 void QqLoginApi::wakeWorker()
 {
     if (workerWakeFd_ < 0) return;
@@ -518,7 +535,7 @@ void QqLoginApi::readEvents()
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
         } else if ((kind == "message" || kind == "history_message")
-                   && fields.size() == 17) {
+                   && fields.size() == 23) {
             try {
                 const std::uint64_t chatUin =
                     std::stoull(std::string(fields[1]));
@@ -540,7 +557,13 @@ void QqLoginApi::readEvents()
                               fields[12] == "1",
                               fields[13] == "1",
                               std::stoull(std::string(fields[14])),
-                              decodeFaces(fields[15]), decodeReply(fields[16]));
+                              decodeFaces(fields[15]), decodeReply(fields[16]),
+                              decodeText(std::string(fields[17])),
+                              std::stoull(std::string(fields[18])),
+                              decodeText(std::string(fields[19])),
+                              decodeText(std::string(fields[20])),
+                              decodeText(std::string(fields[21])),
+                              decodeText(std::string(fields[22])));
                 }
             } catch (const std::exception &) {
             }
@@ -560,7 +583,16 @@ void QqLoginApi::readEvents()
                 onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
                           166, 0, 0, "", "", std::string(fields[2]),
                           true, false, qq::MediaKind::NoMedia, {}, {}, false,
-                          false, 0, {}, {});
+                          false, 0, {}, {}, {}, 0, {}, {}, {}, {});
+            }
+        } else if (kind == "file_url" && fields.size() >= 4) {
+            try {
+                if (onFileUrl) {
+                    onFileUrl(std::stoull(std::string(fields[1])),
+                              decodeText(std::string(fields[2])),
+                              std::string(fields[3]));
+                }
+            } catch (const std::exception &) {
             }
         } else if (kind == "message_send_error" && fields.size() >= 5) {
             try {
@@ -891,7 +923,7 @@ void QqLoginApi::messageLoop()
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
                           + "\t1\t\t\t" + encodeText(outgoing.text)
-                          + "\t0\t\t\t0\t0\t0\t\t");
+                          + "\t0\t\t\t0\t0\t0\t\t\t\t0\t\t\t\t");
             } catch (const std::exception &error) {
                 if (outgoing.imageMessage || outgoing.batchMessage) {
                     emitEvent("image_send_error\t"
@@ -909,9 +941,41 @@ void QqLoginApi::messageLoop()
             }
         }
 
+        FileUrlRequest fileUrl;
+        bool hasFileUrl = false;
+        {
+            const std::lock_guard lock(fileUrlMutex_);
+            if (!fileUrlRequests_.empty()) {
+                fileUrl = std::move(fileUrlRequests_.front());
+                fileUrlRequests_.pop_front();
+                hasFileUrl = true;
+            }
+        }
+        if (hasFileUrl) {
+            try {
+                qq::wtlogin::IncomingMessage message;
+                message.type = fileUrl.type;
+                message.chatUin = fileUrl.chatUin;
+                message.fileId = fileUrl.fileId;
+                message.fileUuid = fileUrl.fileUuid;
+                message.fileHash = fileUrl.fileHash;
+                message.fileMd5 = fileUrl.fileMd5;
+                message.fileName = fileUrl.fileName;
+                message.fileSize = fileUrl.fileSize;
+                message.mediaKind = qq::MediaKind::File;
+                const std::string url =
+                    session_->resolveFileUrl(message, fileUrl.peerUid);
+                emitEvent("file_url\t" + std::to_string(fileUrl.localId)
+                          + "\t" + encodeText(url) + "\t");
+            } catch (const std::exception &error) {
+                emitEvent("file_url\t" + std::to_string(fileUrl.localId)
+                          + "\t\t" + cleanField(error.what()));
+            }
+        }
+
         HistoryRequest history;
         bool hasHistory = false;
-        int idleWait = pendingBatch ? 50 : 400;
+        int idleWait = (pendingBatch || hasFileUrl) ? 50 : 400;
         {
             const std::lock_guard lock(historyMutex_);
             if (!historyRequests_.empty()) {
@@ -1050,6 +1114,39 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
                                      bool history)
 {
     qq::wtlogin::IncomingMessage outgoing = message;
+    if ((outgoing.mediaKind == qq::MediaKind::Image
+         || outgoing.mediaKind == qq::MediaKind::Video)
+        && outgoing.mediaUrl.empty()
+        && outgoing.mediaDownloadUrl.empty()
+        && !outgoing.fileUuid.empty()) {
+        try {
+            const std::string peerUid =
+                outgoing.outgoing ? outgoing.toUid : outgoing.fromUid;
+            const std::string url =
+                session_->resolveFileUrl(outgoing, peerUid);
+            if (outgoing.mediaKind == qq::MediaKind::Video) {
+                outgoing.mediaDownloadUrl = url;
+            } else {
+                outgoing.mediaUrl = url;
+            }
+            if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+                std::fprintf(
+                    stderr,
+                    "file media url kind=%d peer=%s uuid=%s hash=%s "
+                    "result=%s\n",
+                    static_cast<int>(outgoing.mediaKind), peerUid.c_str(),
+                    outgoing.fileUuid.c_str(), outgoing.fileHash.c_str(),
+                    url.empty() ? "-" : url.c_str());
+            }
+        } catch (const std::exception &error) {
+            if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+                std::fprintf(
+                    stderr, "file media url failed kind=%d uuid=%s: %s\n",
+                    static_cast<int>(outgoing.mediaKind),
+                    outgoing.fileUuid.c_str(), error.what());
+            }
+        }
+    }
     if (outgoing.mediaKind == qq::MediaKind::Video) {
         if (!outgoing.mediaNode.empty()) {
             try {
@@ -1069,6 +1166,21 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
     }
     const auto messageTime = outgoing.time > 0
         ? message.time : static_cast<std::int64_t>(std::time(nullptr));
+    if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+        std::fprintf(
+            stderr,
+            "message chat=%llu type=%d from=%llu outgoing=%d history=%d kind=%d "
+            "time=%lld file=%s size=%llu text=%s\n",
+            static_cast<unsigned long long>(outgoing.chatUin),
+            outgoing.type,
+            static_cast<unsigned long long>(outgoing.fromUin),
+            outgoing.outgoing ? 1 : 0, history ? 1 : 0,
+            static_cast<int>(outgoing.mediaKind),
+            static_cast<long long>(messageTime),
+            outgoing.fileName.empty() ? "-" : outgoing.fileName.c_str(),
+            static_cast<unsigned long long>(outgoing.fileSize),
+            outgoing.text.empty() ? "-" : outgoing.text.c_str());
+    }
     emitEvent(std::string(history ? "history_message\t" : "message\t")
               + std::to_string(outgoing.chatUin) + "\t"
               + std::to_string(outgoing.type) + "\t"
@@ -1085,7 +1197,13 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
               + (outgoing.mediaAnimated ? "1" : "0") + "\t"
               + std::to_string(outgoing.sequence) + "\t"
               + encodeFaces(outgoing.faces) + "\t"
-              + encodeReply(outgoing.reply));
+              + encodeReply(outgoing.reply) + "\t"
+              + encodeText(outgoing.fileName) + "\t"
+              + std::to_string(outgoing.fileSize) + "\t"
+              + encodeText(outgoing.fileId) + "\t"
+              + encodeText(outgoing.fileUuid) + "\t"
+              + encodeText(outgoing.fileHash) + "\t"
+              + encodeText(outgoing.fileMd5));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)

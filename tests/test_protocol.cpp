@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <zlib.h>
 
 namespace {
 using Bytes = std::vector<std::uint8_t>;
@@ -190,6 +191,18 @@ Bytes messagePush(const Bytes &common)
     qq::BinaryWriter push;
     writeProtoMessage(push, 1, common);
     return push.take();
+}
+
+Bytes zlibCompressed(const std::string &text)
+{
+    uLongf size = compressBound(static_cast<uLong>(text.size()));
+    Bytes result(size);
+    require(compress2(result.data(), &size,
+                      reinterpret_cast<const Bytef *>(text.data()),
+                      static_cast<uLong>(text.size()), Z_BEST_SPEED) == Z_OK,
+            "failed to compress test rich message");
+    result.resize(size);
+    return result;
 }
 
 Bytes richGroupMessage(std::uint64_t sender, std::uint64_t group,
@@ -753,6 +766,151 @@ void testReplyQuote()
             "an ordinary mention must not be discarded without the auto-mention prefix");
 }
 
+void testGenericFiles()
+{
+    constexpr std::uint64_t selfUin = 100;
+    constexpr std::uint64_t peerUin = 200;
+    constexpr std::uint64_t groupUin = 300;
+    constexpr std::uint64_t sequence = 321;
+    const auto base = parseProto(messageCommon(
+        peerUin, selfUin, 0, 166, "", sequence, sequence));
+
+    qq::BinaryWriter file;
+    writeProtoString(file, 3, "file-uuid");
+    writeProtoMessage(file, 4, Bytes{0xde, 0xad, 0xbe, 0xef});
+    writeProtoString(file, 5, "archive.7z");
+    writeProtoUInt(file, 6, 123456789);
+    writeProtoString(file, 11, "https://file.example.test/download/archive.7z?rkey=x");
+    writeProtoString(file, 57, "file-id-crc");
+    qq::BinaryWriter fileExtra;
+    writeProtoMessage(fileExtra, 1, file.data());
+
+    qq::BinaryWriter body;
+    writeProtoMessage(body, 1, protoField(
+        parseProto(protoField(base, 3, 2).data), 1, 2).data);
+    writeProtoMessage(body, 2, fileExtra.data());
+    qq::BinaryWriter common;
+    writeProtoMessage(common, 1, protoField(base, 1, 2).data);
+    writeProtoMessage(common, 2, protoField(base, 2, 2).data);
+    writeProtoMessage(common, 3, body.data());
+    const auto parsed = qq::wtlogin::Session::parseMessagePush(
+        messagePush(common.take()), selfUin);
+    require(parsed.mediaKind == qq::MediaKind::File && parsed.mediaOnly,
+            "generic file content was not classified as a file");
+    require(parsed.fileName == "archive.7z"
+                && parsed.fileSize == 123456789
+                && parsed.fileUuid == "file-uuid"
+                && parsed.fileHash == "file-id-crc"
+                && parsed.fileMd5 == "deadbeef"
+                && parsed.mediaDownloadUrl
+                    == "https://file.example.test/download/archive.7z?rkey=x",
+            "generic file metadata or URL was lost");
+    require(parsed.text == "[文件] archive.7z",
+            "generic file fallback text is incorrect");
+
+    qq::BinaryWriter transfer;
+    writeProtoUInt(transfer, 1, peerUin);
+    writeProtoString(transfer, 8, "u_peer");
+    qq::BinaryWriter transferredRouting;
+    writeProtoUInt(transferredRouting, 1, selfUin);
+    writeProtoMessage(transferredRouting, 15, transfer.data());
+    qq::BinaryWriter transferredContent;
+    writeProtoUInt(transferredContent, 1, 529);
+    writeProtoUInt(transferredContent, 5, sequence);
+    writeProtoUInt(transferredContent, 6, sequence);
+    qq::BinaryWriter transferredBody;
+    writeProtoMessage(transferredBody, 2, fileExtra.data());
+    qq::BinaryWriter transferredCommon;
+    writeProtoMessage(transferredCommon, 1, transferredRouting.data());
+    writeProtoMessage(transferredCommon, 2, transferredContent.data());
+    writeProtoMessage(transferredCommon, 3, transferredBody.data());
+    const auto transferred = qq::wtlogin::Session::parseMessagePush(
+        messagePush(transferredCommon.take()), selfUin);
+    require(transferred.type == 166 && transferred.chatUin == peerUin
+                && transferred.outgoing
+                && transferred.mediaKind == qq::MediaKind::File
+                && transferred.fileName == "archive.7z",
+            "type 529 C2C file routing was not normalized to private chat");
+
+    qq::BinaryWriter imageFile;
+    writeProtoString(imageFile, 3, "image-uuid");
+    writeProtoString(imageFile, 5, "PHOTO.JPG");
+    writeProtoUInt(imageFile, 6, 4096);
+    writeProtoString(imageFile, 11, "https://file.example.test/photo.jpg");
+    qq::BinaryWriter imageExtra;
+    writeProtoMessage(imageExtra, 1, imageFile.data());
+    qq::BinaryWriter imageBody;
+    writeProtoMessage(imageBody, 2, imageExtra.data());
+    qq::BinaryWriter imageCommon;
+    writeProtoMessage(imageCommon, 1, protoField(base, 1, 2).data);
+    writeProtoMessage(imageCommon, 2, protoField(base, 2, 2).data);
+    writeProtoMessage(imageCommon, 3, imageBody.data());
+    const auto image = qq::wtlogin::Session::parseMessagePush(
+        messagePush(imageCommon.take()), selfUin);
+    require(image.mediaKind == qq::MediaKind::Image
+                && image.mediaUrl == "https://file.example.test/photo.jpg"
+                && image.mediaDownloadUrl.empty(),
+            "image file message did not use the image flow");
+
+    qq::BinaryWriter groupInfo;
+    writeProtoString(groupInfo, 2, "group-file-id");
+    writeProtoUInt(groupInfo, 3, 987654321);
+    writeProtoString(groupInfo, 4, "release.zip");
+    writeProtoString(groupInfo, 8, "00112233445566778899aabbccddeeff");
+    qq::BinaryWriter groupInner;
+    writeProtoMessage(groupInner, 2, groupInfo.data());
+    qq::BinaryWriter groupExtra;
+    writeProtoString(groupExtra, 2, "release.zip");
+    writeProtoMessage(groupExtra, 7, groupInner.data());
+    Bytes transValue{0x01};
+    transValue.push_back(static_cast<std::uint8_t>(
+        (groupExtra.data().size() >> 8) & 0xff));
+    transValue.push_back(static_cast<std::uint8_t>(
+        groupExtra.data().size() & 0xff));
+    transValue.insert(transValue.end(), groupExtra.data().begin(),
+                      groupExtra.data().end());
+    qq::BinaryWriter trans;
+    writeProtoUInt(trans, 1, 24);
+    writeProtoMessage(trans, 2, transValue);
+    qq::BinaryWriter groupRich;
+    addRichElement(groupRich, 5, trans.data());
+    const auto groupFile = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(
+            peerUin, groupUin, sequence, groupRich.data())), selfUin);
+    require(groupFile.mediaKind == qq::MediaKind::File
+                && groupFile.fileId == "group-file-id"
+                && groupFile.fileName == "release.zip"
+                && groupFile.fileSize == 987654321
+                && groupFile.fileMd5
+                    == "00112233445566778899aabbccddeeff",
+            "group file element metadata was not parsed");
+}
+
+void testForwardedChatRecord()
+{
+    const std::string xml =
+        "<?xml version='1.0' encoding='UTF-8' standalone=\"yes\"?> "
+        "<msg serviceID=\"35\" templateID=\"1\" action=\"viewMultiMsg\" "
+        "brief=\"[聊天记录]\" tSum=\"3\"><item layout=\"1\">"
+        "<title color=\"#000000\" size=\"34\">群聊的聊天记录</title>"
+        "<title color=\"#777777\" size=\"26\">成员: [图片]</title>"
+        "<summary>查看3条转发消息</summary></item>"
+        "<source name=\"群聊的聊天记录\"></source></msg>";
+    Bytes compressed{0x01};
+    const auto raw = zlibCompressed(xml);
+    compressed.insert(compressed.end(), raw.begin(), raw.end());
+    qq::BinaryWriter richMsg;
+    writeProtoMessage(richMsg, 1, compressed);
+    qq::BinaryWriter rich;
+    addRichElement(rich, 12, richMsg.data());
+    const auto message = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(200, 300, 400, rich.data())), 0);
+    require(message.mediaKind == qq::MediaKind::NoMedia && !message.mediaOnly,
+            "forwarded chat record was mistaken for an attachment");
+    require(message.text == "[聊天记录] 群聊的聊天记录",
+            "forwarded chat record label was not decoded");
+}
+
 void testGroupHistory()
 {
     using qq::wtlogin::buildGroupHistoryRequest;
@@ -1224,6 +1382,8 @@ int main(int argc, char **argv)
         testMessagePushParsing();
         testMixedRichText();
         testReplyQuote();
+        testGenericFiles();
+        testForwardedChatRecord();
         testGroupHistory();
         testDirectHistory();
         testInfoSyncParsing();

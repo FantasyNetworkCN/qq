@@ -267,9 +267,34 @@ Bytes decodeChunked(const Bytes &body)
     return result;
 }
 
+std::string takeInternalCookie(std::string &url)
+{
+    constexpr std::string_view marker = "#qqcookie=";
+    const std::size_t position = url.find(marker);
+    if (position == std::string::npos) return {};
+    std::string encoded = url.substr(position + marker.size());
+    url.resize(position);
+    if (encoded.size() % 2 != 0) return {};
+    std::string cookie;
+    cookie.reserve(encoded.size() / 2);
+    const auto digit = [](char character) -> int {
+        if (character >= '0' && character <= '9') return character - '0';
+        if (character >= 'a' && character <= 'f') return character - 'a' + 10;
+        if (character >= 'A' && character <= 'F') return character - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t offset = 0; offset < encoded.size(); offset += 2) {
+        const int high = digit(encoded[offset]);
+        const int low = digit(encoded[offset + 1]);
+        if (high < 0 || low < 0) return {};
+        cookie.push_back(static_cast<char>((high << 4) | low));
+    }
+    return cookie;
+}
+
 Bytes httpsGet(const std::string &host, const std::string &path,
               std::size_t maxResponse = 2 * 1024 * 1024,
-              int redirectDepth = 0)
+              int redirectDepth = 0, const std::string &cookie = {})
 {
     qq::TcpSocket socket;
     if (!socket.connect(host, 443, 8000)) return {};
@@ -288,12 +313,15 @@ Bytes httpsGet(const std::string &host, const std::string &path,
         return {};
     }
 
+    const std::string cookieHeader = cookie.empty()
+        ? std::string{} : "Cookie: " + cookie + "\r\n";
     const std::string request =
         "GET " + path + " HTTP/1.1\r\n"
         "Host: " + host + "\r\n"
         "User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)\r\n"
         "Accept: */*\r\n"
         "Accept-Encoding: identity\r\n"
+        + cookieHeader +
         "Referer: https://im.qq.com/\r\n"
         "Connection: close\r\n\r\n";
     std::size_t sent = 0;
@@ -407,10 +435,11 @@ Bytes httpsGet(const std::string &host, const std::string &path,
             if (slash != std::string::npos) {
                 return httpsGet(remainder.substr(0, slash),
                                 remainder.substr(slash), maxResponse,
-                                redirectDepth + 1);
+                                redirectDepth + 1, cookie);
             }
         } else if (location.starts_with('/')) {
-            return httpsGet(host, location, maxResponse, redirectDepth + 1);
+            return httpsGet(host, location, maxResponse,
+                            redirectDepth + 1, cookie);
         }
         return {};
     }
@@ -584,7 +613,9 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
 {
     constexpr std::string_view prefix = "https://";
     if (url.rfind(prefix, 0) != 0) return {};
-    const std::string remainder = url.substr(prefix.size());
+    std::string remaining = url.substr(prefix.size());
+    const std::string cookie = takeInternalCookie(remaining);
+    const std::string remainder = remaining;
     const std::size_t slash = remainder.find('/');
     if (slash == std::string::npos || slash == 0) return {};
     const std::string host = remainder.substr(0, slash);
@@ -655,17 +686,21 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
         return {};
     };
     if (original != path) {
-        auto full = decode(httpsGet(host, original, previewLimit));
+        auto full = decode(httpsGet(host, original, previewLimit, 0, cookie));
         if (!full.empty()) return full;
     }
-    return decode(httpsGet(host, path, preview ? previewLimit : 2 * 1024 * 1024));
+    return decode(httpsGet(
+        host, path, preview ? previewLimit : 2 * 1024 * 1024, 0, cookie));
 }
 
 std::vector<std::uint8_t> fetchVideoThumbnailPng(const std::string &url)
 {
     constexpr std::string_view prefix = "https://";
     if (url.rfind(prefix, 0) != 0) return {};
-    const std::string remainder = url.substr(prefix.size());
+    std::string remaining = url.substr(prefix.size());
+    const std::string cookie = takeInternalCookie(remaining);
+    const std::string remainder = remaining;
+    const std::string cleanUrl = std::string(prefix) + remainder;
     const std::size_t slash = remainder.find('/');
     if (slash == std::string::npos || slash == 0) return {};
     const std::string stablePath =
@@ -698,8 +733,13 @@ std::vector<std::uint8_t> fetchVideoThumbnailPng(const std::string &url)
     av_dict_set(&options, "user_agent",
                 "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)", 0);
     av_dict_set(&options, "referer", "https://im.qq.com/", 0);
+    if (!cookie.empty()) {
+        av_dict_set(&options, "cookies", cookie.c_str(), 0);
+        const std::string headers = "Cookie: " + cookie + "\r\n";
+        av_dict_set(&options, "headers", headers.c_str(), 0);
+    }
     av_dict_set(&options, "rw_timeout", "15000000", 0);
-    if (avformat_open_input(&format, url.c_str(), nullptr, &options) < 0
+    if (avformat_open_input(&format, cleanUrl.c_str(), nullptr, &options) < 0
         || avformat_find_stream_info(format, nullptr) < 0) {
         cleanup();
         return {};

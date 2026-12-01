@@ -124,6 +124,12 @@ struct IncomingMessage
     std::string mediaDownloadUrl;
     std::vector<std::uint8_t> mediaNode;
     std::vector<std::uint8_t> mediaThumbnailNode;
+    std::string fileName;
+    std::uint64_t fileSize = 0;
+    std::string fileId;
+    std::string fileUuid;
+    std::string fileHash;
+    std::string fileMd5;
     bool mediaOnly = false;
     bool mediaAnimated = false;
     std::vector<FaceSpan> faces;
@@ -235,6 +241,8 @@ public:
         std::uint64_t groupUin, std::uint64_t endSequence,
         std::uint32_t count = 30);
     std::string refreshMediaUrl(const IncomingMessage &message);
+    std::string resolveFileUrl(const IncomingMessage &message,
+                               const std::string &peerUid);
     static IncomingMessage parseMessagePush(
         const std::vector<std::uint8_t> &payload, std::uint64_t selfUin);
     static std::vector<RecentChat> parseInfoSyncPush(
