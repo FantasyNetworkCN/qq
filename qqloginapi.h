@@ -25,8 +25,6 @@ public:
     QqLoginApi();
     ~QqLoginApi();
 
-    static int runNodeMain();
-
     bool start();
     void refresh();
     void cancel();

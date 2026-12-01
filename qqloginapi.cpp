@@ -1,83 +1,13 @@
 #include "qqloginapi.h"
 
-#include <node.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
-#include <dlfcn.h>
 #include <fcntl.h>
 #include <json-c/json.h>
-#include <thread>
 #include <unistd.h>
 
-extern "C" void qq_magic_napi_register(napi_module *module)
-{
-    napi_module_register(module);
-}
-
-extern "C" int node_environment_stopping_shim(void *isolate)
-    __asm__("_ZN4node21IsEnvironmentStoppingEPN2v87IsolateE");
-
-extern "C" int node_environment_stopping_shim(void *isolate)
-{
-    (void)isolate;
-    return 0;
-}
-
 namespace {
-constexpr auto kBootstrap = R"JS(
-const fs=require("fs"),readline=require("readline"),os=require("os"),crypto=require("crypto"),path=require("path");
-const outFd=+process.env.QQ_LOGIN_EVENT_FD,inFd=+process.env.QQ_LOGIN_COMMAND_FD;
-const emit=(type,p={})=>{
- const raw=JSON.stringify({type,...p})+"\n";
- fs.writeSync(outFd,raw);
- try{fs.appendFileSync("native-events.jsonl",type==="logged_in"?"{\"type\":\"logged_in\",\"redacted\":true}\n":raw)}catch{}
-};
-const encodeArgs=a=>a.map(v=>{try{return typeof v==="string"?v:JSON.stringify(v,(k,x)=>typeof x==="bigint"?x.toString():Buffer.isBuffer(x)?{buffer:x.length}:x)}catch{return String(v)}});
-let s;
-try{
- const wrapperPath=process.env.QQ_WRAPPER_NODE;
- let pkg={};try{pkg=JSON.parse(fs.readFileSync(path.join(path.dirname(wrapperPath),"package.json"),"utf8"))}catch{}
- const clientVer=pkg.version||"3.2.35-54395",appVersion=clientVer.split("-")[0],buildVer=String(pkg.buildVersion||clientVer.split("-")[1]||"54395");
- const appId=String(pkg.appid?.linux||pkg.appid?.win32||"537391511");
- const qua=`V1_LNX_NQ_${appVersion}_${buildVer}_GW_B`;
- const w=require(wrapperPath);
- try{
-  const engine=w.NodeIQQNTWrapperEngine.get();
-  const root=process.cwd();
-  engine.initWithDeskTopConfig({
-   platform_type:7,app_type:8,app_version:appVersion,os_version:os.release(),
-   global_path_config:{desktopGlobalPath:root,mobileGlobalDBPath:root+"/nt_data",mobileGlobalDataPath:root+"/nt_data",mobileGlobalTempPath:root+"/tmp",base_path_prefix:root},
-   thumb_config:{maxSide:960,minSide:128,longLimit:960,density:1},
-   use_xlog:false,qua,enableEnvConfig:false
-  },(...a)=>emit("engine_init",{args:encodeArgs(a)}));emit("engine_ready");
- }catch(e){emit("engine_failed",{message:String(e.message||e)})}
- s=w.NodeIKernelLoginService.get();
- let machineSource="";
- try{machineSource=fs.readFileSync("/etc/machine-id","utf8").trim()}catch{}
- const machineId=crypto.createHash("sha256").update(machineSource||os.hostname()).digest("hex");
- s.initConfig({machineId,platVer:"linux",commonPath:process.cwd(),clientVer,hostName:os.hostname(),appid:appId,externalVersion:appVersion});
- s.addKernelLoginListener({
-  onQRCodeGetPicture:i=>{const u=i?.pngBase64QrcodeData||"",m="base64,";const p=u.indexOf(m);emit("qr",{url:i?.qrcodeUrl||"",png:p>=0?u.slice(p+m.length):u});try{s.startPolling()}catch{}},
-  onQRCodeLoginPollingStarted:()=>{},
-  onQRCodeSessionUserScaned:()=>emit("scanned"),
-  onUserLoggedIn:(...a)=>emit("logged_in",{data:JSON.stringify(a,(k,v)=>typeof v==="bigint"?v.toString():Buffer.isBuffer(v)?{buffer:v.length}:v)}),
-  onQRCodeSessionFailed:(...a)=>emit("qr_failed",{args:encodeArgs(a)}),onQRCodeSessionQuickLoginFailed:(...a)=>emit("quick_login_failed",{args:encodeArgs(a)}),
-  onLoginFailed:(...a)=>emit("login_failed",{args:encodeArgs(a)}),onPasswordLoginFailed:(...a)=>emit("login_failed",{args:encodeArgs(a)}),
-  onChange:()=>{},onDelete:()=>{},onLoginDisConnected:()=>{},onLoginConnecting:()=>{},
-  onLoginState:(...a)=>emit("login_state",{args:encodeArgs(a)}),onUnusualDeviceVerifyState:(...a)=>emit("unusual_state",{args:encodeArgs(a)}),onUnusualDeviceVerifyResult:(...a)=>emit("unusual_result",{args:encodeArgs(a)}),
-  onQQLoginNumLimited:(...a)=>emit("login_limited",{args:encodeArgs(a)}),onLogoutSucceed:()=>{},onLogoutFailed:()=>{}
- });emit("ready");
- try{s.connect()}catch{}
- s.getQRCodePicture();
-}catch(e){emit("fatal",{message:String(e.message||e)})}
-const input=readline.createInterface({input:fs.createReadStream(null,{fd:inFd}),crlfDelay:Infinity});
-input.on("line",line=>{try{const c=JSON.parse(line);if(c.type==="get_qr"){s.abortPolling();const ok=!!s.getQRCodePicture();emit("qr_requested",{ok})}else if(c.type==="cancel"){s.abortPolling();emit("cancelled")}}catch(e){emit("fatal",{message:String(e.message||e)})}});
-input.on("line",line=>{if(line.includes('"shutdown"')){try{s.abortPolling()}catch{};try{s.destroy()}catch{};process.exit(0)}});
-input.on("close",()=>{try{s.abortPolling()}catch{};try{s.destroy()}catch{}});
-)JS";
-
 void writeAll(int fd, const std::string &text)
 {
     std::size_t offset = 0;
@@ -136,51 +66,16 @@ QqLoginApi::~QqLoginApi()
 
 bool QqLoginApi::start()
 {
-    std::vector<std::string> candidates;
-    if (const char *configured = std::getenv("QQ_WRAPPER_NODE")) {
-        candidates.emplace_back(configured);
-    }
-    candidates.emplace_back("/tmp/qq-3.2.36/opt/QQ/resources/app/wrapper.node");
-    candidates.emplace_back("/opt/QQ/resources/app/wrapper.node");
-
-    std::string wrapper;
-    for (const std::string &candidate : candidates) {
-        if (::access(candidate.c_str(), R_OK) == 0) {
-            wrapper = candidate;
-            break;
-        }
-    }
-    if (wrapper.empty()) {
-        fail("未找到 QQ 客户端 wrapper.node");
-        return false;
-    }
-
-    int commands[2];
     int events[2];
-    if (::pipe2(commands, O_CLOEXEC) != 0 || ::pipe2(events, O_CLOEXEC) != 0) {
+    if (::pipe2(events, O_CLOEXEC) != 0) {
         fail("无法创建进程内通信通道");
         return false;
     }
-    commandWriteFd_ = commands[1];
     eventReadFd_ = events[0];
     ::fcntl(eventReadFd_, F_SETFL, ::fcntl(eventReadFd_, F_GETFL, 0) | O_NONBLOCK);
 
-    ::dlopen("libgnutls.so.30", RTLD_NOW | RTLD_GLOBAL);
-    ::setenv("QQ_WRAPPER_NODE", wrapper.c_str(), 1);
-    ::setenv("QQ_LOGIN_COMMAND_FD", std::to_string(commands[0]).c_str(), 1);
-    ::setenv("QQ_LOGIN_EVENT_FD", std::to_string(events[1]).c_str(), 1);
-
-    setState(State::Starting, "正在启动 QQ 客户端登录服务…");
-    return true;
-}
-
-int QqLoginApi::runNodeMain()
-{
-    std::string code(kBootstrap);
-    std::string name("qq");
-    std::string eval("-e");
-    char *argv[] = {name.data(), eval.data(), code.data()};
-    return node::Start(3, argv);
+    setState(State::Failed, "纯 C++ QQ 协议层尚未初始化");
+    return false;
 }
 
 void QqLoginApi::refresh()
@@ -257,6 +152,25 @@ void QqLoginApi::readEvents()
                 setState(State::Starting, "QQ 客户端登录服务已连接");
                 if (qrPending_) {
                     refresh();
+                }
+            } else if (kind == "accounts") {
+                json_object *list = nullptr;
+                if (json_object_object_get_ex(root, "list", &list) && list
+                    && json_object_array_length(list) > 0) {
+                    json_object *account = json_object_array_get_idx(list, 0);
+                    json_object *nick = nullptr;
+                    json_object *display = nullptr;
+                    json_object_object_get_ex(account, "nickName", &nick);
+                    json_object_object_get_ex(account, "displayAccount", &display);
+                    std::string message = "发现已保存账号";
+                    if (nick) {
+                        message += ": ";
+                        message += json_object_get_string(nick);
+                    } else if (display) {
+                        message += ": ";
+                        message += json_object_get_string(display);
+                    }
+                    setState(State::Starting, message + "，正在恢复会话…");
                 }
             } else if (kind == "qr") {
                 json_object *png = nullptr;

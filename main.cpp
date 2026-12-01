@@ -15,9 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <future>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace {
@@ -236,89 +234,64 @@ int main()
     ::mkdir(cache.c_str(), 0700);
     ::chdir(cache.c_str());
 
-    XInitThreads();
-    std::promise<bool> uiReady;
-    std::future<bool> uiReadyFuture = uiReady.get_future();
-    std::thread uiThread([&uiReady] {
-        App app;
-        if (!initX11(app)) {
-            uiReady.set_value(false);
-            return;
-        }
-        app.api.onState = [&app](QqLoginApi::State, const std::string &message) {
-            app.status = message;
-            render(app);
-        };
-        app.api.onQrCode = [&app](std::vector<std::uint8_t> bytes, const std::string &) {
-            if (app.qrImage) {
-                app.qrImage->data = nullptr;
-                XDestroyImage(app.qrImage);
-                app.qrImage = nullptr;
-            }
-            app.qrImage = makeScaledQr(app, bytes);
-            render(app);
-        };
-        app.api.onLogin = [&app](const std::string &) {
-            app.status = "QQ 客户端登录成功，已获取登录票据";
-            render(app);
-        };
-        if (!app.api.start()) {
-            render(app);
-            uiReady.set_value(true);
-        } else {
-            app.api.refresh();
-            uiReady.set_value(true);
-        }
-
-        int x11Fd = ConnectionNumber(app.display);
-        int nodeFd = app.api.eventFd();
-        bool running = true;
-        while (running) {
-            pollfd fds[2] = {
-                {x11Fd, POLLIN, 0},
-                {nodeFd, POLLIN, 0},
-            };
-            if (::poll(fds, 2, -1) < 0) {
-                break;
-            }
-            if (fds[1].revents & POLLIN) {
-                app.api.readEvents();
-            }
-            while (XPending(app.display)) {
-                XEvent event;
-                XNextEvent(app.display, &event);
-                if (event.type == Expose && event.xexpose.count == 0) {
-                    render(app);
-                } else if (event.type == ButtonPress) {
-                    if (event.xbutton.x >= 140 && event.xbutton.x <= 280
-                        && event.xbutton.y >= 458 && event.xbutton.y <= 496) {
-                        app.api.refresh();
-                    }
-                } else if (event.type == KeyPress
-                           && XLookupKeysym(&event.xkey, 0) == XK_Escape) {
-                    running = false;
-                } else if (event.type == ClientMessage) {
-                    running = false;
-                }
-            }
-        }
-
-        app.api.shutdown();
+    App app;
+    if (!initX11(app)) return 1;
+    app.api.onState = [&app](QqLoginApi::State, const std::string &message) {
+        app.status = message;
+        render(app);
+    };
+    app.api.onQrCode = [&app](std::vector<std::uint8_t> bytes, const std::string &) {
         if (app.qrImage) {
             app.qrImage->data = nullptr;
             XDestroyImage(app.qrImage);
+            app.qrImage = nullptr;
         }
-        XftDrawDestroy(app.textDraw);
-        XFreeGC(app.display, app.gc);
-        XDestroyWindow(app.display, app.window);
-        XCloseDisplay(app.display);
-    });
+        app.qrImage = makeScaledQr(app, bytes);
+        render(app);
+    };
+    app.api.onLogin = [&app](const std::string &) {
+        app.status = "QQ 客户端登录成功，已获取登录票据";
+        render(app);
+    };
+    app.api.start();
+    render(app);
 
-    if (!uiReadyFuture.get()) {
-        uiThread.join();
-        return 1;
+    int x11Fd = ConnectionNumber(app.display);
+    int eventFd = app.api.eventFd();
+    bool running = true;
+    while (running) {
+        pollfd fds[2] = {
+            {x11Fd, POLLIN, 0},
+            {eventFd, POLLIN, 0},
+        };
+        if (::poll(fds, 2, -1) < 0) break;
+        if (eventFd >= 0 && (fds[1].revents & POLLIN)) app.api.readEvents();
+        while (XPending(app.display)) {
+            XEvent event;
+            XNextEvent(app.display, &event);
+            if (event.type == Expose && event.xexpose.count == 0) {
+                render(app);
+            } else if (event.type == ButtonPress) {
+                if (event.xbutton.x >= 140 && event.xbutton.x <= 280
+                    && event.xbutton.y >= 458 && event.xbutton.y <= 496) {
+                    app.api.refresh();
+                }
+            } else if (event.type == KeyPress
+                       && XLookupKeysym(&event.xkey, 0) == XK_Escape) {
+                running = false;
+            } else if (event.type == ClientMessage) {
+                running = false;
+            }
+        }
     }
-    const int result = QqLoginApi::runNodeMain();
-    uiThread.join();
-    return result;
+    app.api.shutdown();
+    if (app.qrImage) {
+        app.qrImage->data = nullptr;
+        XDestroyImage(app.qrImage);
+    }
+    XftDrawDestroy(app.textDraw);
+    XFreeGC(app.display, app.gc);
+    XDestroyWindow(app.display, app.window);
+    XCloseDisplay(app.display);
+    return 0;
 }
