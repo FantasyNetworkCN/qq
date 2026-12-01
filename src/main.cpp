@@ -802,12 +802,41 @@ std::string notificationPreview(std::string text)
     return text;
 }
 
-std::uint32_t notificationId(std::uint64_t uin, int type)
+std::optional<qq::ui::NotificationImage> notificationAvatar(
+    App &app, const ChatItem &chat)
 {
-    return 0x40000000U
-        | ((static_cast<std::uint32_t>(uin)
-            ^ static_cast<std::uint32_t>(uin >> 32)
-            ^ static_cast<std::uint32_t>(type)) & 0x0fffffffU);
+    auto *avatar = avatarFor(app, chat.uin, chat.type);
+    if (!avatar || !avatar->image || avatar->image->width <= 0
+        || avatar->image->height <= 0) {
+        return std::nullopt;
+    }
+    const int width = avatar->image->width;
+    const int height = avatar->image->height;
+    if (avatar->pixels.size() < static_cast<std::size_t>(width) * height) {
+        return std::nullopt;
+    }
+    qq::ui::NotificationImage image;
+    image.width = width;
+    image.height = height;
+    image.rgba.resize(static_cast<std::size_t>(width) * height * 4);
+    const int radiusSquared = (std::min(width, height) / 2) *
+        (std::min(width, height) / 2);
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            const int dx = x * 2 - (width - 1);
+            const int dy = y * 2 - (height - 1);
+            const std::size_t offset =
+                (static_cast<std::size_t>(y) * width + x) * 4;
+            if (dx * dx + dy * dy > radiusSquared * 4) continue;
+            const std::uint32_t pixel =
+                avatar->pixels[static_cast<std::size_t>(y) * width + x];
+            image.rgba[offset] = (pixel >> 16) & 0xff;
+            image.rgba[offset + 1] = (pixel >> 8) & 0xff;
+            image.rgba[offset + 2] = pixel & 0xff;
+            image.rgba[offset + 3] = pixel >> 24;
+        }
+    }
+    return image;
 }
 
 void notifyIncomingMessage(App &app, const ChatItem &chat,
@@ -820,7 +849,8 @@ void notifyIncomingMessage(App &app, const ChatItem &chat,
     const std::string title = chat.name.empty() ? "QQ 消息" : chat.name;
     const std::string contents = chat.type == 82 && !sender.empty()
         ? sender + "：" + body : body;
-    app.notifier.notify(title, contents, notificationId(chat.uin, chat.type));
+    const auto image = notificationAvatar(app, chat);
+    app.notifier.notify(title, contents, 0, image ? &*image : nullptr);
 }
 
 void drawSearchIcon(App &app, int centerX, int centerY, unsigned long color)
