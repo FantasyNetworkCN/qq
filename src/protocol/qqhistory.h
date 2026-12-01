@@ -13,4 +13,22 @@ struct HistoryCursor
     bool operator==(const HistoryCursor &) const = default;
 };
 
+struct VoiceMessageKey
+{
+    std::uint64_t sender = 0;
+    std::int64_t time = 0;
+    std::uint64_t sequence = 0;
+    std::uint64_t messageId = 0;
+    std::uint64_t random = 0;
+};
+
+inline bool sameVoiceMessage(const VoiceMessageKey &left, const VoiceMessageKey &right)
+{
+    if (!left.sender || left.sender != right.sender) return false;
+    if (left.messageId && left.messageId == right.messageId) return true;
+    if (!left.time || left.time != right.time) return false;
+    if (left.random && right.random) return left.random == right.random;
+    return left.sequence && left.sequence == right.sequence;
+}
+
 } // namespace qq

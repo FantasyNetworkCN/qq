@@ -1208,11 +1208,11 @@ void testGroupHistory()
     const auto compactVoice = qq::wtlogin::Session::parseMessagePush(
         messagePush(messageCommon(senderUin, selfUin, 0, 528, "", 101, 999)),
         selfUin);
-    require(compactVoice.mediaKind == qq::MediaKind::Voice
+    require(compactVoice.mediaKind == qq::MediaKind::NoMedia
                 && compactVoice.type == 166
                 && compactVoice.chatUin == senderUin
-                && compactVoice.text == "[语音]",
-            "compact C2C voice event type 528 was discarded");
+                && compactVoice.text.empty(),
+            "empty C2C sync event was mistaken for a voice attachment");
 
     qq::BinaryWriter legacyPtt;
     writeProtoUInt(legacyPtt, 1, 1);
@@ -1227,6 +1227,14 @@ void testGroupHistory()
                 && oldVoice.mediaOnly && oldVoice.voiceDuration == 4
                 && oldVoice.mediaUrl == "https://example.test/voice.amr",
             "legacy PTT voice metadata was not retained");
+    qq::BinaryWriter pttRich;
+    writeProtoMessage(pttRich, 4, legacyPtt.data());
+    const auto richVoice = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(senderUin, groupUin, 998, pttRich.data())), selfUin);
+    require(richVoice.mediaKind == qq::MediaKind::Voice
+                && richVoice.mediaUrl == oldVoice.mediaUrl
+                && richVoice.voiceDuration == 4,
+            "voice attachment in RichText.Ptt could not be played");
 
     qq::BinaryWriter variants;
     writeProtoString(variants, 3, "&spec=720");
@@ -1345,7 +1353,7 @@ void testInfoSyncParsing()
     writeProtoMessage(push, 8, friendNotifications.data());
 
     const auto recent =
-        qq::wtlogin::Session::parseInfoSyncPush(push.take());
+        qq::wtlogin::Session::parseInfoSyncPush(push.take(), 1178878128);
     require(recent.size() == 2, "recent chat merge count mismatch");
     require(recent[0].type == 82 && recent[0].uin == 710443830
                 && recent[0].lastActivity == 320
@@ -1363,6 +1371,69 @@ void testInfoSyncParsing()
                 && !recent[1].muteKnown
                 && recent[1].lastText == "friend last",
             "recent direct chat data mismatch");
+}
+
+void testVoiceSyncDirection()
+{
+    constexpr std::uint64_t self = 100, peer = 200;
+    const auto makeSync = [&](std::uint64_t sender, std::uint64_t recipient,
+                              int compactSubtype) {
+        const auto base = parseProto(messageCommon(sender, recipient, 0, 208, "", 500, 42));
+        qq::BinaryWriter ptt;
+        writeProtoUInt(ptt, 19, 4);
+        writeProtoString(ptt, 17, "https://example.test/voice.silk");
+        qq::BinaryWriter rich;
+        writeProtoMessage(rich, 4, ptt.data());
+        qq::BinaryWriter body;
+        writeProtoMessage(body, 1, rich.data());
+        qq::BinaryWriter message;
+        writeProtoMessage(message, 1, protoField(base, 1, 2).data);
+        writeProtoMessage(message, 2, protoField(base, 2, 2).data);
+        writeProtoMessage(message, 3, body.data());
+
+        qq::BinaryWriter notification;
+        writeProtoUInt(notification, 1, peer);
+        writeProtoMessage(notification, 8, message.data());
+        const auto syncBase = parseProto(messageCommon(self, self, 0, 528, "", 501, 43));
+        qq::BinaryWriter syncContent;
+        syncContent.writeBytes(protoField(syncBase, 2, 2).data);
+        writeProtoUInt(syncContent, 2, compactSubtype);
+        writeProtoUInt(syncContent, 3, compactSubtype);
+        qq::BinaryWriter syncEvent;
+        writeProtoMessage(syncEvent, 1, protoField(syncBase, 1, 2).data);
+        writeProtoMessage(syncEvent, 2, syncContent.data());
+        writeProtoMessage(syncEvent, 3, {0x0a, 0x00});
+        writeProtoMessage(notification, 8, syncEvent.data());
+        qq::BinaryWriter notifications;
+        writeProtoMessage(notifications, 4, notification.data());
+        qq::BinaryWriter sync;
+        writeProtoMessage(sync, 8, notifications.data());
+        return qq::wtlogin::Session::parseInfoSyncPush(sync.take(), self);
+    };
+    for (bool outgoing : {false, true}) {
+        const auto chats = makeSync(outgoing ? self : peer, outgoing ? peer : self, 290);
+        require(chats.size() == 1 && chats.front().hasLastMessage,
+                "empty sync event replaced the actual voice message");
+        const auto &message = chats.front().lastMessage;
+        require(message.outgoing == outgoing && message.chatUin == peer
+                    && message.mediaKind == qq::MediaKind::Voice
+                    && message.mediaUrl == "https://example.test/voice.silk",
+                "synced voice has the wrong direction, conversation, or audio metadata");
+    }
+    const auto compact = makeSync(self, peer, 199);
+    require(compact.size() == 1 && compact.front().hasLastMessage,
+            "compact voice disappeared from the timeline");
+    const auto &placeholder = compact.front().lastMessage;
+    require(placeholder.mediaKind == qq::MediaKind::Voice && placeholder.outgoing
+                && placeholder.chatUin == peer && placeholder.sequence == 43
+                && placeholder.mediaUrl.empty() && placeholder.mediaNode.empty(),
+            "compact voice was not retained in its conversation and on the sender's side");
+    const qq::VoiceMessageKey key{self, 501, 43, 1001, 77};
+    require(qq::sameVoiceMessage(key, {self, 501, 999, 1002, 77})
+                && !qq::sameVoiceMessage(key, {self, 501, 43, 1002, 78})
+                && !qq::sameVoiceMessage(key, {peer, 501, 43, 1001, 77})
+                && !qq::sameVoiceMessage(key, {self, 502, 43, 1002, 77}),
+            "voice recovery must never use an unrelated same-time recording");
 }
 
 void testPinnedChatParsing()
@@ -1578,6 +1649,7 @@ int main(int argc, char **argv)
         testGroupHistory();
         testDirectHistory();
         testInfoSyncParsing();
+        testVoiceSyncDirection();
         testPinnedChatParsing();
         testCode2dResponse();
         testLoginResponse();

@@ -22,7 +22,8 @@
 namespace qq::ui {
 namespace {
 constexpr std::size_t kMaximumSilkBytes = 8 * 1024 * 1024;
-constexpr std::size_t kReadyVoiceLimit = 8;
+// Leave room for the image caches and the next WAV being prepared.
+constexpr std::size_t kReadyVoiceLimit = 4;
 constexpr int kSampleRate = 24000;
 constexpr std::size_t kMaximumSamples =
     static_cast<std::size_t>(kSampleRate) * 180;
@@ -114,6 +115,7 @@ void VoiceAudio::request(std::uint64_t id, const std::string &url)
     {
         std::lock_guard lock(mutex_);
         const auto existing = entries_.find(id);
+        if (stopping_) return;
         if (existing != entries_.end()
             && (existing->second.state == State::Loading
                 || existing->second.state == State::Ready)) {
@@ -122,6 +124,7 @@ void VoiceAudio::request(std::uint64_t id, const std::string &url)
         entries_[id] = {State::Loading, {}, {}, 0};
         requests_.push_back({id, url});
     }
+    changed_.notify_one();
     notify();
 }
 

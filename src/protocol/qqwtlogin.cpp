@@ -1469,6 +1469,12 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
     };
 
     for (const auto &field : parseProtoFields(richText)) {
+        if (field.number == 4 && field.wire == 2) {
+            if (parseLegacyVoice(field.data, message)) {
+                remember("[语音]", MediaKind::Voice);
+            }
+            continue;
+        }
         if (field.number == 3 && field.wire == 2) {
             parseNotOnlineFile(field.data, message);
             if (message.mediaKind == MediaKind::File) {
@@ -3992,6 +3998,45 @@ HistoryPage Session::fetchDirectMessages(const std::string &peerUid,
         state_.uin, cursor);
 }
 
+std::string Session::recoverDirectVoiceUrl(std::uint64_t chatUin, const std::string &peerUid,
+                                          const VoiceMessageKey &key)
+{
+    if (peerUid.empty() || chatUin == 0 || key.time <= 0
+        || key.time >= std::numeric_limits<std::uint32_t>::max()) return {};
+    const auto findUrl = [&](const auto &messages) -> std::string {
+        for (auto message : messages) {
+            if (message.type != 166 || message.chatUin != chatUin
+                || message.mediaKind != MediaKind::Voice
+                || !sameVoiceMessage(key, {message.fromUin, message.time, message.sequence,
+                                           message.messageId, message.random})) continue;
+            if (!message.mediaNode.empty()) {
+                auto &target = message.outgoing ? message.toUid : message.fromUid;
+                if (target.empty()) target = peerUid;
+                try {
+                    const auto url = refreshMediaUrl(message);
+                    if (!url.empty()) return url;
+                } catch (const std::exception &) {}
+            }
+            if (!message.mediaUrl.empty()) return message.mediaUrl;
+        }
+        return {};
+    };
+    try {
+        const auto page = fetchDirectMessages(
+            peerUid, {static_cast<std::uint64_t>(key.time) + 1, 0}, 12);
+        if (auto url = findUrl(page.messages); !url.empty()) return url;
+    } catch (const std::exception &) {}
+    if (key.sequence == 0) return {};
+    BinaryWriter request;
+    writeProtoString(request, 2, peerUid);
+    writeProtoUInt(request, 3, key.sequence);
+    writeProtoUInt(request, 4, key.sequence);
+    const auto response = requestService(
+        "trpc.msg.register_proxy.RegisterProxy.SsoGetC2cMsg", request.take());
+    return findUrl(parseDirectHistoryResponse(
+        response, state_.uin, {static_cast<std::uint64_t>(key.time) + 1, 0}).messages);
+}
+
 static std::uint64_t groupHistoryStart(std::uint64_t endSequence, std::uint32_t count)
 {
     const auto pageSize = std::min<std::uint64_t>({count, endSequence, 30});
@@ -4581,6 +4626,7 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
     std::uint64_t fromUin = 0;
     std::uint64_t toUin = 0;
     std::uint64_t groupUin = 0;
+    std::uint64_t subType = 0;
     std::string groupName;
     for (const auto &field : parseProtoFields(routing)) {
         if (field.number == 1 && field.wire == 0) fromUin = field.value;
@@ -4624,6 +4670,8 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
     for (const auto &field : parseProtoFields(content)) {
         if (field.number == 1 && field.wire == 0) {
             result.type = static_cast<int>(field.value);
+        } else if (field.number == 2 && field.wire == 0) {
+            subType = field.value;
         } else if (field.number == 4 && field.wire == 0) {
             result.random = field.value;
         } else if (field.number == 5 && field.wire == 0) {
@@ -4653,24 +4701,25 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
                 : result.mediaKind == MediaKind::Video ? "[视频]" : "[图片]";
         }
     }
-    if (result.type == 528 && result.mediaKind == MediaKind::NoMedia
-        && result.text.empty()) {
+    // This compact C2C record identifies the message without carrying audio.
+    // Other empty 528 notifications must not appear as voice messages.
+    if (result.type == 528 && subType == 199 && result.mediaKind == MediaKind::NoMedia
+        && result.text.empty() && !result.reply) {
         result.mediaKind = MediaKind::Voice;
         result.mediaOnly = true;
         result.text = "[语音]";
     }
-
     result.fromUin = fromUin;
     result.outgoing =
         (result.type == 166 || result.type == 208 || result.type == 528
          || result.type == 82 || result.type == 529)
-        && fromUin == selfUin;
+        && selfUin != 0 && fromUin == selfUin;
     if (result.type == 82 && groupUin != 0) {
         result.chatUin = groupUin;
         result.chatName = groupName;
     } else if (result.type == 166 || result.type == 208
                || result.type == 528 || result.type == 529) {
-        result.chatUin = fromUin == selfUin ? toUin : fromUin;
+        result.chatUin = result.outgoing ? toUin : fromUin;
         if (result.chatUin == 0) result.chatUin = toUin;
         // QQ uses 208 for C2C voice, 528 for C2C rich cards and 529 for C2C
         // files. They all belong to the private timeline and page as type 166.
@@ -4693,7 +4742,8 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
     return result;
 }
 
-std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
+std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload,
+                                                   std::uint64_t selfUin)
 {
     std::map<std::pair<int, std::uint64_t>, RecentChat> merged;
     auto merge = [&](RecentChat chat) {
@@ -4710,10 +4760,10 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
         }
         if (chat.lastActivity >= current.lastActivity) {
             current.lastActivity = chat.lastActivity;
-            if (!chat.lastText.empty()) current.lastText = chat.lastText;
-            if (chat.hasLastMessage) {
+            if (!chat.lastText.empty()) {
+                current.lastText = chat.lastText;
                 current.lastMessage = std::move(chat.lastMessage);
-                current.hasLastMessage = true;
+                current.hasLastMessage = chat.hasLastMessage;
             }
         }
         if (current.name.empty() && !chat.name.empty()) current.name = chat.name;
@@ -4768,7 +4818,7 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
                         BinaryWriter wrapper;
                         writeProtoMessage(wrapper, 1, entry.data);
                         const IncomingMessage message =
-                            parseMessagePush(wrapper.data(), 0);
+                            parseMessagePush(wrapper.data(), selfUin);
                         if (!message.text.empty()) chat.lastText = message.text;
                         else if (message.reply) chat.lastText = "[回复消息]";
                         if (!message.chatName.empty()) chat.name = message.chatName;
@@ -4795,23 +4845,22 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
                     if (entry.number == 8 && entry.wire == 2) {
                         BinaryWriter wrapper;
                         writeProtoMessage(wrapper, 1, entry.data);
-                        const IncomingMessage message =
-                            parseMessagePush(wrapper.data(), 0);
+                        auto message = parseMessagePush(wrapper.data(), selfUin);
+                        if (message.text.empty() && !message.reply) continue;
+                        chat.lastActivity = std::max(chat.lastActivity, message.time);
                         if (message.time >= latestMessageTime) {
                             latestMessageTime = message.time;
                             chat.lastText.clear();
                             if (!message.text.empty()) chat.lastText = message.text;
                             else if (message.reply) chat.lastText = "[回复消息]";
                             chat.lastSequence = message.sequence;
-                            chat.lastMessage = message;
-                            chat.hasLastMessage = message.type == 166
-                                && message.mediaKind == MediaKind::Voice;
-                        }
-                        if (message.time > chat.lastActivity) {
-                            chat.lastActivity = message.time;
+                            chat.lastMessage = std::move(message);
+                            chat.hasLastMessage = chat.lastMessage.type == 166
+                                && chat.lastMessage.mediaKind == MediaKind::Voice;
                         }
                     }
                 }
+                if (chat.hasLastMessage) chat.lastMessage.chatUin = chat.uin;
                 merge(std::move(chat));
             }
         }

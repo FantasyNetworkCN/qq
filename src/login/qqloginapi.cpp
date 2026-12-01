@@ -446,6 +446,14 @@ void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
     wakeWorker();
 }
 
+void QqLoginApi::recoverVoiceUrl(std::uint64_t id, std::uint64_t chatUin,
+                                 const std::string &peerUid, qq::VoiceMessageKey key)
+{
+    std::lock_guard lock(voiceUrlMutex_);
+    voiceUrlRequest_ = VoiceUrlRequest{id, chatUin, peerUid, key};
+    wakeWorker();
+}
+
 void QqLoginApi::resolveFileUrl(
     std::uint64_t localId, std::uint64_t chatUin, int type,
     const std::string &peerUid, const std::string &fileId,
@@ -667,12 +675,13 @@ void QqLoginApi::readEvents()
                           false, 0, {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0,
                           0, 0, 0);
             }
-        } else if (kind == "file_url" && fields.size() >= 4) {
+        } else if ((kind == "file_url" || kind == "voice_url") && fields.size() >= 4) {
             try {
-                if (onFileUrl) {
-                    onFileUrl(std::stoull(std::string(fields[1])),
-                              decodeText(std::string(fields[2])),
-                              std::string(fields[3]));
+                const auto &callback = kind == "voice_url" ? onVoiceUrl : onFileUrl;
+                if (callback) {
+                    callback(std::stoull(std::string(fields[1])),
+                             decodeText(std::string(fields[2])),
+                             std::string(fields[3]));
                 }
             } catch (const std::exception &) {
             }
@@ -1313,6 +1322,23 @@ void QqLoginApi::messageLoop()
             }
         }
 
+        std::optional<VoiceUrlRequest> voice;
+        {
+            const std::lock_guard lock(voiceUrlMutex_);
+            voice.swap(voiceUrlRequest_);
+        }
+        if (voice) {
+            std::string url;
+            try {
+                if (voice->peerUid.empty() && voice->chatUin == session_->state().uin) {
+                    voice->peerUid = session_->state().uid;
+                }
+                url = session_->recoverDirectVoiceUrl(voice->chatUin, voice->peerUid, voice->key);
+            } catch (const std::exception &) {}
+            emitEvent("voice_url\t" + std::to_string(voice->id) + "\t"
+                      + encodeText(url) + (url.empty() ? "\t音频不可用" : "\t"));
+        }
+
         HistoryRequest history;
         bool hasHistory = false;
         int idleWait =
@@ -1429,7 +1455,7 @@ void QqLoginApi::messageLoop()
                             + cleanField(chat.uid));
                     }
                     const auto recent =
-                        qq::wtlogin::Session::parseInfoSyncPush(payload);
+                        qq::wtlogin::Session::parseInfoSyncPush(payload, session_->state().uin);
                     for (const auto &chat : recent) {
                         if (chat.hasLastMessage
                             && chat.lastMessage.mediaKind

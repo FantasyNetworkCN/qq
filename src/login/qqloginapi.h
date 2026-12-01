@@ -112,6 +112,8 @@ public:
                    std::optional<qq::ReplyQuote> reply = std::nullopt);
     void loadHistory(std::uint64_t uin, const std::string &uid, int type,
                      qq::HistoryCursor cursor);
+    void recoverVoiceUrl(std::uint64_t id, std::uint64_t chatUin,
+                         const std::string &peerUid, qq::VoiceMessageKey key);
     void resolveFileUrl(std::uint64_t localId, std::uint64_t chatUin,
                         int type, const std::string &peerUid,
                         const std::string &fileId,
@@ -146,6 +148,7 @@ public:
     RecentCallback onRecent;
     PinnedCallback onPinned;
     FileUrlCallback onFileUrl;
+    FileUrlCallback onVoiceUrl;
     ForwardMessageCallback onForwardMessage;
     ForwardDoneCallback onForwardDone;
     RecallCallback onRecall;
@@ -205,6 +208,16 @@ private:
     };
     std::mutex historyMutex_;
     std::deque<HistoryRequest> historyRequests_;
+    struct VoiceUrlRequest
+    {
+        std::uint64_t id;
+        std::uint64_t chatUin;
+        std::string peerUid;
+        qq::VoiceMessageKey key;
+    };
+    std::mutex voiceUrlMutex_;
+    // Only the most recently requested voice can start playback.
+    std::optional<VoiceUrlRequest> voiceUrlRequest_;
     struct FileUrlRequest
     {
         std::uint64_t localId = 0;

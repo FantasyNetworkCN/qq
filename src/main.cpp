@@ -271,6 +271,8 @@ struct App
         std::uint64_t mediaId = 0;
         std::string url;
         std::uint32_t duration = 0;
+        std::uint64_t chatUin = 0;
+        qq::VoiceMessageKey message;
     };
     std::vector<VoiceCard> voiceCards;
     struct FileCard
@@ -310,6 +312,7 @@ struct App
     qq::ui::VoiceAudio voiceAudio;
     std::unique_ptr<qq::ui::VideoPlayer> voicePlayer;
     std::uint64_t activeVoiceId = 0;
+    std::uint64_t unavailableVoiceId = 0;
     struct ForwardViewer
     {
         bool open = false;
@@ -2075,7 +2078,9 @@ void drawForwardWindow(App &app, App::ForwardViewer &viewer)
                     }
                     std::string detail = duration == 0
                         ? "语音" : std::to_string(duration) + "\"";
-                    if (snapshot) {
+                    if (app.unavailableVoiceId == voiceId) {
+                        detail = "音频不可用";
+                    } else if (snapshot) {
                         if (snapshot->state
                             == qq::ui::VoiceAudio::State::Loading) {
                             detail = "加载中…";
@@ -3041,7 +3046,9 @@ void renderMain(App &app)
                     }
                     std::string detail = duration == 0
                         ? "语音" : std::to_string(duration) + "\"";
-                    if (snapshot) {
+                    if (app.unavailableVoiceId == messageVoiceId(message)) {
+                        detail = "音频不可用";
+                    } else if (snapshot) {
                         if (snapshot->state
                             == qq::ui::VoiceAudio::State::Loading) {
                             detail = "加载中…";
@@ -3063,7 +3070,10 @@ void renderMain(App &app)
                         {cardX, cardY, cardWidth,
                          std::min(cardHeight, messageBottom - cardY)},
                         messageVoiceId(message), message.mediaId,
-                        message.mediaUrl, message.voiceDuration});
+                        message.mediaUrl, message.voiceDuration,
+                        selected->type == 166 ? selected->uin : 0,
+                        {message.fromUin, message.time, message.sequence,
+                         message.messageId, message.random}});
                 }
                 if (bubble.photo) {
                     if (bubble.mediaCount > 1) {
@@ -4311,6 +4321,7 @@ void stopVoicePlayback(App &app)
 
 void toggleVoice(App &app, const App::VoiceCard &card)
 {
+    if (app.activeVoiceId == card.id && !app.voicePlayer) return;
     if (app.activeVoiceId == card.id && app.voicePlayer) {
         if (!app.voicePlayer->failed()) {
             app.voicePlayer->togglePause();
@@ -4319,6 +4330,7 @@ void toggleVoice(App &app, const App::VoiceCard &card)
         stopVoicePlayback(app);
     }
     stopVoicePlayback(app);
+    if (app.unavailableVoiceId == card.id) app.unavailableVoiceId = 0;
     if (const auto snapshot = app.voiceAudio.snapshot(card.id);
         snapshot && snapshot->state == qq::ui::VoiceAudio::State::Ready) {
         auto player = std::make_unique<qq::ui::VideoPlayer>();
@@ -4328,8 +4340,17 @@ void toggleVoice(App &app, const App::VoiceCard &card)
             return;
         }
     }
-    app.voiceAudio.request(card.id, card.url);
     app.activeVoiceId = card.id;
+    if (card.url.empty() && card.chatUin != 0) {
+        const auto chat = findChat(app, card.chatUin, 166);
+        app.api.recoverVoiceUrl(card.id, card.chatUin,
+                               chat == app.chats.end() ? "" : chat->uid, card.message);
+    } else if (card.url.empty()) {
+        app.unavailableVoiceId = card.id;
+        app.activeVoiceId = 0;
+    } else {
+        app.voiceAudio.request(card.id, card.url);
+    }
 }
 
 bool handleVoiceClick(App &app, const XButtonEvent &mouse)
@@ -4975,6 +4996,27 @@ int main()
             [](std::int64_t latest, const ChatItem::Message &message) {
                 return latest < message.time;
             });
+        if (mediaKind == MediaKind::Voice) {
+            const auto existing = std::find_if(near, until, [&](const ChatItem::Message &m) {
+                return m.mediaKind == MediaKind::Voice
+                    && qq::sameVoiceMessage({m.fromUin, m.time, m.sequence, m.messageId, m.random},
+                                            {fromUin, time, sequence, messageId, random});
+            });
+            if (existing != until) {
+                if (!mediaUrl.empty()
+                    && app.messageBytes + mediaUrl.capacity() <= kMessageCacheBytes) {
+                    app.messageBytes -= existing->storageSize();
+                    existing->mediaUrl = mediaUrl;
+                    app.messageBytes += existing->storageSize();
+                    if (app.unavailableVoiceId == messageVoiceId(*existing)) {
+                        app.unavailableVoiceId = 0;
+                    }
+                }
+                if (voiceDuration) existing->voiceDuration = voiceDuration;
+                app.mainDirty = true;
+                return;
+            }
+        }
         ChatItem::Message *optimistic = nullptr;
         if (outgoing && !history) {
             if (sequence) {
@@ -5281,6 +5323,17 @@ int main()
         }
         app.mainDirty = true;
     };
+    app.api.onVoiceUrl = [&app](std::uint64_t id, const std::string &url, const std::string &) {
+        if (app.activeVoiceId != id || app.voicePlayer) return;
+        if (url.empty()) {
+            app.unavailableVoiceId = id;
+            app.activeVoiceId = 0;
+        } else {
+            app.unavailableVoiceId = 0;
+            app.voiceAudio.request(id, url);
+        }
+        app.mainDirty = true;
+    };
     app.api.onFileUrl = [&app](std::uint64_t localId, const std::string &url,
                                const std::string &error) {
         auto &state = app.fileStates[localId];
@@ -5503,7 +5556,7 @@ int main()
         }
         if (voiceFd >= 0 && (fds[5].revents & POLLIN)) {
             app.voiceAudio.readEvents();
-            if (app.activeVoiceId != 0) {
+            if (app.activeVoiceId != 0 && !app.voicePlayer) {
                 const auto snapshot =
                     app.voiceAudio.snapshot(app.activeVoiceId);
                 if (snapshot

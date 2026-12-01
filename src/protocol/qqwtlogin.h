@@ -265,6 +265,8 @@ public:
                            const std::vector<std::uint8_t> &)> handler);
     HistoryPage fetchDirectMessages(
         const std::string &peerUid, HistoryCursor cursor, std::uint32_t count = 30);
+    std::string recoverDirectVoiceUrl(std::uint64_t chatUin, const std::string &peerUid,
+                                       const VoiceMessageKey &key);
     HistoryPage fetchGroupMessages(
         std::uint64_t groupUin, std::uint64_t endSequence,
         std::uint32_t count = 30);
@@ -276,7 +278,7 @@ public:
     static IncomingMessage parseMessagePush(
         const std::vector<std::uint8_t> &payload, std::uint64_t selfUin);
     static std::vector<RecentChat> parseInfoSyncPush(
-        const std::vector<std::uint8_t> &payload);
+        const std::vector<std::uint8_t> &payload, std::uint64_t selfUin);
     static std::vector<PinnedChat> parseInfoSyncPinned(
         const std::vector<std::uint8_t> &payload);
 

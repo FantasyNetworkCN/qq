@@ -183,6 +183,14 @@ if(BUILD_TESTING)
     target_include_directories(qq_photo_viewer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME qq_photo_viewer_tests COMMAND qq_photo_viewer_tests)
 
+    add_executable(qq_voice_audio_tests tests/test_voice_audio.cpp src/ui/voice_audio.cpp)
+    target_include_directories(qq_voice_audio_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol
+    )
+    target_link_libraries(qq_voice_audio_tests PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_test(NAME qq_voice_audio_tests COMMAND qq_voice_audio_tests)
+
     add_executable(qq_protocol_tests
             tests/test_protocol.cpp
             src/protocol/qqcrypto.cpp
