@@ -582,6 +582,30 @@ void testSendMessagePayload()
                 == Bytes({'h', 'e', 'l', 'l', 'o', ' ', 'Q', 'Q'}),
             "direct message text mismatch");
 
+    const qq::ReplyQuote quote{55, 66, 77, "u_source", "source text"};
+    const auto replied = qq::wtlogin::buildSendTextRequest(
+        123456789, "u_peer", "reply text", 8, 9, false, quote);
+    const auto repliedBody = parseProto(protoField(parseProto(replied), 3, 2).data);
+    const auto repliedRich =
+        parseProto(protoField(repliedBody, 1, 2).data);
+    const auto replyElements = [&] {
+        std::vector<Bytes> values;
+        for (const auto &field : repliedRich) {
+            if (field.number == 2 && field.wire == 2) values.push_back(field.data);
+        }
+        return values;
+    }();
+    require(replyElements.size() == 2, "reply message elements are missing");
+    const auto source = parseProto(protoField(parseProto(replyElements.front()), 45, 2).data);
+    require(protoField(source, 1, 0).value == 55
+                && protoField(source, 2, 0).value == 66,
+            "reply source sequence or sender mismatch");
+    const auto replyReserve = parseProto(protoField(source, 8, 2).data);
+    require(protoField(replyReserve, 3, 0).value == 77
+                && protoField(replyReserve, 6, 2).data
+                    == Bytes({'u', '_', 's', 'o', 'u', 'r', 'c', 'e'}),
+            "reply source ID or UID mismatch");
+
     const auto group = qq::wtlogin::buildSendTextRequest(
         987654321, "", "group text", 111, 222, true);
     const auto groupFields = parseProto(group);
@@ -714,6 +738,11 @@ void testReplyQuote()
         qq::BinaryWriter quote;
         writeProtoUInt(quote, 1, quoteSequence);
         writeProtoUInt(quote, 2, author);
+        qq::BinaryWriter reserve;
+        writeProtoUInt(reserve, 2, 2);
+        writeProtoUInt(reserve, 3, 777);
+        writeProtoString(reserve, 6, "u_author");
+        writeProtoMessage(quote, 8, reserve.data());
         if (includeContent) {
             qq::BinaryWriter text;
             writeProtoString(text, 1, "原消息\n第二行");
@@ -739,7 +768,8 @@ void testReplyQuote()
         appendMention(rich, "@另一个人", 5678, 5678);
         appendText(rich, " 回复正文");
         const auto reply = parse(rich);
-        require(reply.reply == qq::ReplyQuote{quoteSequence, author, "原消息 第二行"},
+        require(reply.reply == qq::ReplyQuote{
+                    quoteSequence, author, 777, "u_author", "原消息 第二行"},
                 "quoted sender, sequence or preview was lost");
         require(reply.text == "@另一个人 回复正文",
                 "reply compatibility mentions leaked, or an explicit mention was discarded");
@@ -749,7 +779,8 @@ void testReplyQuote()
     appendQuote(onlyQuote, false);
     appendMention(onlyQuote, "@被回复人", author, 0);
     appendText(onlyQuote, " \t");
-    require(parse(onlyQuote).reply == qq::ReplyQuote{quoteSequence, author, ""}
+    require(parse(onlyQuote).reply == qq::ReplyQuote{
+                quoteSequence, author, 777, "u_author", ""}
                 && parse(onlyQuote).text.empty(),
             "reply without a body should keep a quote instead of a phantom mention");
     appendMention(onlyQuote, "@被回复人", author, author);

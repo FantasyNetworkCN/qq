@@ -23,6 +23,8 @@ struct ReplyQuote
 {
     std::uint64_t sequence = 0;
     std::uint64_t sender = 0;
+    std::uint64_t messageId = 0;
+    std::string senderUid;
     std::string text;
     bool operator==(const ReplyQuote &) const = default;
 };

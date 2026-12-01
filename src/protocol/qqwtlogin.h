@@ -117,6 +117,9 @@ struct IncomingMessage
     std::string fromUid;
     std::string toUid;
     std::uint64_t sequence = 0;
+    std::uint64_t messageId = 0;
+    std::uint64_t random = 0;
+    std::uint64_t clientSequence = 0;
     std::string senderName;
     std::string text;
     MediaKind mediaKind = MediaKind::NoMedia;
@@ -184,6 +187,13 @@ struct ChatGroup
     std::string name;
 };
 
+struct GroupMemberRole
+{
+    std::uint64_t uin = 0;
+    std::string uid;
+    int permission = 0; // 0 member, 1 owner, 2 administrator
+};
+
 struct PinnedChat
 {
     int type = 0;
@@ -208,13 +218,21 @@ public:
     bool registerOnline(std::string &message);
     std::vector<ChatContact> fetchChatContacts();
     std::vector<ChatGroup> fetchChatGroups();
+    std::vector<GroupMemberRole> fetchGroupMemberRoles(
+        std::uint64_t groupUin);
     std::vector<std::uint8_t> requestService(
         const std::string &command, const std::vector<std::uint8_t> &payload);
     std::uint64_t sendTextMessage(std::uint64_t peerUin,
                                   const std::string &peerUid,
-                                  const std::string &text);
+                                  const std::string &text,
+                                  const std::optional<ReplyQuote> &reply = std::nullopt);
     std::uint64_t sendGroupTextMessage(std::uint64_t groupUin,
-                                       const std::string &text);
+                                       const std::string &text,
+                                       const std::optional<ReplyQuote> &reply = std::nullopt);
+    void recallMessage(std::uint64_t chatUin, const std::string &peerUid,
+                       int type, std::uint64_t sequence,
+                       std::uint32_t random, std::int64_t time,
+                       std::uint64_t clientSequence);
     std::uint64_t sendImageMessage(std::uint64_t peerUin,
                                    const std::string &peerUid,
                                    const std::vector<std::uint8_t> &image,
@@ -234,7 +252,8 @@ public:
         std::function<void()> onComplete = {});
     std::uint64_t sendPreparedBatchMessage(
         std::uint64_t peerUin, const std::string &peerUid,
-        const std::string &text, const BatchUploadData &uploaded, int type);
+        const std::string &text, const BatchUploadData &uploaded, int type,
+        const std::optional<ReplyQuote> &reply = std::nullopt);
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload, int wakeFd = -1);
     void pumpIncoming(int timeoutMs = 0);
@@ -286,7 +305,8 @@ std::vector<std::uint8_t> buildQrRequest(const AppInfo &appInfo,
 std::vector<std::uint8_t> buildSendTextRequest(
     std::uint64_t peerUin, const std::string &peerUid,
     const std::string &text, std::uint64_t clientSequence,
-    std::uint32_t random, bool group = false);
+    std::uint32_t random, bool group = false,
+    const std::optional<ReplyQuote> &reply = std::nullopt);
 std::vector<std::uint8_t> buildGroupHistoryRequest(
     std::uint64_t groupUin, std::uint64_t endSequence, std::uint32_t count);
 HistoryPage parseGroupHistoryResponse(const std::vector<std::uint8_t> &response,

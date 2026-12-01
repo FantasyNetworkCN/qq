@@ -140,19 +140,26 @@ std::string encodeReply(const std::optional<qq::ReplyQuote> &reply)
     BinaryWriter writer;
     writer.writeU64(reply->sequence);
     writer.writeU64(reply->sender);
+    writer.writeU64(reply->messageId);
     writer.writeString(reply->text);
+    writer.writeString(reply->senderUid);
     return encodeBase64(writer.data());
 }
 
 std::optional<qq::ReplyQuote> decodeReply(std::string_view field)
 {
     const auto bytes = decodeBase64(std::string(field));
-    if (bytes.size() < 16) return std::nullopt;
+    if (bytes.size() < 24) return std::nullopt;
     qq::BinaryReader reader(bytes);
     const auto sequence = reader.readU64();
     const auto sender = reader.readU64();
-    const auto text = reader.readBytes(reader.remaining());
-    return qq::ReplyQuote{sequence, sender, std::string(text.begin(), text.end())};
+    const auto messageId = reader.readU64();
+    const auto text = reader.readLengthPrefixedU32();
+    const auto senderUid = reader.readLengthPrefixedU32();
+    return qq::ReplyQuote{
+        sequence, sender, messageId,
+        std::string(senderUid.begin(), senderUid.end()),
+        std::string(text.begin(), text.end())};
 }
 
 std::string cleanField(std::string text)
@@ -368,11 +375,18 @@ void QqLoginApi::cancel()
 }
 
 void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
-                             const std::string &text, int type)
+                             const std::string &text, int type,
+                             std::optional<qq::ReplyQuote> reply)
 {
     if (uin == 0 || text.empty() || (type == 166 && uid.empty())) return;
     const std::lock_guard lock(outgoingMutex_);
-    outgoing_.push_back({uin, uid, text, type});
+    OutgoingMessage message;
+    message.uin = uin;
+    message.uid = uid;
+    message.text = text;
+    message.type = type;
+    message.reply = std::move(reply);
+    outgoing_.push_back(std::move(message));
     wakeWorker();
 }
 
@@ -402,7 +416,8 @@ void QqLoginApi::sendImage(std::uint64_t uin, const std::string &uid,
 void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
                            const std::string &text,
                            std::vector<ImageSend> images, int type,
-                           std::uint64_t localId)
+                           std::uint64_t localId,
+                           std::optional<qq::ReplyQuote> reply)
 {
     if (uin == 0 || images.empty() || (type == 166 && uid.empty())) return;
     const std::lock_guard lock(outgoingMutex_);
@@ -414,6 +429,7 @@ void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
     message.imageBatch = std::move(images);
     message.localId = localId;
     message.batchMessage = true;
+    message.reply = std::move(reply);
     message.queuedAt = std::chrono::steady_clock::now();
     outgoing_.push_back(std::move(message));
     wakeWorker();
@@ -455,6 +471,31 @@ void QqLoginApi::loadForwarded(std::uint64_t localId,
     if (localId == 0 || resId.empty()) return;
     const std::lock_guard lock(forwardMutex_);
     forwardRequests_.push_back({localId, resId, chatUin, chatType, peerUid});
+    wakeWorker();
+}
+
+void QqLoginApi::recallMessage(
+    std::uint64_t chatUin, const std::string &peerUid, int type,
+    std::uint64_t sequence, std::uint32_t random, std::int64_t time,
+    std::uint64_t clientSequence)
+{
+    if (chatUin == 0 || sequence == 0 || (type != 82 && peerUid.empty())) {
+        return;
+    }
+    const std::lock_guard lock(recallMutex_);
+    recallRequests_.push_back({
+        chatUin, peerUid, type, sequence, random, time, clientSequence});
+    wakeWorker();
+}
+
+void QqLoginApi::loadGroupRoles(std::uint64_t groupUin)
+{
+    if (groupUin == 0) return;
+    const std::lock_guard lock(groupRolesMutex_);
+    if (std::find(groupRoleRequests_.begin(), groupRoleRequests_.end(),
+                  groupUin) == groupRoleRequests_.end()) {
+        groupRoleRequests_.push_back(groupUin);
+    }
     wakeWorker();
 }
 
@@ -546,7 +587,7 @@ void QqLoginApi::readEvents()
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
         } else if ((kind == "message" || kind == "history_message")
-                   && fields.size() == 24) {
+                   && fields.size() == 28) {
             try {
                 const std::uint64_t chatUin =
                     std::stoull(std::string(fields[1]));
@@ -575,7 +616,11 @@ void QqLoginApi::readEvents()
                               decodeText(std::string(fields[20])),
                               decodeText(std::string(fields[21])),
                               decodeText(std::string(fields[22])),
-                              decodeText(std::string(fields[23])));
+                              decodeText(std::string(fields[23])),
+                              decodeText(std::string(fields[24])),
+                              std::stoull(std::string(fields[25])),
+                              std::stoull(std::string(fields[26])),
+                              std::stoull(std::string(fields[27])));
                 }
             } catch (const std::exception &) {
             }
@@ -595,7 +640,8 @@ void QqLoginApi::readEvents()
                 onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
                           166, 0, 0, "", "", std::string(fields[2]),
                           true, false, qq::MediaKind::NoMedia, {}, {}, false,
-                          false, 0, {}, {}, {}, 0, {}, {}, {}, {}, {});
+                          false, 0, {}, {}, {}, 0, {}, {}, {}, {}, {}, {}, 0,
+                          0, 0);
             }
         } else if (kind == "file_url" && fields.size() >= 4) {
             try {
@@ -640,6 +686,37 @@ void QqLoginApi::readEvents()
                         static_cast<std::size_t>(
                             std::stoull(std::string(fields[2]))),
                         std::string(fields[3]));
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "message_recalled" && fields.size() >= 5) {
+            try {
+                if (onRecall) {
+                    onRecall(
+                        std::stoull(std::string(fields[1])),
+                        std::stoi(std::string(fields[2])),
+                        std::stoull(std::string(fields[3])),
+                        std::string(fields[4]));
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "group_role" && fields.size() >= 5) {
+            try {
+                if (onGroupRole) {
+                    onGroupRole(
+                        std::stoull(std::string(fields[1])),
+                        std::stoull(std::string(fields[2])),
+                        decodeText(std::string(fields[3])),
+                        std::stoi(std::string(fields[4])));
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "group_roles_done" && fields.size() >= 3) {
+            try {
+                if (onGroupRolesDone) {
+                    onGroupRolesDone(
+                        std::stoull(std::string(fields[1])),
+                        std::string(fields[2]));
                 }
             } catch (const std::exception &) {
             }
@@ -880,7 +957,8 @@ void QqLoginApi::messageLoop()
                     session_->sendPreparedBatchMessage(
                         pendingBatch->message.uin, pendingBatch->message.uid,
                         pendingBatch->message.text, upload,
-                        pendingBatch->message.type);
+                        pendingBatch->message.type,
+                        pendingBatch->message.reply);
                 if (std::getenv("QQ_IMAGE_SEND_DEBUG")) {
                     std::fprintf(stderr, "image send upload_ms=%lld message_ms=%lld\n",
                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -961,10 +1039,11 @@ void QqLoginApi::messageLoop()
                               + std::to_string(outgoing.localId) + "\t"
                               + std::to_string(sequence));
                 } else if (outgoing.type == 82) {
-                    session_->sendGroupTextMessage(outgoing.uin, outgoing.text);
+                    session_->sendGroupTextMessage(
+                        outgoing.uin, outgoing.text, outgoing.reply);
                 } else {
                     session_->sendTextMessage(outgoing.uin, outgoing.uid,
-                                              outgoing.text);
+                                              outgoing.text, outgoing.reply);
                 }
                 if (!outgoing.imageMessage && !outgoing.batchMessage) emitEvent(
                           "message\t" + std::to_string(outgoing.uin)
@@ -972,7 +1051,7 @@ void QqLoginApi::messageLoop()
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
                           + "\t1\t\t\t" + encodeText(outgoing.text)
-                          + "\t0\t\t\t0\t0\t0\t\t\t\t0\t\t\t\t\t");
+                          + "\t0\t\t\t0\t0\t0\t\t\t\t0\t\t\t\t\t\t\t0");
             } catch (const std::exception &error) {
                 if (outgoing.imageMessage || outgoing.batchMessage) {
                     emitEvent("image_send_error\t"
@@ -1146,9 +1225,71 @@ void QqLoginApi::messageLoop()
             }
         }
 
+        RecallRequest recall;
+        bool hasRecall = false;
+        {
+            const std::lock_guard lock(recallMutex_);
+            if (!recallRequests_.empty()) {
+                recall = std::move(recallRequests_.front());
+                recallRequests_.pop_front();
+                hasRecall = true;
+            }
+        }
+        if (hasRecall) {
+            try {
+                session_->recallMessage(
+                    recall.chatUin, recall.peerUid, recall.type,
+                    recall.sequence, recall.random, recall.time,
+                    recall.clientSequence);
+                emitEvent("message_recalled\t"
+                          + std::to_string(recall.chatUin) + "\t"
+                          + std::to_string(recall.type) + "\t"
+                          + std::to_string(recall.sequence) + "\t");
+            } catch (const std::exception &error) {
+                emitEvent("message_recalled\t"
+                          + std::to_string(recall.chatUin) + "\t"
+                          + std::to_string(recall.type) + "\t"
+                          + std::to_string(recall.sequence) + "\t"
+                          + cleanField(error.what()));
+            }
+        }
+
+        std::uint64_t groupRolesUin = 0;
+        bool hasGroupRoles = false;
+        {
+            const std::lock_guard lock(groupRolesMutex_);
+            if (!groupRoleRequests_.empty()) {
+                groupRolesUin = groupRoleRequests_.front();
+                groupRoleRequests_.pop_front();
+                hasGroupRoles = true;
+            }
+        }
+        if (hasGroupRoles) {
+            try {
+                const auto roles =
+                    session_->fetchGroupMemberRoles(groupRolesUin);
+                for (const auto &role : roles) {
+                    emitEvent(
+                        "group_role\t"
+                        + std::to_string(groupRolesUin) + "\t"
+                        + std::to_string(role.uin) + "\t"
+                        + encodeText(role.uid) + "\t"
+                        + std::to_string(role.permission));
+                }
+                emitEvent("group_roles_done\t"
+                          + std::to_string(groupRolesUin) + "\t");
+            } catch (const std::exception &error) {
+                emitEvent("group_roles_done\t"
+                          + std::to_string(groupRolesUin) + "\t"
+                          + cleanField(error.what()));
+            }
+        }
+
         HistoryRequest history;
         bool hasHistory = false;
-        int idleWait = (pendingBatch || hasFileUrl || hasForward) ? 50 : 400;
+        int idleWait =
+            (pendingBatch || hasFileUrl || hasForward || hasRecall
+             || hasGroupRoles) ? 50 : 400;
         {
             const std::lock_guard lock(historyMutex_);
             if (!historyRequests_.empty()) {
@@ -1377,7 +1518,11 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
               + encodeText(outgoing.fileUuid) + "\t"
               + encodeText(outgoing.fileHash) + "\t"
               + encodeText(outgoing.fileMd5) + "\t"
-              + encodeText(outgoing.forwardResId));
+              + encodeText(outgoing.forwardResId) + "\t"
+              + encodeText(outgoing.fromUid) + "\t"
+              + std::to_string(outgoing.messageId) + "\t"
+              + std::to_string(outgoing.random) + "\t"
+              + std::to_string(outgoing.clientSequence));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)

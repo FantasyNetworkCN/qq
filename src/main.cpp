@@ -42,6 +42,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -183,6 +184,13 @@ struct ChatItem
         std::uint64_t sequence = 0;
         std::vector<qq::FaceSpan> faces;
         std::optional<qq::ReplyQuote> reply;
+        std::string fromUid;
+        std::uint64_t messageId = 0;
+        std::uint64_t random = 0;
+        std::uint64_t clientSequence = 0;
+        std::uint64_t uiId = 0;
+        bool recalled = false;
+        bool recalling = false;
         bool pending = false;
         bool failed = false;
         bool statusVisible = false;
@@ -196,6 +204,7 @@ struct ChatItem
                 + fileName.capacity() + fileId.capacity()
                 + fileUuid.capacity() + fileHash.capacity()
                 + fileMd5.capacity() + forwardResId.capacity()
+                + fromUid.capacity()
                 + extraMediaIds.capacity() * sizeof(std::uint64_t)
                 + faces.capacity() * sizeof(qq::FaceSpan)
                 + (reply ? reply->text.capacity() : 0);
@@ -386,6 +395,11 @@ struct App
     };
     std::unordered_map<std::uint64_t, ContactInfo> contacts;
     std::unordered_map<std::string, std::uint64_t> uidToUin;
+    std::unordered_map<
+        std::uint64_t, std::unordered_map<std::uint64_t, int>>
+        groupPermissions;
+    std::unordered_set<std::uint64_t> groupRolesLoaded;
+    std::unordered_set<std::uint64_t> groupRolesLoading;
     std::vector<ChatItem> chats;
     int selectedChat = -1;
     int chatScroll = 0;
@@ -414,6 +428,37 @@ struct App
     };
     std::vector<PendingImage> attachments;
     int attachmentHover = -1;
+    std::uint64_t nextUiMessageId = 0;
+    std::uint64_t selectedMessageId = 0;
+    struct MessageHit
+    {
+        qq::ui::ComposerBox bounds;
+        std::uint64_t uiId = 0;
+    };
+    std::vector<MessageHit> messageHits;
+    struct ReplyHit
+    {
+        qq::ui::ComposerBox bounds;
+        qq::ReplyQuote quote;
+    };
+    std::vector<ReplyHit> replyHits;
+    struct ContextMenu
+    {
+        bool open = false;
+        qq::ui::ComposerBox bounds;
+        std::uint64_t uiId = 0;
+    };
+    ContextMenu messageMenu;
+    struct PendingReply
+    {
+        bool active = false;
+        qq::ReplyQuote quote;
+        std::string senderName;
+    };
+    PendingReply pendingReply;
+    std::optional<qq::ReplyQuote> pendingJump;
+    std::uint64_t lastClickedMessage = 0;
+    Time lastMessageClickTime = CurrentTime;
     int windowWidth = kLoginWidth;
     int windowHeight = kLoginHeight;
     int bufferWidth = 0;
@@ -464,11 +509,32 @@ int attachmentRowHeight(const App &app)
     return app.attachments.empty() ? 0 : 64;
 }
 
+int replyRowHeight(const App &app)
+{
+    return app.pendingReply.active ? 58 : 0;
+}
+
+qq::ui::ComposerBox replyBannerBox(App &app)
+{
+    const int inputHeight = composerInputHeight(app);
+    return {composerLeft(app),
+            composerBottom(app) - inputHeight - 52,
+            composerWidth(app), 46};
+}
+
+qq::ui::ComposerBox replyCancelBox(App &app)
+{
+    const auto banner = replyBannerBox(app);
+    return {banner.x + banner.width - 38, banner.y + 9, 28, 28};
+}
+
 qq::ui::ComposerBox attachmentBox(App &app, int index)
 {
     constexpr int side = 56;
     constexpr int gap = 8;
-    const int rowBottom = composerBottom(app) - composerInputHeight(app) - 6;
+    const int rowBottom =
+        composerBottom(app) - composerInputHeight(app)
+        - replyRowHeight(app) - 6;
     return {composerLeft(app) + index * (side + gap),
             rowBottom - side, side, side};
 }
@@ -540,6 +606,95 @@ void ensureHistoryLoaded(App &app, std::size_t index,
     if (const auto cursor = chat.history.begin(trigger, initial)) {
         app.api.loadHistory(chat.uin, chat.uid, chat.type, *cursor);
     }
+}
+
+void ensureGroupRoles(App &app, std::size_t index)
+{
+    if (index >= app.chats.size() || app.chats[index].type != 82) return;
+    const std::uint64_t groupUin = app.chats[index].uin;
+    if (app.groupRolesLoaded.contains(groupUin)
+        || app.groupRolesLoading.contains(groupUin)) {
+        return;
+    }
+    app.groupRolesLoading.insert(groupUin);
+    app.api.loadGroupRoles(groupUin);
+}
+
+ChatItem::Message *messageByUiId(App &app, std::uint64_t uiId)
+{
+    if (app.selectedChat < 0
+        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()) {
+        return nullptr;
+    }
+    auto &messages = app.chats[app.selectedChat].messages;
+    const auto found = std::find_if(
+        messages.begin(), messages.end(),
+        [uiId](const auto &message) { return message.uiId == uiId; });
+    return found == messages.end() ? nullptr : &*found;
+}
+
+void startReply(App &app, const ChatItem::Message &source)
+{
+    app.pendingReply.active = true;
+    app.pendingReply.quote.sequence = source.sequence;
+    app.pendingReply.quote.sender = source.fromUin;
+    app.pendingReply.quote.messageId = source.messageId;
+    app.pendingReply.quote.senderUid = source.fromUid;
+    app.pendingReply.quote.text = source.text.empty()
+        ? (source.mediaKind == MediaKind::Image ? "[图片]"
+           : source.mediaKind == MediaKind::Video ? "[视频]"
+           : source.mediaKind == MediaKind::File ? "[文件]" : "[消息]")
+        : source.text;
+    if (app.pendingReply.quote.text.size() > 240) {
+        std::size_t end = 240;
+        while ((static_cast<unsigned char>(
+                    app.pendingReply.quote.text[end]) & 0xc0) == 0x80) {
+            --end;
+        }
+        app.pendingReply.quote.text.resize(end);
+        app.pendingReply.quote.text += "…";
+    }
+    app.pendingReply.senderName = source.outgoing
+        ? "我" : source.senderName;
+    app.selectedMessageId = source.uiId;
+    app.messageMenu.open = false;
+    app.composer.setFocused(true);
+}
+
+bool jumpToReply(App &app, const qq::ReplyQuote &quote)
+{
+    if (app.selectedChat < 0
+        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()) {
+        return false;
+    }
+    auto &chat = app.chats[app.selectedChat];
+    const auto found = std::find_if(
+        chat.messages.begin(), chat.messages.end(),
+        [&quote](const auto &message) {
+            if (quote.messageId && message.messageId) {
+                return message.messageId == quote.messageId;
+            }
+            return quote.sequence && message.sequence == quote.sequence
+                && (!quote.sender || message.fromUin == quote.sender);
+        });
+    if (found != chat.messages.end()) {
+        const auto index = static_cast<std::size_t>(
+            std::distance(chat.messages.begin(), found));
+        app.selectedMessageId = found->uiId;
+        chat.history.scroll =
+            chat.messages.size() - std::min(index + 1, chat.messages.size());
+        chat.history.scroll = std::min(
+            chat.history.scroll,
+            chat.messages.empty() ? 0 : chat.messages.size() - 1);
+        app.pendingJump.reset();
+        app.messageMenu.open = false;
+        return true;
+    }
+    app.pendingJump = quote;
+    ensureHistoryLoaded(
+        app, static_cast<std::size_t>(app.selectedChat),
+        ChatHistory::Trigger::Older);
+    return false;
 }
 
 void reorderChats(App &app)
@@ -1887,12 +2042,105 @@ void drawForwardWindow(App &app, App::ForwardViewer &viewer)
     XFlush(app.display);
 }
 
+enum class MessageMenuAction {
+    Reply, Recall, Copy, JumpQuote, ToggleSelect
+};
+
+bool canRecallMessage(const App &app, const ChatItem &chat,
+                      const ChatItem::Message &message)
+{
+    if (message.recalled || message.recalling || message.sequence == 0) {
+        return false;
+    }
+    const bool withinTwoMinutes =
+        std::time(nullptr) - message.time <= 120;
+    if (chat.type != 82) {
+        return message.outgoing && withinTwoMinutes;
+    }
+    const auto roles = app.groupPermissions.find(chat.uin);
+    if (roles == app.groupPermissions.end()) {
+        return message.outgoing && withinTwoMinutes;
+    }
+    const auto self = roles->second.find(app.selfUin);
+    const auto target = roles->second.find(message.fromUin);
+    const int selfRole = self == roles->second.end() ? 0 : self->second;
+    const int targetRole = target == roles->second.end() ? 0 : target->second;
+    if (selfRole == 1) return true;
+    if (selfRole == 2 && targetRole != 1) return true;
+    return message.outgoing && withinTwoMinutes;
+}
+
+std::vector<std::pair<std::string, MessageMenuAction>>
+messageMenuEntries(const ChatItem::Message &message, bool selected,
+                   bool canRecall)
+{
+    std::vector<std::pair<std::string, MessageMenuAction>> entries{
+    };
+    if (!message.recalled) {
+        entries.push_back({"回复", MessageMenuAction::Reply});
+    }
+    if (canRecall) {
+        entries.push_back({"撤回", MessageMenuAction::Recall});
+    }
+    if (!message.recalled) {
+        entries.push_back({"复制文字", MessageMenuAction::Copy});
+    }
+    if (message.reply && !message.recalled) {
+        entries.push_back({"跳转到原消息", MessageMenuAction::JumpQuote});
+    }
+    entries.push_back({
+        selected ? "取消选择" : "选择消息",
+        MessageMenuAction::ToggleSelect});
+    return entries;
+}
+
+qq::ui::ComposerBox messageMenuItemBox(const App &app, int index)
+{
+    return {app.messageMenu.bounds.x + 6,
+            app.messageMenu.bounds.y + 6 + index * 42,
+            app.messageMenu.bounds.width - 12, 38};
+}
+
+void drawMessageContextMenu(App &app)
+{
+    if (!app.messageMenu.open || app.selectedChat < 0
+        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()) {
+        return;
+    }
+    const auto &chat = app.chats[app.selectedChat];
+    const auto message = std::find_if(
+        chat.messages.begin(), chat.messages.end(),
+        [&app](const auto &entry) {
+            return entry.uiId == app.messageMenu.uiId;
+        });
+    if (message == chat.messages.end()) return;
+    const auto entries = messageMenuEntries(
+        *message, app.selectedMessageId == message->uiId,
+        canRecallMessage(app, chat, *message));
+    fillRoundedRect(app, app.messageMenu.bounds.x, app.messageMenu.bounds.y,
+                    app.messageMenu.bounds.width,
+                    app.messageMenu.bounds.height,
+                    14, kSurfaceContainerHighest);
+    strokeRoundedRect(app, app.messageMenu.bounds.x,
+                      app.messageMenu.bounds.y,
+                      app.messageMenu.bounds.width,
+                      app.messageMenu.bounds.height,
+                      14, kOutlineVariant);
+    for (int index = 0; index < static_cast<int>(entries.size()); ++index) {
+        const auto item = messageMenuItemBox(app, index);
+        drawText(app, app.bodyFont, app.textColor,
+                 item.x + 12, item.y + 24, entries[index].first);
+    }
+}
+
 void renderMain(App &app)
 {
     ensureMainBuffer(app);
     app.photoCards.clear();
     app.fileCards.clear();
     app.forwardCards.clear();
+    app.messageHits.clear();
+    app.replyHits.clear();
     app.animatedMedia.clear();
     app.nextAvatarRetry = Clock::time_point::max();
     const int width = app.windowWidth;
@@ -2066,6 +2314,7 @@ void renderMain(App &app)
                 bool photo = false;
                 bool file = false;
                 bool forward = false;
+                bool recalled = false;
                 std::vector<MessageLine> lines;
                 std::string sender;
                 int statusHeight = 0;
@@ -2082,6 +2331,7 @@ void renderMain(App &app)
                 app.composer.preferredHeight(conversationWidth);
             const int messageBottom =
                 composerBottom(app) - composerHeight
+                - replyRowHeight(app)
                 - attachmentRowHeight(app) - 18;
             const int availableHeight = messageBottom - 112;
             const int maximumBubbleWidth = messageMaximumWidth(app);
@@ -2099,6 +2349,7 @@ void renderMain(App &app)
                     || iterator->mediaKind == MediaKind::Video;
                 bubble.file = iterator->mediaKind == MediaKind::File;
                 bubble.forward = !iterator->forwardResId.empty();
+                bubble.recalled = iterator->recalled;
                 bubble.media = app.thumbnails.get(iterator->mediaId);
                 bubble.mediaCount = iterator->mediaKind == MediaKind::Image
                     ? 1 + static_cast<int>(iterator->extraMediaIds.size()) : 1;
@@ -2164,7 +2415,8 @@ void renderMain(App &app)
                     + (visual ? 20 : 0);
                 bubble.statusHeight =
                     iterator->outgoing && iterator->statusVisible
-                        && (iterator->pending || iterator->failed) ? 16 : 0;
+                        && (iterator->pending || iterator->failed
+                            || iterator->recalling) ? 16 : 0;
                 bubble.height = static_cast<int>(bubble.lines.size()) * 21
                     + (bubble.lines.empty() ? 0 : visual ? 10 : 22)
                     + mediaHeight + (iterator->reply ? kQuoteHeight : 0)
@@ -2240,7 +2492,8 @@ void renderMain(App &app)
                                bubbleY + 24, 18, "我");
                 }
                 const auto bubbleColor =
-                    incoming ? kSurfaceContainerHigh : kPrimaryContainer;
+                    bubble.recalled ? kSurfaceContainer
+                    : incoming ? kSurfaceContainerHigh : kPrimaryContainer;
                 fillRoundedRectRadii(app, bubbleX, bubbleY, bubble.width,
                                      bodyHeight, incoming ? 6 : 18,
                                      incoming ? 18 : 6, 18, 18, bubbleColor);
@@ -2252,6 +2505,8 @@ void renderMain(App &app)
                     fillRoundedRect(app, quoteX, quoteY, bubble.width - 20,
                                     44, 10,
                                     incoming ? kSurfaceContainerHighest : 0x0b5d91);
+                    app.replyHits.push_back({
+                        {quoteX, quoteY, bubble.width - 20, 44}, quote});
                     XSetForeground(app.display, app.gc,
                                    incoming ? kPrimary : kOnPrimaryContainer);
                     XFillRectangle(app.display, app.canvas, app.gc,
@@ -2606,6 +2861,17 @@ void renderMain(App &app)
                         message.mediaId, message.forwardResId,
                         selected->uin, selected->type, message.text});
                 }
+                if (message.uiId != 0) {
+                    app.messageHits.push_back({
+                        {bubbleX, bubbleY, bubble.width, bodyHeight},
+                        message.uiId});
+                    if (app.selectedMessageId == message.uiId) {
+                        strokeRoundedRect(
+                            app, bubbleX - 2, bubbleY - 2,
+                            bubble.width + 4, bodyHeight + 4,
+                            incoming ? 20 : 8, kPrimary, 2);
+                    }
+                }
                 y += bubble.height + 10;
             }
         }
@@ -2681,6 +2947,41 @@ void renderMain(App &app)
         box.x + kAttachSide, box.y, box.width - kAttachSide, box.height};
     app.composer.draw(textBox, app.canvas, app.textDraw, app.gc,
                       app.textColor, app.mutedColor);
+    if (app.pendingReply.active) {
+        const auto reply = replyBannerBox(app);
+        fillRoundedRect(app, reply.x, reply.y, reply.width, reply.height,
+                        14, kSurfaceContainerHigh);
+        XSetForeground(app.display, app.gc, rgb(kPrimary));
+        XFillRectangle(app.display, app.canvas, app.gc,
+                       reply.x + 10, reply.y + 8, 3, reply.height - 16);
+        const std::string sender = app.pendingReply.senderName.empty()
+            ? "原消息" : app.pendingReply.senderName;
+        drawText(app, app.titleFont, app.textColor,
+                 reply.x + 22, reply.y + 20,
+                 ellipsizeText(app, app.titleFont, sender,
+                               reply.width - 80));
+        const std::string preview = app.pendingReply.quote.text.empty()
+            ? "[消息内容不可用]" : app.pendingReply.quote.text;
+        drawText(app, app.bodyFont, app.mutedColor,
+                 reply.x + 22, reply.y + 38,
+                 ellipsizeText(app, app.bodyFont, preview,
+                               reply.width - 80));
+        const auto cancel = replyCancelBox(app);
+        fillCircle(app, cancel.x + cancel.width / 2,
+                   cancel.y + cancel.height / 2, 14,
+                   kSurfaceContainerHighest);
+        XSetForeground(app.display, app.gc, kOnSurfaceVariant);
+        XSetLineAttributes(app.display, app.gc, 2, LineSolid,
+                           CapRound, JoinRound);
+        XDrawLine(app.display, app.canvas, app.gc,
+                  cancel.x + 10, cancel.y + 10,
+                  cancel.x + 18, cancel.y + 18);
+        XDrawLine(app.display, app.canvas, app.gc,
+                  cancel.x + 18, cancel.y + 10,
+                  cancel.x + 10, cancel.y + 18);
+        XSetLineAttributes(app.display, app.gc, 0, LineSolid,
+                           CapButt, JoinMiter);
+    }
     if (app.fileDragActive) {
         const std::string hint = app.fileDropPending
             ? "正在读取图片…" : "松开以发送图片";
@@ -2691,6 +2992,7 @@ void renderMain(App &app)
         drawText(app, app.bodyFont, app.onPrimaryContainerColor,
                  hintX + 20, kTopBarHeight + 43, hint);
     }
+    drawMessageContextMenu(app);
     XCopyArea(app.display, app.canvas, app.window, app.gc,
               0, 0, width, height, 0, 0);
     XFlush(app.display);
@@ -3444,6 +3746,124 @@ bool handleFileClick(App &app, const XButtonEvent &mouse)
     return false;
 }
 
+void openMessageMenu(App &app, const App::MessageHit &hit,
+                     const XButtonEvent &mouse)
+{
+    auto *message = messageByUiId(app, hit.uiId);
+    if (!message) return;
+    const auto &chat = app.chats[app.selectedChat];
+    ensureGroupRoles(app, static_cast<std::size_t>(app.selectedChat));
+    const auto entries = messageMenuEntries(
+        *message, true, canRecallMessage(app, chat, *message));
+    const int width = 180;
+    const int height = 12 + static_cast<int>(entries.size()) * 42;
+    const int x = std::clamp(
+        mouse.x, kSidebarWidth + 8,
+        std::max(kSidebarWidth + 8, app.windowWidth - width - 8));
+    const int y = std::clamp(
+        mouse.y, kTopBarHeight + 8,
+        std::max(kTopBarHeight + 8, app.windowHeight - height - 8));
+    app.messageMenu.open = true;
+    app.messageMenu.uiId = hit.uiId;
+    app.messageMenu.bounds = {x, y, width, height};
+    app.selectedMessageId = hit.uiId;
+}
+
+bool handleMessageMenuClick(App &app, const XButtonEvent &mouse)
+{
+    if (!app.messageMenu.open) return false;
+    if (mouse.button != Button1
+        || !app.messageMenu.bounds.contains(mouse.x, mouse.y)) {
+        app.messageMenu.open = false;
+        return true;
+    }
+    auto *message = messageByUiId(app, app.messageMenu.uiId);
+    if (!message) {
+        app.messageMenu.open = false;
+        return true;
+    }
+    const auto &chat = app.chats[app.selectedChat];
+    const auto entries = messageMenuEntries(
+        *message, app.selectedMessageId == message->uiId,
+        canRecallMessage(app, chat, *message));
+    for (int index = 0; index < static_cast<int>(entries.size()); ++index) {
+        if (!messageMenuItemBox(app, index).contains(mouse.x, mouse.y)) {
+            continue;
+        }
+        const auto action = entries[index].second;
+        if (action == MessageMenuAction::Reply) {
+            startReply(app, *message);
+        } else if (action == MessageMenuAction::Recall) {
+            if (app.selectedChat >= 0
+                && static_cast<std::size_t>(app.selectedChat)
+                       < app.chats.size()) {
+                auto &chat = app.chats[app.selectedChat];
+                message->recalling = true;
+                message->recalled = false;
+                app.api.recallMessage(
+                    chat.uin, chat.uid, chat.type, message->sequence,
+                    static_cast<std::uint32_t>(message->random),
+                    message->time, message->clientSequence);
+            }
+        } else if (action == MessageMenuAction::Copy) {
+            std::string text = message->text;
+            if (text.empty()) {
+                text = message->mediaKind == MediaKind::Image ? "[图片]"
+                    : message->mediaKind == MediaKind::Video ? "[视频]"
+                    : message->mediaKind == MediaKind::File
+                        ? "[文件] " + message->fileName
+                        : "[消息]";
+            }
+            app.composer.copyTextToClipboard(text, mouse.time);
+        } else if (action == MessageMenuAction::JumpQuote
+                   && message->reply) {
+            jumpToReply(app, *message->reply);
+        } else if (action == MessageMenuAction::ToggleSelect) {
+            app.selectedMessageId =
+                app.selectedMessageId == message->uiId ? 0 : message->uiId;
+        }
+        app.messageMenu.open = false;
+        return true;
+    }
+    app.messageMenu.open = false;
+    return true;
+}
+
+bool handleMessageClick(App &app, const XButtonEvent &mouse)
+{
+    for (const auto &hit : app.messageHits) {
+        if (!hit.bounds.contains(mouse.x, mouse.y)) continue;
+        if (mouse.button == Button3) {
+            openMessageMenu(app, hit, mouse);
+            return true;
+        }
+        if (mouse.button != Button1) return true;
+        const std::uint32_t elapsed =
+            static_cast<std::uint32_t>(mouse.time - app.lastMessageClickTime);
+        const bool doubleClick =
+            app.lastClickedMessage == hit.uiId && elapsed <= 400;
+        app.selectedMessageId = hit.uiId;
+        app.lastClickedMessage = hit.uiId;
+        app.lastMessageClickTime = mouse.time;
+        auto *message = messageByUiId(app, hit.uiId);
+        if (doubleClick && message) startReply(app, *message);
+        app.messageMenu.open = false;
+        return true;
+    }
+    return false;
+}
+
+bool handleReplyClick(App &app, const XButtonEvent &mouse)
+{
+    if (mouse.button != Button1) return false;
+    for (const auto &hit : app.replyHits) {
+        if (!hit.bounds.contains(mouse.x, mouse.y)) continue;
+        jumpToReply(app, hit.quote);
+        return true;
+    }
+    return false;
+}
+
 bool handlePhotoClick(App &app, const XButtonEvent &mouse)
 {
     if (mouse.button != Button1) {
@@ -3454,8 +3874,9 @@ bool handlePhotoClick(App &app, const XButtonEvent &mouse)
         if (!photo.bounds.contains(mouse.x, mouse.y)) continue;
         if (app.photoClick.press(photo.id, mouse.time, mouse.x, mouse.y)) {
             openPhotoViewer(app, photo);
+            return true;
         }
-        return true;
+        return false;
     }
     app.photoClick = {};
     return false;
@@ -3490,6 +3911,12 @@ void render(App &app)
 void selectChat(App &app, int index)
 {
     if (app.selectedChat != index) {
+        app.pendingReply = {};
+        app.pendingJump.reset();
+        app.selectedMessageId = 0;
+        app.messageMenu.open = false;
+    }
+    if (app.selectedChat != index) {
         app.attachments.clear();
         app.attachmentHover = -1;
         if (app.selectedChat >= 0) app.chats[app.selectedChat].draft = app.composer.text();
@@ -3500,6 +3927,7 @@ void selectChat(App &app, int index)
     app.chats[index].unreadCount = 0;
     app.composer.setFocused(true);
     ensureHistoryLoaded(app, static_cast<std::size_t>(index), ChatHistory::Trigger::Reselect);
+    ensureGroupRoles(app, static_cast<std::size_t>(index));
 }
 
 void sendComposer(App &app)
@@ -3522,12 +3950,18 @@ void sendComposer(App &app)
     if (chat == app.chats.end()) return;
     const auto now = static_cast<std::int64_t>(std::time(nullptr));
     ChatItem::Message optimistic;
+    optimistic.uiId = ++app.nextUiMessageId;
     optimistic.outgoing = true;
     optimistic.fromUin = app.selfUin;
     optimistic.text = hasText ? text : "[图片]";
     optimistic.time = now;
     optimistic.pending = true;
     optimistic.statusVisible = true;
+    const std::optional<qq::ReplyQuote> outgoingReply =
+        app.pendingReply.active
+            ? std::optional<qq::ReplyQuote>(app.pendingReply.quote)
+            : std::nullopt;
+    optimistic.reply = outgoingReply;
 
     std::vector<QqLoginApi::ImageSend> outgoingImages;
     if (!app.attachments.empty()) {
@@ -3567,10 +4001,11 @@ void sendComposer(App &app)
 
     if (!outgoingImages.empty()) {
         app.api.sendBatch(uin, uid, hasText ? text : "", std::move(outgoingImages),
-                          type, optimistic.localId);
+                          type, optimistic.localId, outgoingReply);
     } else if (hasText) {
-        app.api.sendMessage(uin, uid, text, type);
+        app.api.sendMessage(uin, uid, text, type, outgoingReply);
     }
+    app.pendingReply = {};
     app.composer.setText();
     app.composer.setFocused(true);
     app.mainDirty = false;
@@ -3763,6 +4198,12 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.forwardCards.clear();
     closeAllForwardWindows(app);
     app.fileStates.clear();
+    app.messageHits.clear();
+    app.replyHits.clear();
+    app.selectedMessageId = 0;
+    app.messageMenu.open = false;
+    app.pendingReply = {};
+    app.pendingJump.reset();
     app.photoClick = {};
     closePhotoViewer(app);
     app.canvas = app.mainBuffer;
@@ -3772,6 +4213,9 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.messageBytes = 0;
     app.contacts.clear();
     app.uidToUin.clear();
+    app.groupPermissions.clear();
+    app.groupRolesLoaded.clear();
+    app.groupRolesLoading.clear();
     app.selectedChat = -1;
     app.chatScroll = 0;
     app.contactsLoaded = false;
@@ -3994,7 +4438,11 @@ int main()
                                const std::string &fileUuid,
                                const std::string &fileHash,
                                const std::string &fileMd5,
-                               const std::string &forwardResId) {
+                               const std::string &forwardResId,
+                               const std::string &fromUid,
+                               std::uint64_t messageId,
+                               std::uint64_t random,
+                               std::uint64_t clientSequence) {
         if (chatUin == 0) return;
         const bool viewingThisChat = app.windowFocused
             && app.selectedChat >= 0
@@ -4070,7 +4518,9 @@ int main()
                         || message.fileSize != fileSize
                         || message.fileId != fileId
                         || message.fileUuid != fileUuid
-                        || message.forwardResId != forwardResId) return false;
+                        || message.forwardResId != forwardResId
+                        || message.fromUid != fromUid
+                        || message.messageId != messageId) return false;
                     return true;
                 });
         if (optimistic) {
@@ -4078,6 +4528,10 @@ int main()
             optimistic->pending = false;
             optimistic->failed = false;
             if (sequence) optimistic->sequence = sequence;
+            optimistic->messageId = messageId;
+            optimistic->random = random;
+            optimistic->clientSequence = clientSequence;
+            optimistic->fromUid = fromUid;
             if (optimistic->mediaKind == MediaKind::Image
                 && optimistic->extraMediaIds.empty()
                 && mediaKind == MediaKind::Image && !mediaUrl.empty()) {
@@ -4107,6 +4561,11 @@ int main()
                  fileHash, fileMd5, forwardResId, mediaOnly, mediaAnimated,
                  sequence,
                  std::move(faces), std::move(reply)};
+            message.fromUid = fromUid;
+            message.messageId = messageId;
+            message.random = random;
+            message.clientSequence = clientSequence;
+            message.uiId = ++app.nextUiMessageId;
             const auto size = message.storageSize();
             if (app.messageBytes + size > kMessageCacheBytes) {
                 if (history || iterator->history.scroll != 0) {
@@ -4217,6 +4676,23 @@ int main()
         const auto chat = findChat(app, uin, type);
         if (chat == app.chats.end() || chat->history.state != ChatHistory::State::Loading) return;
         chat->history.finish(next, !error.empty(), chat->historyLimitReached);
+        if (app.pendingJump
+            && app.selectedChat >= 0
+            && static_cast<std::size_t>(app.selectedChat) < app.chats.size()) {
+            if (!jumpToReply(app, *app.pendingJump)
+                && chat->history.state == ChatHistory::State::Ready) {
+                ensureHistoryLoaded(
+                    app, static_cast<std::size_t>(app.selectedChat),
+                    ChatHistory::Trigger::Older);
+            } else if (chat->history.state
+                           == ChatHistory::State::Exhausted
+                       || chat->history.state
+                           == ChatHistory::State::Failed
+                       || chat->history.state
+                           == ChatHistory::State::Limited) {
+                app.pendingJump.reset();
+            }
+        }
         reorderChats(app);
         app.mainDirty = true;
     };
@@ -4366,6 +4842,55 @@ int main()
         found->error = error;
         app.mainDirty = true;
         drawForwardWindow(app, *found);
+    };
+    app.api.onRecall = [&app](
+        std::uint64_t uin, int type, std::uint64_t sequence,
+        const std::string &error) {
+        auto chat = findChat(app, uin, type);
+        if (chat == app.chats.end()) return;
+        const auto message = std::find_if(
+            chat->messages.begin(), chat->messages.end(),
+            [sequence](const auto &entry) {
+                return entry.outgoing && entry.sequence == sequence;
+            });
+        if (message == chat->messages.end()) return;
+        message->recalling = false;
+        if (error.empty()) {
+            app.messageBytes -= message->storageSize();
+            message->recalled = true;
+            message->mediaKind = MediaKind::NoMedia;
+            message->mediaUrl.clear();
+            message->mediaDownloadUrl.clear();
+            message->mediaId = 0;
+            message->extraMediaIds.clear();
+            message->fileName.clear();
+            message->fileId.clear();
+            message->fileUuid.clear();
+            message->forwardResId.clear();
+            message->reply.reset();
+            message->faces.clear();
+            message->text = "你撤回了一条消息";
+            message->mediaOnly = false;
+            message->mediaAnimated = false;
+            app.messageBytes += message->storageSize();
+            chat->preview = "你撤回了一条消息";
+        }
+        app.mainDirty = true;
+    };
+    app.api.onGroupRole = [&app](
+        std::uint64_t groupUin, std::uint64_t uin,
+        const std::string &uid, int permission) {
+        app.groupPermissions[groupUin][uin] = permission;
+        if (!uid.empty()) app.uidToUin[uid] = uin;
+        app.mainDirty = true;
+    };
+    app.api.onGroupRolesDone = [&app](
+        std::uint64_t groupUin, const std::string &error) {
+        app.groupRolesLoading.erase(groupUin);
+        if (error.empty()) {
+            app.groupRolesLoaded.insert(groupUin);
+        }
+        app.mainDirty = true;
     };
     app.assetLoader.start();
     app.fileDownloader.start();
@@ -4525,9 +5050,27 @@ int main()
                     }
                     continue;
                 }
+                if (app.pendingReply.active && mouse.button == Button1
+                    && replyCancelBox(app).contains(mouse.x, mouse.y)) {
+                    app.pendingReply = {};
+                    render(app);
+                    continue;
+                }
+                if (handleMessageMenuClick(app, mouse)) {
+                    render(app);
+                    continue;
+                }
+                if (handleReplyClick(app, mouse)) {
+                    render(app);
+                    continue;
+                }
                 if (handleForwardClick(app, mouse)
                     || handleFileClick(app, mouse)
                     || handlePhotoClick(app, mouse)) {
+                    render(app);
+                    continue;
+                }
+                if (handleMessageClick(app, mouse)) {
                     render(app);
                     continue;
                 }
@@ -4591,6 +5134,8 @@ int main()
                         }
                     }
                 } else if (mouse.button == Button1) {
+                    app.selectedMessageId = 0;
+                    app.messageMenu.open = false;
                     app.composer.setFocused(false);
                 }
                 render(app);

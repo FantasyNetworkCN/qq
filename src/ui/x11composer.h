@@ -40,6 +40,7 @@ public:
     bool scrollDrag();
     KeyResult keyPress(XKeyEvent &event);
     bool selectionEvent(const XEvent &event);
+    void copyTextToClipboard(const std::string &text, Time time);
 
 private:
     enum class Action { Undo, Redo, Cut, Copy, Paste, SelectAll };

@@ -20,6 +20,7 @@
 namespace qq::wtlogin {
 class Session;
 struct IncomingMessage;
+struct GroupMemberRole;
 }
 
 class QqLoginApi
@@ -58,7 +59,8 @@ public:
         bool, bool, std::uint64_t, std::vector<qq::FaceSpan>,
         std::optional<qq::ReplyQuote>, const std::string &, std::uint64_t,
         const std::string &, const std::string &, const std::string &,
-        const std::string &, const std::string &)>;
+        const std::string &, const std::string &, const std::string &,
+        std::uint64_t, std::uint64_t, std::uint64_t)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using SendErrorCallback = std::function<void(
@@ -84,6 +86,12 @@ public:
         std::vector<qq::FaceSpan>)>;
     using ForwardDoneCallback = std::function<void(
         std::uint64_t, std::size_t, const std::string &)>;
+    using RecallCallback = std::function<void(
+        std::uint64_t, int, std::uint64_t, const std::string &)>;
+    using GroupRoleCallback = std::function<void(
+        std::uint64_t, std::uint64_t, const std::string &, int)>;
+    using GroupRolesDoneCallback = std::function<void(
+        std::uint64_t, const std::string &)>;
 
     QqLoginApi();
     ~QqLoginApi();
@@ -92,14 +100,16 @@ public:
     void refresh();
     void cancel();
     void sendMessage(std::uint64_t uin, const std::string &uid,
-                     const std::string &text, int type = 166);
+                     const std::string &text, int type = 166,
+                     std::optional<qq::ReplyQuote> reply = std::nullopt);
     void sendImage(std::uint64_t uin, const std::string &uid,
                    std::vector<std::uint8_t> image, int type,
                    std::uint32_t width, std::uint32_t height,
                    std::uint32_t pictureFormat, std::uint64_t localId);
     void sendBatch(std::uint64_t uin, const std::string &uid,
                    const std::string &text, std::vector<ImageSend> images,
-                   int type, std::uint64_t localId);
+                   int type, std::uint64_t localId,
+                   std::optional<qq::ReplyQuote> reply = std::nullopt);
     void loadHistory(std::uint64_t uin, const std::string &uid, int type,
                      qq::HistoryCursor cursor);
     void resolveFileUrl(std::uint64_t localId, std::uint64_t chatUin,
@@ -113,6 +123,11 @@ public:
     void loadForwarded(std::uint64_t localId, const std::string &resId,
                        std::uint64_t chatUin, int chatType,
                        const std::string &peerUid);
+    void recallMessage(std::uint64_t chatUin, const std::string &peerUid,
+                       int type, std::uint64_t sequence,
+                       std::uint32_t random, std::int64_t time,
+                       std::uint64_t clientSequence);
+    void loadGroupRoles(std::uint64_t groupUin);
     void shutdown();
     void readEvents();
     int eventFd() const;
@@ -133,6 +148,9 @@ public:
     FileUrlCallback onFileUrl;
     ForwardMessageCallback onForwardMessage;
     ForwardDoneCallback onForwardDone;
+    RecallCallback onRecall;
+    GroupRoleCallback onGroupRole;
+    GroupRolesDoneCallback onGroupRolesDone;
 
 private:
     void workerLoop();
@@ -172,6 +190,7 @@ private:
         bool imageMessage = false;
         std::vector<ImageSend> imageBatch;
         bool batchMessage = false;
+        std::optional<qq::ReplyQuote> reply;
         std::chrono::steady_clock::time_point queuedAt;
     };
     std::mutex outgoingMutex_;
@@ -211,6 +230,20 @@ private:
     };
     std::mutex forwardMutex_;
     std::deque<ForwardRequest> forwardRequests_;
+    struct RecallRequest
+    {
+        std::uint64_t chatUin = 0;
+        std::string peerUid;
+        int type = 0;
+        std::uint64_t sequence = 0;
+        std::uint32_t random = 0;
+        std::int64_t time = 0;
+        std::uint64_t clientSequence = 0;
+    };
+    std::mutex recallMutex_;
+    std::deque<RecallRequest> recallRequests_;
+    std::mutex groupRolesMutex_;
+    std::deque<std::uint64_t> groupRoleRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;
     std::unordered_set<std::string> emittedPinned_;
 };

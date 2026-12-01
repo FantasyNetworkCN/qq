@@ -415,6 +415,13 @@ void X11Composer::perform(Action action, Time time)
     publishPrimary(time);
 }
 
+void X11Composer::copyTextToClipboard(const std::string &text, Time time)
+{
+    if (text.empty()) return;
+    clipboardText_ = text;
+    XSetSelectionOwner(display_, clipboard_, window_, time);
+}
+
 bool X11Composer::buttonPress(const XButtonEvent &event)
 {
     const auto [x, y] = std::pair{event.x, event.y};
