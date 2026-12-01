@@ -28,6 +28,12 @@ public:
     using QrCallback = std::function<void(std::vector<std::uint8_t>, const std::string &)>;
     using StateCallback = std::function<void(State, const std::string &)>;
     using LoginCallback = std::function<void(const std::string &)>;
+    using ContactCallback =
+        std::function<void(std::uint64_t, const std::string &, const std::string &)>;
+    using AvatarCallback =
+        std::function<void(std::uint64_t, std::vector<std::uint8_t>)>;
+    using ContactsDoneCallback =
+        std::function<void(std::size_t, const std::string &)>;
 
     QqLoginApi();
     ~QqLoginApi();
@@ -42,6 +48,9 @@ public:
     QrCallback onQrCode;
     StateCallback onState;
     LoginCallback onLogin;
+    ContactCallback onContact;
+    AvatarCallback onAvatar;
+    ContactsDoneCallback onContactsDone;
 
 private:
     void workerLoop();

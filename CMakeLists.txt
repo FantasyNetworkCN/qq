@@ -7,6 +7,8 @@ set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(OpenSSL REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(JPEG REQUIRED)
 pkg_check_modules(X11 REQUIRED x11 xft libpng)
 pkg_check_modules(PNG REQUIRED libpng)
 find_library(QRENCODE_LIBRARY NAMES qrencode)
@@ -58,6 +60,8 @@ add_executable(qq
         src/login/qqloginapi.h
         src/protocol/qqcrypto.cpp
         src/protocol/qqcrypto.h
+        src/protocol/qqavatar.cpp
+        src/protocol/qqavatar.h
         src/protocol/qqpacket.cpp
         src/protocol/qqpacket.h
         src/protocol/qqqrcode.cpp
@@ -80,6 +84,9 @@ target_link_directories(qq PRIVATE ${X11_LIBRARY_DIRS})
 target_link_libraries(qq PRIVATE
         ${X11_LIBRARIES}
         OpenSSL::Crypto
+        OpenSSL::SSL
+        ZLIB::ZLIB
+        JPEG::JPEG
         ${QRENCODE_LIBRARY}
         Threads::Threads
         dl
@@ -90,6 +97,7 @@ if(BUILD_TESTING)
     add_executable(qq_protocol_tests
             tests/test_protocol.cpp
             src/protocol/qqcrypto.cpp
+            src/protocol/qqavatar.cpp
             src/protocol/qqpacket.cpp
             src/protocol/qqqrcode.cpp
             src/protocol/qqsign.cpp
@@ -102,6 +110,9 @@ if(BUILD_TESTING)
     )
     target_link_libraries(qq_protocol_tests PRIVATE
             OpenSSL::Crypto
+            OpenSSL::SSL
+            ZLIB::ZLIB
+            JPEG::JPEG
             ${QRENCODE_LIBRARY}
             ${PNG_LIBRARIES}
             ${CMAKE_DL_LIBS}

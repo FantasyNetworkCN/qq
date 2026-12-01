@@ -6,6 +6,7 @@
 - secp192k1 ECDH、QQ TEA、MD5/SHA-256
 - 原生 X11 登录界面与 libqrencode 二维码渲染
 - 登录成功后切换到 Telegram 风格主界面并展示账号、设备与会话状态
+- 登录后执行在线注册，拉取真实好友会话并通过 QQ 官方头像 CDN 加载头像
 - 在主进程内调用 QQ 3.2.36-55123 原生库计算每个请求的安全签名
 - 登录票据持久化到 `~/.cache/qq-login-api/session.bin`（权限 `0600`）
 

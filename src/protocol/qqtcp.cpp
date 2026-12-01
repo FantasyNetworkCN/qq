@@ -73,6 +73,11 @@ bool TcpSocket::isOpen() const
     return fd_ >= 0;
 }
 
+int TcpSocket::nativeHandle() const
+{
+    return fd_;
+}
+
 bool TcpSocket::writeAll(const std::vector<std::uint8_t> &data)
 {
     std::size_t offset = 0;

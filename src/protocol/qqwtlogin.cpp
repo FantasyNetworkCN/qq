@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <utility>
 #include <unistd.h>
+#include <zlib.h>
 
 namespace qq::wtlogin {
 namespace {
@@ -242,6 +243,154 @@ Bytes buildServiceRequest(const AppInfo &appInfo, const SessionState &state,
 }
 
 namespace {
+
+Bytes buildD2ServiceRequest(const AppInfo &appInfo, const SessionState &state,
+                            const std::string &command, const Bytes &payload,
+                            int sequence)
+{
+    if (state.d2.empty() || state.d2Key.size() != 16 || state.uin == 0) {
+        throw std::runtime_error("QQ session does not contain D2 credentials");
+    }
+    security::Signature signature;
+    const Bytes machineId = hexLower(state.guid);
+    const auto generated = security::trySignRequest(
+        std::string(machineId.begin(), machineId.end()), state.uin, command,
+        static_cast<std::uint32_t>(sequence), payload);
+    const security::Signature *effective = nullptr;
+    if (generated) {
+        signature = *generated;
+        effective = &signature;
+    }
+    const Bytes sso =
+        buildSsoPacket(appInfo, state, command, payload, sequence, effective);
+    const Bytes cipher = crypto::teaEncrypt(sso, state.d2Key);
+
+    BinaryWriter writer;
+    const std::size_t lengthOffset = writer.reserveU32();
+    writer.writeU32(kServiceProtocol);
+    writer.writeU8(1);
+    writeLengthPrefixedU32(writer, state.d2);
+    writer.writeU8(0);
+    writeLengthPrefixedU32(writer, std::to_string(state.uin));
+    writer.writeBytes(cipher);
+    writer.patchU32(lengthOffset, static_cast<std::uint32_t>(writer.data().size()));
+    return writer.take();
+}
+
+bool validSsoPayload(const Bytes &data)
+{
+    if (data.size() < 8) return false;
+    BinaryReader reader(data);
+    const std::uint32_t headLength = reader.readU32();
+    if (headLength < 4 || headLength > data.size() - 4) return false;
+    reader.skip(headLength - 4);
+    if (reader.remaining() < 4) return false;
+    const std::uint32_t payloadLength = reader.readU32();
+    return payloadLength >= 4 && payloadLength - 4 <= reader.remaining();
+}
+
+struct ServiceMessage
+{
+    Bytes payload;
+    std::string command;
+    std::uint32_t sequence = 0;
+};
+
+ServiceMessage readSsoPayload(const Bytes &sso)
+{
+    BinaryReader reader(sso);
+    const std::uint32_t headLength = reader.readU32();
+    if (headLength < 4) throw std::runtime_error("invalid D2 SSO head");
+    const Bytes head = reader.readBytes(headLength - 4);
+    const std::uint32_t payloadLength = reader.readU32();
+    if (payloadLength < 4) throw std::runtime_error("invalid D2 SSO payload");
+    const Bytes payload = reader.readBytes(payloadLength - 4);
+
+    BinaryReader headReader(head);
+    const std::uint32_t sequence = headReader.readU32();
+    const std::uint32_t returnCode = headReader.readU32();
+    const auto readString = [&](BinaryReader &source) {
+        const std::uint32_t length = source.readU32();
+        if (length < 4) throw std::runtime_error("invalid SSO field");
+        return source.readBytes(length - 4);
+    };
+    const Bytes extra = readString(headReader);
+    const Bytes command = readString(headReader);
+    (void)readString(headReader);
+    const std::uint32_t dataFlag = headReader.readU32();
+    (void)readString(headReader);
+    if (returnCode != 0) {
+        throw std::runtime_error("QQ service error: " +
+                                 std::string(extra.begin(), extra.end()));
+    }
+    Bytes decoded = payload;
+    if (dataFlag == 1) {
+        uLongf size = std::max<uLongf>(payload.size() * 4, 8192);
+        bool decompressed = false;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            decoded.resize(size);
+            const int status =
+                ::uncompress(decoded.data(), &size, payload.data(), payload.size());
+            if (status == Z_OK) {
+                decoded.resize(size);
+                decompressed = true;
+                break;
+            }
+            if (status != Z_BUF_ERROR) {
+                throw std::runtime_error("failed to decompress QQ response");
+            }
+            size *= 2;
+        }
+        if (!decompressed) {
+            throw std::runtime_error("failed to decompress QQ response");
+        }
+    }
+    return {std::move(decoded), std::string(command.begin(), command.end()), sequence};
+}
+
+ServiceMessage parseD2ServiceFrame(const Bytes &frame, const SessionState &state)
+{
+    debugDump("d2-service", frame);
+    BinaryReader reader(frame);
+    (void)reader.readU32();
+    const std::uint32_t protocol = reader.readU32();
+    const std::uint8_t auth = reader.readU8();
+    if (protocol != kServiceProtocol || auth != 1) {
+        throw std::runtime_error("unexpected D2 service response");
+    }
+
+    constexpr std::size_t authOffset = 9;
+    std::vector<Bytes> candidates;
+
+    auto tryCandidate = [&](std::size_t offset, bool hasD2Field) {
+        if (offset >= frame.size()) return;
+        BinaryReader candidate(frame.data() + offset, frame.size() - offset);
+        try {
+            if (hasD2Field) {
+                const std::uint32_t length = candidate.readU32();
+                if (length < 4) return;
+                candidate.skip(length - 4);
+                (void)candidate.readU8();
+            } else {
+                (void)candidate.readU8();
+            }
+            const std::uint32_t uinLength = candidate.readU32();
+            if (uinLength < 4) return;
+            candidate.skip(uinLength - 4);
+            const Bytes decrypted =
+                crypto::teaDecrypt(candidate.readBytes(candidate.remaining()),
+                                   state.d2Key);
+            if (validSsoPayload(decrypted)) candidates.push_back(decrypted);
+        } catch (const std::exception &) {
+        }
+    };
+
+    // Current NT clients differ slightly in whether D2 is echoed in responses.
+    tryCandidate(authOffset, false);
+    tryCandidate(authOffset, true);
+    if (candidates.empty()) throw std::runtime_error("cannot parse D2 service response");
+    return readSsoPayload(candidates.front());
+}
 
 Bytes buildWtPacket(const AppInfo &appInfo, const SessionState &state,
                     std::uint16_t command, const Bytes &payload,
@@ -525,6 +674,240 @@ std::string parseProtoString(const Bytes &data, int wantedField)
         }
     }
     return {};
+}
+
+struct ProtoField
+{
+    int number = 0;
+    int wire = 0;
+    std::uint64_t value = 0;
+    Bytes data;
+};
+
+std::vector<ProtoField> parseProtoFields(const Bytes &data)
+{
+    std::vector<ProtoField> result;
+    std::size_t offset = 0;
+    const auto readVarint = [&]() -> std::uint64_t {
+        std::uint64_t value = 0;
+        unsigned shift = 0;
+        while (offset < data.size() && shift < 64) {
+            const std::uint8_t byte = data[offset++];
+            if (shift == 63 && (byte & 0xfe) != 0) {
+                throw std::out_of_range("protobuf varint overflow");
+            }
+            value |= static_cast<std::uint64_t>(byte & 0x7f) << shift;
+            if ((byte & 0x80) == 0) return value;
+            shift += 7;
+        }
+        throw std::out_of_range("invalid protobuf varint");
+    };
+
+    while (offset < data.size()) {
+        const std::uint64_t key = readVarint();
+        ProtoField field;
+        field.number = static_cast<int>(key >> 3);
+        field.wire = static_cast<int>(key & 7);
+        if (field.number <= 0) throw std::runtime_error("invalid protobuf field");
+        if (field.wire == 0) {
+            field.value = readVarint();
+        } else if (field.wire == 1) {
+            if (data.size() - offset < 8) throw std::out_of_range("truncated protobuf");
+            field.data.assign(data.begin() + offset, data.begin() + offset + 8);
+            offset += 8;
+        } else if (field.wire == 2) {
+            const std::uint64_t length = readVarint();
+            if (length > data.size() - offset) {
+                throw std::out_of_range("truncated protobuf");
+            }
+            field.data.assign(data.begin() + offset,
+                              data.begin() + offset + length);
+            offset += static_cast<std::size_t>(length);
+        } else if (field.wire == 5) {
+            if (data.size() - offset < 4) throw std::out_of_range("truncated protobuf");
+            field.data.assign(data.begin() + offset, data.begin() + offset + 4);
+            offset += 4;
+        } else {
+            throw std::runtime_error("unsupported protobuf wire type");
+        }
+        result.push_back(std::move(field));
+    }
+    return result;
+}
+
+Bytes buildInfoSyncRequest(const AppInfo &appInfo, const SessionState &state)
+{
+    BinaryWriter cookie;
+    writeProtoUInt(cookie, 1, 0);
+
+    BinaryWriter c2c;
+    writeProtoMessage(c2c, 1, cookie.data());
+    writeProtoUInt(c2c, 2, 0);
+    writeProtoMessage(c2c, 3, cookie.data());
+
+    BinaryWriter device;
+    writeProtoString(device, 1, state.deviceName);
+    writeProtoString(device, 2, appInfo.os);
+    writeProtoString(device, 3, "");
+    writeProtoString(device, 4, "");
+    writeProtoString(device, 5, "linux");
+
+    BinaryWriter business;
+    writeProtoUInt(business, 1, 1);
+    writeProtoUInt(business, 2, 1);
+
+    const Bytes machineId = hexLower(state.guid);
+    BinaryWriter registration;
+    writeProtoString(registration, 1,
+                     std::string(machineId.begin(), machineId.end()));
+    writeProtoUInt(registration, 2, 0);
+    writeProtoString(registration, 3, appInfo.currentVersion);
+    writeProtoUInt(registration, 4, 1);
+    writeProtoUInt(registration, 5, 2052);
+    writeProtoMessage(registration, 6, device.data());
+    writeProtoUInt(registration, 7, 0);
+    writeProtoUInt(registration, 8, 6);
+    writeProtoUInt(registration, 9, 0);
+    writeProtoMessage(registration, 10, business.data());
+    writeProtoUInt(registration, 11, 0);
+    writeProtoUInt(registration, 12, 1);
+
+    BinaryWriter unknown;
+    writeProtoUInt(unknown, 1, 0);
+    writeProtoUInt(unknown, 2, 2);
+
+    BinaryWriter appState;
+    writeProtoUInt(appState, 1, 0);
+    writeProtoUInt(appState, 2, 0);
+    writeProtoUInt(appState, 3, 0);
+
+    const Bytes random = crypto::randomBytes(4);
+    const std::uint32_t requestRandom =
+        (static_cast<std::uint32_t>(random[0]) << 24)
+        | (static_cast<std::uint32_t>(random[1]) << 16)
+        | (static_cast<std::uint32_t>(random[2]) << 8) | random[3];
+
+    BinaryWriter request;
+    writeProtoUInt(request, 1, 735);
+    writeProtoUInt(request, 2, requestRandom);
+    writeProtoUInt(request, 4, 2);
+    writeProtoUInt(request, 5, 0);
+    writeProtoMessage(request, 6, c2c.data());
+    writeProtoMessage(request, 8, {});
+    writeProtoMessage(request, 9, registration.data());
+    writeProtoMessage(request, 10, unknown.data());
+    writeProtoMessage(request, 11, appState.data());
+    return request.take();
+}
+
+void writeRepeatedUInts(BinaryWriter &writer, int field,
+                        const std::vector<std::uint64_t> &values)
+{
+    for (const std::uint64_t value : values) writeProtoUInt(writer, field, value);
+}
+
+Bytes buildFriendListRequest()
+{
+    BinaryWriter biz1Data;
+    writeRepeatedUInts(biz1Data, 1, {103, 102, 20002, 27394, 20009, 20037});
+    BinaryWriter biz1;
+    writeProtoUInt(biz1, 1, 1);
+    writeProtoMessage(biz1, 2, biz1Data.data());
+
+    BinaryWriter biz4Data;
+    writeRepeatedUInts(biz4Data, 1, {100, 101, 102});
+    BinaryWriter biz4;
+    writeProtoUInt(biz4, 1, 4);
+    writeProtoMessage(biz4, 2, biz4Data.data());
+
+    BinaryWriter pull;
+    writeProtoUInt(pull, 2, 300);
+    writeProtoUInt(pull, 3, 0);
+    writeProtoUInt(pull, 4, 13);
+    writeProtoUInt(pull, 6, 1);
+    writeProtoUInt(pull, 7, 0x7fffffffU);
+    writeProtoMessage(pull, 10001, biz1.data());
+    writeProtoMessage(pull, 10001, biz4.data());
+    for (const std::uint64_t value : {13578, 13579, 13573, 13572, 13568}) {
+        writeProtoUInt(pull, 10002, value);
+    }
+    writeProtoUInt(pull, 10003, 4051);
+
+    BinaryWriter oidb;
+    writeProtoUInt(oidb, 1, 0x0fd4);
+    writeProtoUInt(oidb, 2, 1);
+    writeProtoUInt(oidb, 3, 0);
+    writeProtoMessage(oidb, 4, pull.data());
+    writeProtoString(oidb, 5, "");
+    writeProtoUInt(oidb, 12, 0);
+    return oidb.take();
+}
+
+std::vector<ChatContact> parseFriendListPayload(const Bytes &payload)
+{
+    const auto oidb = parseProtoFields(payload);
+    std::uint64_t result = 0;
+    std::string message;
+    Bytes body;
+    for (const auto &field : oidb) {
+        if (field.number == 3 && field.wire == 0) result = field.value;
+        if (field.number == 4 && field.wire == 2) body = field.data;
+        if (field.number == 5 && field.wire == 2) {
+            message.assign(field.data.begin(), field.data.end());
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error("QQ friend list error " + std::to_string(result)
+                                 + (message.empty() ? "" : ": " + message));
+    }
+
+    std::vector<ChatContact> contacts;
+    for (const auto &field : parseProtoFields(body)) {
+        if (field.number != 101 || field.wire != 2) continue;
+        ChatContact contact;
+        std::string nickname;
+        std::string remark;
+        for (const auto &entryField : parseProtoFields(field.data)) {
+            if (entryField.number == 1 && entryField.wire == 2) {
+                contact.uid.assign(entryField.data.begin(), entryField.data.end());
+            } else if (entryField.number == 3 && entryField.wire == 0) {
+                contact.uin = entryField.value;
+            } else if (entryField.number == 10001 && entryField.wire == 2) {
+                int key = -1;
+                Bytes value;
+                for (const auto &mapField : parseProtoFields(entryField.data)) {
+                    if (mapField.number == 1 && mapField.wire == 0) {
+                        key = static_cast<int>(mapField.value);
+                    } else if (mapField.number == 2 && mapField.wire == 2) {
+                        value = mapField.data;
+                    }
+                }
+                if (key != 1 || value.empty()) continue;
+                for (const auto &subField : parseProtoFields(value)) {
+                    if (subField.number != 2 || subField.wire != 2) continue;
+                    int dataKey = -1;
+                    std::string dataValue;
+                    for (const auto &mapField : parseProtoFields(subField.data)) {
+                        if (mapField.number == 1 && mapField.wire == 0) {
+                            dataKey = static_cast<int>(mapField.value);
+                        } else if (mapField.number == 2 && mapField.wire == 2) {
+                            dataValue.assign(mapField.data.begin(),
+                                             mapField.data.end());
+                        }
+                    }
+                    if (dataKey == 20002) nickname = dataValue;
+                    if (dataKey == 103) remark = dataValue;
+                }
+            }
+        }
+        if (contact.uin == 0) continue;
+        contact.nickname = !remark.empty() ? remark
+                           : !nickname.empty() ? nickname
+                                               : std::to_string(contact.uin);
+        contact.remark = remark;
+        contacts.push_back(std::move(contact));
+    }
+    return contacts;
 }
 
 Bytes parseServiceFrame(const Bytes &frame)
@@ -856,6 +1239,60 @@ LoginResult Session::finishLogin(const PollResult &pollResult)
     LoginResult result = parseLoginResponse(plain, candidate);
     if (result.success) state_ = std::move(candidate);
     return result;
+}
+
+bool Session::registerOnline(std::string &message)
+{
+    if (!socket_.isOpen() && !connect()) {
+        throw std::runtime_error("QQ transport is not connected");
+    }
+    sequence_ += 1;
+    const Bytes request =
+        buildInfoSyncRequest(appInfo_, state_);
+    const Bytes frame = buildD2ServiceRequest(
+        appInfo_, state_, "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync",
+        request, sequence_);
+    if (!socket_.writeAll(frame)) {
+        throw std::runtime_error("failed to register QQ online session");
+    }
+    ServiceMessage response;
+    constexpr std::string_view target =
+        "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync";
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        response = parseD2ServiceFrame(receiveServiceFrame(), state_);
+        if (response.sequence == static_cast<std::uint32_t>(sequence_)
+            || response.command == target) {
+            break;
+        }
+    }
+    const Bytes registerResponse = ascii(parseProtoString(response.payload, 7));
+    message = parseProtoString(registerResponse, 2);
+    return message == "register success" || message.find("success") != std::string::npos;
+}
+
+std::vector<ChatContact> Session::fetchChatContacts()
+{
+    if (!socket_.isOpen() && !connect()) {
+        throw std::runtime_error("QQ transport is not connected");
+    }
+    sequence_ += 1;
+    const Bytes frame = buildD2ServiceRequest(
+        appInfo_, state_, "OidbSvcTrpcTcp.0xfd4_1",
+        buildFriendListRequest(), sequence_);
+    if (!socket_.writeAll(frame)) {
+        throw std::runtime_error("failed to request QQ chat contacts");
+    }
+    ServiceMessage response;
+    constexpr std::string_view target = "OidbSvcTrpcTcp.0xfd4_1";
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        response = parseD2ServiceFrame(receiveServiceFrame(), state_);
+        if (response.sequence == static_cast<std::uint32_t>(sequence_)
+            || response.command == target) {
+            break;
+        }
+    }
+    debugDump("friend-response", response.payload);
+    return parseFriendListPayload(response.payload);
 }
 
 LoginResult parseLoginResponse(const Bytes &plain, SessionState &session)

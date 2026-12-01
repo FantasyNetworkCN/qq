@@ -1,5 +1,6 @@
 #include "qqloginapi.h"
 
+#include "qqavatar.h"
 #include "qqpacket.h"
 #include "qqqrcode.h"
 #include "qqwtlogin.h"
@@ -287,6 +288,34 @@ void QqLoginApi::readEvents()
                 }
                 onLogin(payload);
             }
+        } else if (kind == "contact" && fields.size() >= 4) {
+            try {
+                const std::uint64_t uin =
+                    std::stoull(std::string(fields[1]));
+                if (onContact) {
+                    onContact(uin, std::string(fields[2]),
+                              std::string(fields[3]));
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "avatar" && fields.size() >= 3) {
+            try {
+                const std::uint64_t uin =
+                    std::stoull(std::string(fields[1]));
+                if (onAvatar) {
+                    onAvatar(uin, decodeBase64(std::string(fields[2])));
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "contacts_done") {
+            if (onContactsDone) {
+                onContactsDone(fields.size() >= 2
+                                   ? static_cast<std::size_t>(
+                                         std::strtoull(std::string(fields[1]).c_str(),
+                                                       nullptr, 10))
+                                   : 0,
+                               fields.size() >= 3 ? std::string(fields[2]) : "");
+            }
         } else if (kind == "cancelled") {
             if (onQrCode) onQrCode({}, {});
             setState(State::Cancelled, "已取消登录");
@@ -352,6 +381,40 @@ void QqLoginApi::workerLoop()
                     saveSession();
                     emitEvent("logged_in\tuin=" + std::to_string(poll.uin)
                               + "\tdevice=" + cleanField(session_->state().deviceName));
+                    try {
+                        std::string onlineMessage;
+                        if (!session_->registerOnline(onlineMessage)) {
+                            throw std::runtime_error(
+                                onlineMessage.empty() ? "QQ 在线注册失败"
+                                                      : onlineMessage);
+                        }
+                        const auto contacts = session_->fetchChatContacts();
+                        emitEvent("contacts_begin\t" + std::to_string(contacts.size()));
+                        const auto selfAvatar = qq::avatar::fetchPng(poll.uin);
+                        if (!selfAvatar.empty()) {
+                            emitEvent("avatar\t" + std::to_string(poll.uin) + "\t"
+                                      + encodeBase64(selfAvatar));
+                        }
+                        for (const auto &contact : contacts) {
+                            emitEvent("contact\t" + std::to_string(contact.uin) + "\t"
+                                      + cleanField(contact.nickname) + "\t"
+                                      + cleanField(contact.uid));
+                        }
+                        const std::size_t avatarCount =
+                            std::min<std::size_t>(contacts.size(), 32);
+                        for (std::size_t i = 0; i < avatarCount; ++i) {
+                            const auto image = qq::avatar::fetchPng(contacts[i].uin);
+                            if (!image.empty()) {
+                                emitEvent("avatar\t"
+                                          + std::to_string(contacts[i].uin) + "\t"
+                                          + encodeBase64(image));
+                            }
+                        }
+                        emitEvent("contacts_done\t" + std::to_string(contacts.size())
+                                  + "\t同步完成");
+                    } catch (const std::exception &error) {
+                        emitEvent("contacts_done\t0\t" + cleanField(error.what()));
+                    }
                     requestNewCode = false;
                     break;
                 }

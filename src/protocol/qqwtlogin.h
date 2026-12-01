@@ -92,6 +92,14 @@ struct LoginResult
     std::map<std::uint16_t, std::vector<std::uint8_t>> tickets;
 };
 
+struct ChatContact
+{
+    std::uint64_t uin = 0;
+    std::string uid;
+    std::string nickname;
+    std::string remark;
+};
+
 class Session
 {
 public:
@@ -105,6 +113,8 @@ public:
     QrCodeInfo requestQrCode();
     PollResult poll();
     LoginResult finishLogin(const PollResult &pollResult);
+    bool registerOnline(std::string &message);
+    std::vector<ChatContact> fetchChatContacts();
 
     const SessionState &state() const;
     SessionState &state();

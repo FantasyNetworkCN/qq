@@ -16,8 +16,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -41,6 +43,20 @@ enum class Page
     Main,
 };
 
+struct AvatarImage
+{
+    std::vector<std::uint32_t> pixels;
+    XImage *image = nullptr;
+};
+
+struct ChatItem
+{
+    std::uint64_t uin = 0;
+    std::string uid;
+    std::string name;
+    AvatarImage *avatar = nullptr;
+};
+
 struct App
 {
     Display *display = nullptr;
@@ -57,6 +73,14 @@ struct App
     XftColor successColor{};
     XImage *qrImage = nullptr;
     std::vector<uint32_t> qrPixels;
+    std::vector<std::unique_ptr<AvatarImage>> avatarStorage;
+    std::unordered_map<std::uint64_t, AvatarImage *> avatars;
+    AvatarImage *selfAvatar = nullptr;
+    std::vector<ChatItem> chats;
+    int selectedChat = -1;
+    int chatScroll = 0;
+    bool contactsLoaded = false;
+    std::string syncMessage = "正在同步会话…";
     std::string title = "QQ 客户端扫码登录";
     std::string status = "正在加载客户端二维码…";
     std::string accountUin;
@@ -157,6 +181,76 @@ XImage *makeScaledQr(App &app, const std::vector<std::uint8_t> &encoded)
     return result;
 }
 
+AvatarImage *makeAvatar(App &app, const std::vector<std::uint8_t> &encoded,
+                        int side = 48)
+{
+    if (encoded.empty()) return nullptr;
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    if (!png_image_begin_read_from_memory(&image, encoded.data(), encoded.size())) {
+        return nullptr;
+    }
+    image.format = PNG_FORMAT_RGBA;
+    std::vector<std::uint8_t> rgba(PNG_IMAGE_SIZE(image));
+    if (!png_image_finish_read(&image, nullptr, rgba.data(), 0, nullptr)) {
+        png_image_free(&image);
+        return nullptr;
+    }
+
+    auto result = std::make_unique<AvatarImage>();
+    result->pixels.assign(static_cast<std::size_t>(side) * side, 0xffffffU);
+    for (int y = 0; y < side; ++y) {
+        const int sy = y * static_cast<int>(image.height) / side;
+        for (int x = 0; x < side; ++x) {
+            const int sx = x * static_cast<int>(image.width) / side;
+            const std::size_t source =
+                (static_cast<std::size_t>(sy) * image.width + sx) * 4;
+            const std::uint32_t red = rgba[source];
+            const std::uint32_t green = rgba[source + 1];
+            const std::uint32_t blue = rgba[source + 2];
+            result->pixels[static_cast<std::size_t>(y) * side + x] =
+                (red << 16) | (green << 8) | blue;
+        }
+    }
+    result->image = XCreateImage(app.display, app.visual,
+                                 DefaultDepth(app.display, 0), ZPixmap, 0,
+                                 reinterpret_cast<char *>(result->pixels.data()),
+                                 side, side, 32, 0);
+    if (!result->image) {
+        png_image_free(&image);
+        return nullptr;
+    }
+    result->image->red_mask = 0xff0000;
+    result->image->green_mask = 0xff00;
+    result->image->blue_mask = 0xff;
+    png_image_free(&image);
+    AvatarImage *pointer = result.get();
+    app.avatarStorage.push_back(std::move(result));
+    return pointer;
+}
+
+void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
+                int radius, const std::string &fallback)
+{
+    if (avatar && avatar->image) {
+        XPutImage(app.display, app.window, app.gc, avatar->image,
+                  0, 0, centerX - radius, centerY - radius,
+                  radius * 2, radius * 2);
+        return;
+    }
+    fillCircle(app, centerX, centerY, radius, kAccent);
+    std::string initial = "Q";
+    if (!fallback.empty()) {
+        initial = fallback.substr(0, std::min<std::size_t>(fallback.size(), 3));
+    }
+    XGlyphInfo extents{};
+    XftTextExtentsUtf8(app.display, app.titleFont,
+                       reinterpret_cast<const FcChar8 *>(initial.c_str()),
+                       static_cast<int>(initial.size()), &extents);
+    drawText(app, app.titleFont, app.buttonColor,
+             centerX - extents.xOff / 2, centerY + 7, initial);
+}
+
 void renderLogin(App &app)
 {
     XSetForeground(app.display, app.gc, rgb(kBackground));
@@ -194,8 +288,7 @@ void renderMain(App &app)
     XFillRectangle(app.display, app.window, app.gc,
                    kSidebarWidth - 1, 0, 1, kMainHeight);
 
-    fillCircle(app, 34, 31, 20, kAccent);
-    drawText(app, app.titleFont, app.buttonColor, 27, 39, "Q");
+    drawAvatar(app, app.selfAvatar, 34, 31, 20, "Q");
     drawText(app, app.titleFont, app.textColor, 64, 36, "消息");
     drawText(app, app.bodyFont, app.mutedColor, 64, 56,
              app.accountUin.empty() ? "QQ" : "QQ号  " + app.accountUin);
@@ -205,21 +298,36 @@ void renderMain(App &app)
     XSetForeground(app.display, app.gc, rgb(kMuted));
     XDrawLine(app.display, app.window, app.gc, 24, 116, kSidebarWidth - 24, 116);
 
-    fillRoundedRect(app, 8, 128, kSidebarWidth - 16, 82, 12, 0x213140);
-    XSetForeground(app.display, app.gc, rgb(kAccent));
-    XFillRectangle(app.display, app.window, app.gc, 8, 144, 3, 50);
-    fillCircle(app, 52, 169, 25, kAccent);
-    drawText(app, app.titleFont, app.buttonColor, 44, 178, "Q");
-    drawText(app, app.titleFont, app.textColor, 92, 157, "QQ 服务通知");
-    drawText(app, app.bodyFont, app.mutedColor, 92, 180, "登录成功，登录票据已安全保存");
-    drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth - 62, 151, "刚刚");
-    fillCircle(app, kSidebarWidth - 27, 179, 11, kAccent);
-    drawText(app, app.bodyFont, app.buttonColor, kSidebarWidth - 31, 184, "1");
-
-    XSetForeground(app.display, app.gc, rgb(kDivider));
-    XDrawLine(app.display, app.window, app.gc, 92, 210, kSidebarWidth - 16, 210);
-    drawText(app, app.bodyFont, app.mutedColor, 24, 254,
-             "联系人、群聊和最近会话将在这里显示");
+    constexpr int rowStart = 128;
+    constexpr int rowHeight = 82;
+    constexpr int visibleRows = 6;
+    if (app.chats.empty()) {
+        drawText(app, app.bodyFont, app.mutedColor, 24, 170, app.syncMessage);
+    } else {
+        const int end = std::min<int>(app.chats.size(),
+                                      app.chatScroll + visibleRows);
+        for (int index = app.chatScroll; index < end; ++index) {
+            const int row = index - app.chatScroll;
+            const int y = rowStart + row * rowHeight;
+            if (index == app.selectedChat) {
+                fillRoundedRect(app, 8, y, kSidebarWidth - 16, rowHeight - 2,
+                                12, 0x213140);
+                XSetForeground(app.display, app.gc, rgb(kAccent));
+                XFillRectangle(app.display, app.window, app.gc, 8, y + 16, 3, 50);
+            }
+            const auto &chat = app.chats[index];
+            drawAvatar(app, chat.avatar, 52, y + 41, 25, chat.name);
+            drawText(app, app.titleFont, app.textColor, 92, y + 30,
+                     chat.name.size() > 20 ? chat.name.substr(0, 20) + "…"
+                                           : chat.name);
+            drawText(app, app.bodyFont, app.mutedColor, 92, y + 53,
+                     "QQ号 " + std::to_string(chat.uin));
+            XSetForeground(app.display, app.gc, rgb(kDivider));
+            XDrawLine(app.display, app.window, app.gc,
+                      92, y + rowHeight - 1, kSidebarWidth - 16,
+                      y + rowHeight - 1);
+        }
+    }
 
     XSetForeground(app.display, app.gc, rgb(kMainPanel));
     XFillRectangle(app.display, app.window, app.gc,
@@ -227,41 +335,52 @@ void renderMain(App &app)
     XSetForeground(app.display, app.gc, rgb(kDivider));
     XFillRectangle(app.display, app.window, app.gc,
                    kSidebarWidth, 63, kMainWidth - kSidebarWidth, 1);
+    const ChatItem *selected =
+        app.selectedChat >= 0
+                && static_cast<std::size_t>(app.selectedChat) < app.chats.size()
+            ? &app.chats[app.selectedChat]
+            : nullptr;
     drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 37,
-             "QQ 服务通知");
+             selected ? selected->name : "会话");
     drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 28, 56,
-             "系统会话");
+             selected ? "QQ号 " + std::to_string(selected->uin) : app.syncMessage);
     drawText(app, app.bodyFont, app.mutedColor, kMainWidth - 238, 39,
              "QQ号  " + (app.accountUin.empty() ? std::string("未知")
                                                 : app.accountUin));
 
-    const std::string today = "今天";
-    XGlyphInfo extents{};
-    XftTextExtentsUtf8(app.display, app.bodyFont,
-                       reinterpret_cast<const FcChar8 *>(today.c_str()),
-                       static_cast<int>(today.size()), &extents);
-    fillRoundedRect(app, (kSidebarWidth + kMainWidth - extents.xOff) / 2 - 14,
-                    86, extents.xOff + 28, 26, 13, kMainPanel);
-    drawText(app, app.bodyFont, app.mutedColor,
-             (kSidebarWidth + kMainWidth - extents.xOff) / 2, 104, today);
-
-    const int bubbleX = kSidebarWidth + 32;
-    const int bubbleWidth = 456;
-    fillRoundedRect(app, bubbleX, 134, bubbleWidth, 106, 16, kMainPanel);
-    drawText(app, app.titleFont, app.textColor, bubbleX + 22, 170, "登录成功");
-    drawText(app, app.bodyFont, app.mutedColor, bubbleX + 22, 198,
-             app.accountUin.empty() ? "QQ 账号已完成授权"
-                                    : "QQ号 " + app.accountUin + " 已完成授权");
-    drawText(app, app.bodyFont, app.mutedColor, bubbleX + 22, 222,
-             "登录票据已保存，安全会话已建立");
-
-    fillRoundedRect(app, bubbleX, 260, bubbleWidth, 82, 16, kMainPanel);
-    drawText(app, app.bodyFont, app.textColor, bubbleX + 22, 291,
-             "联系人、群聊和消息同步接入后，会话会显示在左侧列表。");
-    drawText(app, app.bodyFont, app.successColor, bubbleX + 22, 318,
-             "当前设备：" +
-                 (app.deviceName.empty() ? std::string("QQ Linux")
-                                         : app.deviceName));
+    if (selected) {
+        const int centerX = kSidebarWidth + (kMainWidth - kSidebarWidth) / 2;
+        const int centerY = 280;
+        drawAvatar(app, selected->avatar, centerX, centerY, 52, selected->name);
+        XGlyphInfo extents{};
+        XftTextExtentsUtf8(app.display, app.titleFont,
+                           reinterpret_cast<const FcChar8 *>(selected->name.c_str()),
+                           static_cast<int>(selected->name.size()), &extents);
+        drawText(app, app.titleFont, app.textColor,
+                 centerX - extents.xOff / 2, centerY + 82, selected->name);
+        const std::string account = "QQ号 " + std::to_string(selected->uin);
+        XftTextExtentsUtf8(app.display, app.bodyFont,
+                           reinterpret_cast<const FcChar8 *>(account.c_str()),
+                           static_cast<int>(account.size()), &extents);
+        drawText(app, app.bodyFont, app.mutedColor,
+                 centerX - extents.xOff / 2, centerY + 108, account);
+        const std::string state = "会话已载入，消息记录同步待接入";
+        XftTextExtentsUtf8(app.display, app.bodyFont,
+                           reinterpret_cast<const FcChar8 *>(state.c_str()),
+                           static_cast<int>(state.size()), &extents);
+        drawText(app, app.bodyFont, app.mutedColor,
+                 centerX - extents.xOff / 2, centerY + 138, state);
+    } else {
+        const std::string empty = app.contactsLoaded
+            ? "暂无聊天会话"
+            : "正在获取真实会话与头像…";
+        XGlyphInfo extents{};
+        XftTextExtentsUtf8(app.display, app.titleFont,
+                           reinterpret_cast<const FcChar8 *>(empty.c_str()),
+                           static_cast<int>(empty.size()), &extents);
+        drawText(app, app.titleFont, app.mutedColor,
+                 (kSidebarWidth + kMainWidth - extents.xOff) / 2, 300, empty);
+    }
 
     XSetForeground(app.display, app.gc, rgb(kDivider));
     XFillRectangle(app.display, app.window, app.gc,
@@ -307,6 +426,11 @@ void showMainPage(App &app, const std::string &loginPayload)
         app.deviceName = loginPayload.substr(device + devicePrefix.size());
     }
     app.page = Page::Main;
+    app.chats.clear();
+    app.selectedChat = -1;
+    app.chatScroll = 0;
+    app.contactsLoaded = false;
+    app.syncMessage = "正在获取真实会话与头像…";
     if (app.qrImage) {
         app.qrImage->data = nullptr;
         XDestroyImage(app.qrImage);
@@ -433,6 +557,33 @@ int main()
         app.status = "QQ 客户端登录成功，已获取登录票据";
         showMainPage(app, payload);
     };
+    app.api.onContact = [&app](std::uint64_t uin, const std::string &name,
+                               const std::string &uid) {
+        app.chats.push_back(ChatItem{uin, uid, name, nullptr});
+        if (app.selectedChat < 0) app.selectedChat = 0;
+    };
+    app.api.onAvatar = [&app](std::uint64_t uin,
+                              std::vector<std::uint8_t> encoded) {
+        AvatarImage *avatar = makeAvatar(app, encoded);
+        if (!avatar) return;
+        app.avatars[uin] = avatar;
+        if (!app.accountUin.empty()
+            && std::to_string(uin) == app.accountUin) {
+            app.selfAvatar = avatar;
+        }
+        for (auto &chat : app.chats) {
+            if (chat.uin == uin) chat.avatar = avatar;
+        }
+    };
+    app.api.onContactsDone = [&app](std::size_t count,
+                                    const std::string &message) {
+        app.contactsLoaded = true;
+        app.syncMessage = message.empty()
+            ? "已同步 " + std::to_string(count) + " 个会话"
+            : message + "，" + std::to_string(count) + " 个会话";
+        if (app.selectedChat < 0 && !app.chats.empty()) app.selectedChat = 0;
+        if (app.page == Page::Main) render(app);
+    };
     app.api.start();
     render(app);
 
@@ -451,10 +602,35 @@ int main()
             XNextEvent(app.display, &event);
             if (event.type == Expose && event.xexpose.count == 0) {
                 render(app);
-            } else if (event.type == ButtonPress && app.page == Page::Login) {
-                if (event.xbutton.x >= 140 && event.xbutton.x <= 280
-                    && event.xbutton.y >= 458 && event.xbutton.y <= 496) {
-                    app.api.refresh();
+            } else if (event.type == ButtonPress) {
+                if (app.page == Page::Login) {
+                    if (event.xbutton.x >= 140 && event.xbutton.x <= 280
+                        && event.xbutton.y >= 458 && event.xbutton.y <= 496) {
+                        app.api.refresh();
+                    }
+                } else if (event.xbutton.x < kSidebarWidth) {
+                    constexpr int rowStart = 128;
+                    constexpr int rowHeight = 82;
+                    constexpr int visibleRows = 6;
+                    if (event.xbutton.button == Button4) {
+                        app.chatScroll = std::max(0, app.chatScroll - 1);
+                        render(app);
+                    } else if (event.xbutton.button == Button5) {
+                        const int maximum = std::max(
+                            0, static_cast<int>(app.chats.size()) - visibleRows);
+                        app.chatScroll = std::min(maximum, app.chatScroll + 1);
+                        render(app);
+                    } else if (event.xbutton.button == Button1
+                               && event.xbutton.y >= rowStart) {
+                        const int row = (event.xbutton.y - rowStart) / rowHeight;
+                        const int index = app.chatScroll + row;
+                        if (row >= 0 && row < visibleRows
+                            && index >= 0
+                            && static_cast<std::size_t>(index) < app.chats.size()) {
+                            app.selectedChat = index;
+                            render(app);
+                        }
+                    }
                 }
             } else if (event.type == KeyPress
                        && XLookupKeysym(&event.xkey, 0) == XK_Escape) {
@@ -468,6 +644,13 @@ int main()
     if (app.qrImage) {
         app.qrImage->data = nullptr;
         XDestroyImage(app.qrImage);
+    }
+    for (auto &avatar : app.avatarStorage) {
+        if (avatar && avatar->image) {
+            avatar->image->data = nullptr;
+            XDestroyImage(avatar->image);
+            avatar->image = nullptr;
+        }
     }
     XftDrawDestroy(app.textDraw);
     XFreeGC(app.display, app.gc);
