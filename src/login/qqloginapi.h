@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -10,11 +11,11 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
-#include <utility>
 #include <vector>
 
 namespace qq::wtlogin {
 class Session;
+struct IncomingMessage;
 }
 
 class QqLoginApi
@@ -37,14 +38,12 @@ public:
         std::function<void(std::uint64_t, const std::string &, const std::string &)>;
     using GroupCallback =
         std::function<void(std::uint64_t, const std::string &)>;
-    using AvatarCallback =
-        std::function<void(std::uint64_t, int, std::vector<std::uint8_t>)>;
     using ContactsDoneCallback =
         std::function<void(std::size_t, const std::string &)>;
     using MessageCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, std::int64_t,
         const std::string &, const std::string &, const std::string &,
-        bool, bool, int, std::vector<std::uint8_t>)>;
+        bool, bool, int, const std::string &)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, const std::string &)>;
     using RecentCallback = std::function<void(
@@ -72,7 +71,6 @@ public:
     LoginCallback onLogin;
     ContactCallback onContact;
     GroupCallback onGroup;
-    AvatarCallback onAvatar;
     ContactsDoneCallback onContactsDone;
     MessageCallback onMessage;
     HistoryDoneCallback onHistoryDone;
@@ -85,10 +83,9 @@ private:
     void emitState(const std::string &message);
     void emitFatal(const std::string &message);
     void enterOnline(std::uint64_t uin);
-    void syncContacts(std::uint64_t uin);
+    void syncContacts();
     void messageLoop();
-    void requestAvatar(std::uint64_t uin, int type);
-    void fetchNextAvatar();
+    void emitIncomingMessage(const qq::wtlogin::IncomingMessage &message, bool history);
     void saveSession();
     void setState(State state, const std::string &message);
     void fail(const std::string &message);
@@ -117,12 +114,10 @@ private:
         std::string uid;
         int type = 166;
         std::uint64_t lastSequence = 0;
+        std::chrono::steady_clock::time_point queuedAt;
     };
     std::mutex historyMutex_;
     std::deque<HistoryRequest> historyRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;
-    std::deque<std::pair<std::uint64_t, int>> avatarRequests_;
-    std::unordered_set<std::uint64_t> requestedUserAvatars_;
-    std::unordered_set<std::uint64_t> requestedGroupAvatars_;
     std::unordered_set<std::string> emittedPinned_;
 };

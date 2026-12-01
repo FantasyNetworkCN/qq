@@ -1,6 +1,5 @@
 #include "qqloginapi.h"
 
-#include "qqavatar.h"
 #include "qqpacket.h"
 #include "qqqrcode.h"
 #include "qqwtlogin.h"
@@ -61,7 +60,7 @@ Bytes decodeBase64(const std::string &input)
 
     Bytes result;
     result.reserve(input.size() * 3 / 4);
-    int value = 0;
+    std::uint32_t value = 0;
     int bits = -8;
     for (const unsigned char character : input) {
         if (character == '=') break;
@@ -327,7 +326,8 @@ void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
 {
     if (uin == 0 || (type == 166 && uid.empty())) return;
     const std::lock_guard lock(historyMutex_);
-    historyRequests_.push_back({uin, uid, type, lastSequence});
+    historyRequests_.push_back(
+        {uin, uid, type, lastSequence, std::chrono::steady_clock::now()});
 }
 
 void QqLoginApi::shutdown()
@@ -401,16 +401,6 @@ void QqLoginApi::readEvents()
                 if (onGroup) onGroup(uin, std::string(fields[2]));
             } catch (const std::exception &) {
             }
-        } else if (kind == "avatar" && fields.size() >= 4) {
-            try {
-                const std::uint64_t uin =
-                    std::stoull(std::string(fields[1]));
-                const int type = std::stoi(std::string(fields[2]));
-                if (onAvatar) {
-                    onAvatar(uin, type, decodeBase64(std::string(fields[3])));
-                }
-            } catch (const std::exception &) {
-            }
         } else if (kind == "contacts_done") {
             if (onContactsDone) {
                 onContactsDone(fields.size() >= 2
@@ -420,7 +410,8 @@ void QqLoginApi::readEvents()
                                    : 0,
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
-        } else if (kind == "message" && fields.size() >= 11) {
+        } else if ((kind == "message" || kind == "history_message")
+                   && fields.size() >= 11) {
             try {
                 const std::uint64_t chatUin =
                     std::stoull(std::string(fields[1]));
@@ -435,28 +426,8 @@ void QqLoginApi::readEvents()
                     onMessage(chatUin, type, fromUin, time,
                               std::string(fields[6]), std::string(fields[7]),
                               decodeText(std::string(fields[8])),
-                              outgoing, false, mediaType,
-                              decodeBase64(std::string(fields[10])));
-                }
-            } catch (const std::exception &) {
-            }
-        } else if (kind == "history_message" && fields.size() >= 11) {
-            try {
-                const std::uint64_t chatUin =
-                    std::stoull(std::string(fields[1]));
-                const int type = std::stoi(std::string(fields[2]));
-                const std::uint64_t fromUin =
-                    std::stoull(std::string(fields[3]));
-                const std::int64_t time =
-                    std::stoll(std::string(fields[4]));
-                const bool outgoing = fields[5] == "1";
-                const int mediaType = std::stoi(std::string(fields[9]));
-                if (onMessage) {
-                    onMessage(chatUin, type, fromUin, time,
-                              std::string(fields[6]), std::string(fields[7]),
-                              decodeText(std::string(fields[8])),
-                              outgoing, true, mediaType,
-                              decodeBase64(std::string(fields[10])));
+                              outgoing, kind == "history_message", mediaType,
+                              decodeText(std::string(fields[10])));
                 }
             } catch (const std::exception &) {
             }
@@ -623,9 +594,6 @@ void QqLoginApi::workerLoop()
 void QqLoginApi::enterOnline(std::uint64_t uin)
 {
     emittedPinned_.clear();
-    avatarRequests_.clear();
-    requestedUserAvatars_.clear();
-    requestedGroupAvatars_.clear();
     std::string onlineMessage;
     if (!session_->registerOnline(onlineMessage)) {
         throw std::runtime_error(
@@ -634,11 +602,11 @@ void QqLoginApi::enterOnline(std::uint64_t uin)
     saveSession();
     emitEvent("logged_in\tuin=" + std::to_string(uin)
               + "\tdevice=" + cleanField(session_->state().deviceName));
-    syncContacts(uin);
+    syncContacts();
     messageLoop();
 }
 
-void QqLoginApi::syncContacts(std::uint64_t uin)
+void QqLoginApi::syncContacts()
 {
     try {
         const auto contacts = session_->fetchChatContacts();
@@ -646,11 +614,6 @@ void QqLoginApi::syncContacts(std::uint64_t uin)
         uinByUid_.clear();
         emitEvent("contacts_begin\t"
                   + std::to_string(contacts.size() + groups.size()));
-        const auto selfAvatar = qq::avatar::fetchPng(uin);
-        if (!selfAvatar.empty()) {
-            emitEvent("avatar\t" + std::to_string(uin) + "\t166\t"
-                      + encodeBase64(selfAvatar));
-        }
         for (const auto &contact : contacts) {
             if (!contact.uid.empty()) uinByUid_[contact.uid] = contact.uin;
             emitEvent("contact\t" + std::to_string(contact.uin) + "\t"
@@ -715,14 +678,22 @@ void QqLoginApi::messageLoop()
             }
         }
         if (hasHistory) {
+            using Clock = std::chrono::steady_clock;
+            const auto started = Clock::now();
+            const bool debug = std::getenv("QQ_HISTORY_DEBUG");
+            const auto millis = [](Clock::duration duration) {
+                return static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(duration).count());
+            };
             try {
-                if (std::getenv("QQ_HISTORY_DEBUG")) {
+                if (debug) {
                     std::fprintf(stderr,
-                                 "history fetch type=%d uin=%llu seq=%llu\n",
+                                 "history fetch type=%d uin=%llu seq=%llu queue_ms=%lld\n",
                                  history.type,
                                  static_cast<unsigned long long>(history.uin),
                                  static_cast<unsigned long long>(
-                                     history.lastSequence));
+                                     history.lastSequence),
+                                 millis(started - history.queuedAt));
                 }
                 const auto messages =
                     history.type == 82
@@ -730,46 +701,27 @@ void QqLoginApi::messageLoop()
                               history.uin, history.lastSequence, 30)
                         : session_->fetchRecentDirectMessages(
                               history.uid, session_->state().uin, 30);
+                const auto received = Clock::now();
                 std::size_t delivered = 0;
                 for (const auto &message : messages) {
-                    if (message.text.empty() || message.fromUin == 0
-                        || message.text == "[已删除]") {
-                        continue;
-                    }
-                    const std::int64_t messageTime =
-                        message.time > 0
-                            ? message.time
-                            : static_cast<std::int64_t>(std::time(nullptr));
-                    const auto media = message.mediaUrl.empty()
-                        ? Bytes{} : qq::avatar::fetchMediaPng(message.mediaUrl);
-                    emitEvent(
-                        "history_message\t"
-                        + std::to_string(message.chatUin) + "\t"
-                        + std::to_string(message.type) + "\t"
-                        + std::to_string(message.fromUin) + "\t"
-                        + std::to_string(messageTime) + "\t"
-                        + (message.outgoing ? "1" : "0") + "\t"
-                        + cleanField(message.chatName) + "\t"
-                        + cleanField(message.senderName) + "\t"
-                        + encodeText(message.text) + "\t"
-                        + std::to_string(message.mediaType) + "\t"
-                        + encodeBase64(media));
+                    if (message.chatUin == 0 || message.fromUin == 0
+                        || message.text.empty() || message.text == "[已删除]") continue;
+                    emitIncomingMessage(message, true);
                     ++delivered;
-                    if (!message.outgoing && message.fromUin != 0) {
-                        requestAvatar(message.fromUin, 166);
-                    }
                 }
                 emitEvent("history_done\t" + std::to_string(history.uin)
                           + "\t" + std::to_string(history.type) + "\t"
                           + std::to_string(delivered));
-                if (std::getenv("QQ_HISTORY_DEBUG")) {
-                    std::fprintf(stderr, "history result type=%d uin=%llu received=%zu delivered=%zu\n",
+                if (debug) {
+                    std::fprintf(stderr, "history result type=%d uin=%llu received=%zu "
+                                 "delivered=%zu fetch_ms=%lld dispatch_ms=%lld\n",
                                  history.type,
                                  static_cast<unsigned long long>(history.uin),
-                                 messages.size(), delivered);
+                                 messages.size(), delivered, millis(received - started),
+                                 millis(Clock::now() - received));
                 }
             } catch (const std::exception &error) {
-                if (std::getenv("QQ_HISTORY_DEBUG")) {
+                if (debug) {
                     std::fprintf(stderr,
                                  "history error type=%d uin=%llu: %s\n",
                                  history.type,
@@ -785,8 +737,7 @@ void QqLoginApi::messageLoop()
         std::string command;
         Bytes payload;
         try {
-            if (session_->pollService(avatarRequests_.empty() ? 400 : 0,
-                                      command, payload)
+            if (session_->pollService(hasHistory || hasOutgoing ? 0 : 400, command, payload)
                 && (command == "trpc.msg.olpush.OlPushService.MsgPush"
                     || command ==
                            "trpc.msg.register_proxy.RegisterProxy.InfoSyncPush")) {
@@ -797,27 +748,7 @@ void QqLoginApi::messageLoop()
                     if (message.chatUin != 0 && !message.text.empty()
                         && message.fromUin != 0
                         && message.text != "[已删除]") {
-                        const std::int64_t messageTime =
-                            message.time > 0
-                                ? message.time
-                                : static_cast<std::int64_t>(std::time(nullptr));
-                        const auto media = message.mediaUrl.empty()
-                            ? Bytes{}
-                            : qq::avatar::fetchMediaPng(message.mediaUrl);
-                        emitEvent(
-                            "message\t" + std::to_string(message.chatUin) + "\t"
-                            + std::to_string(message.type) + "\t"
-                            + std::to_string(message.fromUin) + "\t"
-                            + std::to_string(messageTime) + "\t"
-                            + (message.outgoing ? "1" : "0") + "\t"
-                            + cleanField(message.chatName) + "\t"
-                            + cleanField(message.senderName) + "\t"
-                            + encodeText(message.text) + "\t"
-                            + std::to_string(message.mediaType) + "\t"
-                            + encodeBase64(media));
-                    if (!message.outgoing && message.fromUin != 0) {
-                        requestAvatar(message.fromUin, 166);
-                    }
+                        emitIncomingMessage(message, false);
                     }
                 } else {
                     int pinnedOrder = 0;
@@ -838,7 +769,6 @@ void QqLoginApi::messageLoop()
                             + std::to_string(chat.type) + "\t"
                             + std::to_string(uin) + "\t"
                             + cleanField(chat.uid));
-                        requestAvatar(uin, chat.type);
                     }
                     const auto recent =
                         qq::wtlogin::Session::parseInfoSyncPush(payload);
@@ -850,13 +780,9 @@ void QqLoginApi::messageLoop()
                             + cleanField(chat.lastText) + "\t"
                             + std::to_string(chat.lastActivity) + "\t"
                             + std::to_string(chat.lastSequence));
-                        requestAvatar(chat.uin, chat.type);
                     }
                 }
             }
-            // Do not hold conversation metadata or an entire history page
-            // behind a batch of CDN downloads.
-            fetchNextAvatar();
         } catch (const std::exception &error) {
             emitEvent("service_error\t" + cleanField(error.what()));
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -865,35 +791,22 @@ void QqLoginApi::messageLoop()
     }
 }
 
-void QqLoginApi::requestAvatar(std::uint64_t uin, int type)
+void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message,
+                                     bool history)
 {
-    if (uin == 0) return;
-    auto &requested =
-        type == 82 ? requestedGroupAvatars_ : requestedUserAvatars_;
-    if (requested.insert(uin).second) avatarRequests_.emplace_back(uin, type);
-}
-
-void QqLoginApi::fetchNextAvatar()
-{
-    if (avatarRequests_.empty()) return;
-    {
-        const std::lock_guard lock(historyMutex_);
-        if (!historyRequests_.empty()) return;
-    }
-    const auto [uin, type] = avatarRequests_.front();
-    avatarRequests_.pop_front();
-    const auto image =
-        type == 82 ? qq::avatar::fetchGroupPng(uin)
-                   : qq::avatar::fetchPng(uin);
-    if (image.empty()) {
-        auto &requested =
-            type == 82 ? requestedGroupAvatars_ : requestedUserAvatars_;
-        requested.erase(uin);
-        return;
-    }
-    emitEvent("avatar\t" + std::to_string(uin) + "\t"
-              + std::to_string(type) + "\t"
-              + encodeBase64(image));
+    const auto messageTime = message.time > 0
+        ? message.time : static_cast<std::int64_t>(std::time(nullptr));
+    emitEvent(std::string(history ? "history_message\t" : "message\t")
+              + std::to_string(message.chatUin) + "\t"
+              + std::to_string(message.type) + "\t"
+              + std::to_string(message.fromUin) + "\t"
+              + std::to_string(messageTime) + "\t"
+              + (message.outgoing ? "1" : "0") + "\t"
+              + cleanField(message.chatName) + "\t"
+              + cleanField(message.senderName) + "\t"
+              + encodeText(message.text) + "\t"
+              + std::to_string(message.mediaType) + "\t"
+              + encodeText(message.mediaUrl));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)

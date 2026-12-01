@@ -60,6 +60,10 @@ add_library(qq_composer STATIC src/ui/composer.cpp)
 target_include_directories(qq_composer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qq_composer PUBLIC PkgConfig::PANGO)
 
+add_library(qq_image_loader STATIC src/ui/image_loader.cpp)
+target_include_directories(qq_image_loader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qq_image_loader PUBLIC Threads::Threads)
+
 add_executable(qq
         src/main.cpp
         src/ui/x11composer.cpp
@@ -91,6 +95,7 @@ target_include_directories(qq PRIVATE
 target_link_directories(qq PRIVATE ${X11_LIBRARY_DIRS})
 target_link_libraries(qq PRIVATE
         qq_composer
+        qq_image_loader
         ${X11_LIBRARIES}
         OpenSSL::Crypto
         OpenSSL::SSL
@@ -107,6 +112,10 @@ if(BUILD_TESTING)
     add_executable(qq_composer_tests tests/test_composer.cpp)
     target_link_libraries(qq_composer_tests PRIVATE qq_composer)
     add_test(NAME qq_composer_tests COMMAND qq_composer_tests)
+
+    add_executable(qq_image_loader_tests tests/test_image_loader.cpp)
+    target_link_libraries(qq_image_loader_tests PRIVATE qq_image_loader)
+    add_test(NAME qq_image_loader_tests COMMAND qq_image_loader_tests)
 
     add_executable(qq_protocol_tests
             tests/test_protocol.cpp

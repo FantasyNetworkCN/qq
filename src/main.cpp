@@ -1,5 +1,7 @@
 #include "qqloginapi.h"
+#include "qqavatar.h"
 #include "qqsign.h"
+#include "ui/image_loader.h"
 #include "ui/x11composer.h"
 
 #include <X11/Xlib.h>
@@ -21,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -56,22 +59,53 @@ struct AvatarImage
 {
     std::vector<std::uint32_t> pixels;
     XImage *image = nullptr;
+
+    ~AvatarImage()
+    {
+        if (image) {
+            image->data = nullptr;
+            XDestroyImage(image);
+        }
+    }
 };
 
-struct MediaImage
+struct MediaImage : AvatarImage
 {
-    std::vector<std::uint32_t> pixels;
-    XImage *image = nullptr;
     int width = 0;
     int height = 0;
 };
+
+template <typename Image, std::size_t Limit>
+struct ImageCache
+{
+    Image *get(std::uint64_t id) const
+    {
+        const auto found = images.find(id);
+        return found == images.end() ? nullptr : found->second.get();
+    }
+
+    void store(std::uint64_t id, std::unique_ptr<Image> image)
+    {
+        if (!images.try_emplace(id, std::move(image)).second) return;
+        order.push_back(id);
+        if (order.size() > Limit) {
+            images.erase(order.front());
+            order.pop_front();
+        }
+    }
+
+    std::unordered_map<std::uint64_t, std::unique_ptr<Image>> images;
+    std::deque<std::uint64_t> order;
+};
+
+using ImageLoader = qq::ui::ImageLoader;
+using ImageKind = ImageLoader::Kind;
 
 struct ChatItem
 {
     std::uint64_t uin = 0;
     std::string uid;
     std::string name;
-    AvatarImage *avatar = nullptr;
     int type = 166;
     std::string preview;
     struct Message
@@ -82,7 +116,8 @@ struct ChatItem
         std::string text;
         std::int64_t time = 0;
         int mediaType = 0;
-        MediaImage *media = nullptr;
+        std::uint64_t mediaId = 0;
+        std::string mediaUrl;
     };
     std::vector<Message> messages;
     std::int64_t lastActivity = 0;
@@ -115,12 +150,16 @@ struct App
     XftColor successColor{};
     XImage *qrImage = nullptr;
     std::vector<uint32_t> qrPixels;
-    std::vector<std::unique_ptr<AvatarImage>> avatarStorage;
-    std::vector<std::unique_ptr<MediaImage>> mediaStorage;
-    std::unordered_map<std::uint64_t, AvatarImage *> userAvatars;
-    std::unordered_map<std::uint64_t, AvatarImage *> groupAvatars;
+    ImageCache<AvatarImage, 128> userAvatars;
+    ImageCache<AvatarImage, 128> groupAvatars;
+    ImageCache<MediaImage, 96> thumbnails;
+    std::uint64_t nextMediaId = 0;
     std::unordered_map<int, Pixmap> avatarMasks;
-    AvatarImage *selfAvatar = nullptr;
+    ImageLoader assetLoader{[](ImageLoader::Key key, const std::string &url) {
+        if (key.kind == ImageKind::Thumbnail) return qq::avatar::fetchMediaPng(url);
+        if (key.kind == ImageKind::GroupAvatar) return qq::avatar::fetchGroupPng(key.id);
+        return qq::avatar::fetchPng(key.id);
+    }};
     struct ContactInfo
     {
         std::string uid;
@@ -141,6 +180,7 @@ struct App
     std::string deviceName;
     Atom wmDeleteWindow = None;
     Page page = Page::Login;
+    bool mainDirty = false;
     QqLoginApi api;
 };
 
@@ -156,8 +196,11 @@ std::vector<ChatItem>::iterator findChat(App &app, std::uint64_t uin, int type)
 AvatarImage *avatarFor(App &app, std::uint64_t uin, int type)
 {
     const auto &avatars = type == 82 ? app.groupAvatars : app.userAvatars;
-    const auto iterator = avatars.find(uin);
-    return iterator == avatars.end() ? nullptr : iterator->second;
+    if (uin != 0 && !avatars.images.contains(uin)) {
+        app.assetLoader.request(
+            {type == 82 ? ImageKind::GroupAvatar : ImageKind::UserAvatar, uin});
+    }
+    return avatars.get(uin);
 }
 
 void ensureHistoryLoaded(App &app, std::size_t index, bool retry = false)
@@ -458,13 +501,17 @@ XImage *makeScaledQr(App &app, const std::vector<std::uint8_t> &encoded)
     return result;
 }
 
-AvatarImage *makeAvatar(App &app, const std::vector<std::uint8_t> &encoded,
-                        int side = 104)
+std::unique_ptr<AvatarImage> makeAvatar(
+    App &app, const std::vector<std::uint8_t> &encoded, int side = 104)
 {
     if (encoded.empty()) return nullptr;
     png_image image{};
     image.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_memory(&image, encoded.data(), encoded.size())) {
+        return nullptr;
+    }
+    if (image.width > 1024 || image.height > 1024) {
+        png_image_free(&image);
         return nullptr;
     }
     image.format = PNG_FORMAT_RGBA;
@@ -501,17 +548,20 @@ AvatarImage *makeAvatar(App &app, const std::vector<std::uint8_t> &encoded,
     result->image->green_mask = 0xff00;
     result->image->blue_mask = 0xff;
     png_image_free(&image);
-    AvatarImage *pointer = result.get();
-    app.avatarStorage.push_back(std::move(result));
-    return pointer;
+    return result;
 }
 
-MediaImage *makeMediaImage(App &app, const std::vector<std::uint8_t> &encoded)
+std::unique_ptr<MediaImage> makeMediaImage(
+    App &app, const std::vector<std::uint8_t> &encoded)
 {
     if (encoded.empty()) return nullptr;
     png_image image{};
     image.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_memory(&image, encoded.data(), encoded.size())) {
+        return nullptr;
+    }
+    if (static_cast<std::uint64_t>(image.width) * image.height > 4 * 1024 * 1024) {
+        png_image_free(&image);
         return nullptr;
     }
     image.format = PNG_FORMAT_RGBA;
@@ -556,9 +606,7 @@ MediaImage *makeMediaImage(App &app, const std::vector<std::uint8_t> &encoded)
     result->image->green_mask = 0xff00;
     result->image->blue_mask = 0xff;
     png_image_free(&image);
-    MediaImage *pointer = result.get();
-    app.mediaStorage.push_back(std::move(result));
-    return pointer;
+    return result;
 }
 
 void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
@@ -664,7 +712,8 @@ void renderMain(App &app)
     XFillRectangle(app.display, app.canvas, app.gc,
                    kSidebarWidth - 1, 0, 1, kMainHeight);
 
-    drawAvatar(app, app.selfAvatar, 34, 31, 20, "Q");
+    auto *selfAvatar = avatarFor(app, app.selfUin, 166);
+    drawAvatar(app, selfAvatar, 34, 31, 20, "Q");
     drawText(app, app.titleFont, app.textColor, 64, 36, "消息");
 
     fillRoundedRect(app, 16, 76, kSidebarWidth - 32, 40, 20, kPanel);
@@ -690,7 +739,7 @@ void renderMain(App &app)
                 XFillRectangle(app.display, app.canvas, app.gc, 8, y + 16, 3, 50);
             }
             const auto &chat = app.chats[index];
-            drawAvatar(app, chat.avatar, 52, y + 41, 25, chat.name);
+            drawAvatar(app, avatarFor(app, chat.uin, chat.type), 52, y + 41, 25, chat.name);
             drawText(app, app.titleFont, app.textColor, 92, y + 30,
                      chat.name.size() > 20 ? chat.name.substr(0, 20) + "…"
                                            : chat.name);
@@ -734,7 +783,8 @@ void renderMain(App &app)
         if (selected->messages.empty()) {
             const int centerX = kSidebarWidth + (kMainWidth - kSidebarWidth) / 2;
             const int centerY = 280;
-            drawAvatar(app, selected->avatar, centerX, centerY, 52, selected->name);
+            drawAvatar(app, avatarFor(app, selected->uin, selected->type),
+                       centerX, centerY, 52, selected->name);
             XGlyphInfo extents{};
             XftTextExtentsUtf8(app.display, app.titleFont,
                                reinterpret_cast<const FcChar8 *>(selected->name.c_str()),
@@ -786,7 +836,7 @@ void renderMain(App &app)
                 --iterator;
                 BubbleLayout bubble;
                 bubble.message = &*iterator;
-                bubble.media = iterator->media;
+                bubble.media = app.thumbnails.get(iterator->mediaId);
                 if (!bubble.media) {
                     bubble.lines =
                         wrapMessageText(app, iterator->text, 390);
@@ -829,6 +879,10 @@ void renderMain(App &app)
             int y = 112;
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
+                if (message.mediaId != 0 && !app.thumbnails.images.contains(message.mediaId)) {
+                    app.assetLoader.request({ImageKind::Thumbnail, message.mediaId},
+                                            message.mediaUrl);
+                }
                 const bool incoming = !message.outgoing;
                 const int senderHeight = bubble.sender.empty() ? 0 : 18;
                 const int bodyHeight = bubble.height - senderHeight;
@@ -847,7 +901,7 @@ void renderMain(App &app)
                                  bubbleX, y + 14, bubble.sender);
                     }
                 } else {
-                    drawAvatar(app, app.selfAvatar, kMainWidth - 24,
+                    drawAvatar(app, selfAvatar, kMainWidth - 24,
                                bubbleY + 24, 18, "我");
                 }
                 fillRoundedRect(app, bubbleX, bubbleY, bubble.width,
@@ -1142,7 +1196,6 @@ int main()
         for (auto &chat : app.chats) {
             if (chat.uin != uin || chat.type != 166) continue;
             if (chat.uid.empty()) chat.uid = uid;
-            if (!chat.avatar) chat.avatar = avatarFor(app, uin, 166);
             if (chat.name.empty()
                 || chat.name == (chat.type == 82 ? "群聊 " + std::to_string(uin)
                                                   : "QQ " + std::to_string(uin))) {
@@ -1158,21 +1211,7 @@ int main()
         for (auto &chat : app.chats) {
             if (chat.type == 82 && chat.uin == uin) {
                 chat.name = name;
-                if (!chat.avatar) chat.avatar = avatarFor(app, uin, 82);
             }
-        }
-    };
-    app.api.onAvatar = [&app](std::uint64_t uin, int type,
-                              std::vector<std::uint8_t> encoded) {
-        AvatarImage *avatar = makeAvatar(app, encoded);
-        if (!avatar) return;
-        (type == 82 ? app.groupAvatars : app.userAvatars)[uin] = avatar;
-        if (type == 166 && !app.accountUin.empty()
-            && std::to_string(uin) == app.accountUin) {
-            app.selfAvatar = avatar;
-        }
-        for (auto &chat : app.chats) {
-            if (chat.uin == uin && chat.type == type) chat.avatar = avatar;
         }
     };
     app.api.onContactsDone = [&app](std::size_t count,
@@ -1190,7 +1229,7 @@ int main()
                     std::max(0, app.selectedChat - visibleRows + 1);
             }
         }
-        if (app.page == Page::Main) render(app);
+        app.mainDirty = true;
     };
     app.api.onMessage = [&app](std::uint64_t chatUin, int type,
                                std::uint64_t fromUin, std::int64_t time,
@@ -1198,7 +1237,7 @@ int main()
                                const std::string &senderName,
                                const std::string &text, bool outgoing,
                                bool history, int mediaType,
-                               std::vector<std::uint8_t> media) {
+                               const std::string &mediaUrl) {
         if (chatUin == 0) return;
         if (time <= 0) time = static_cast<std::int64_t>(std::time(nullptr));
         auto iterator = findChat(app, chatUin, type);
@@ -1214,8 +1253,7 @@ int main()
                 name = (type == 82 ? "群聊 " : "QQ ") + std::to_string(chatUin);
             }
             app.chats.push_back(
-                ChatItem{chatUin, uid, name, avatarFor(app, chatUin, type),
-                         type, "", {}, time});
+                ChatItem{chatUin, uid, name, type, "", {}, time});
             iterator = std::prev(app.chats.end());
         }
         if (!chatName.empty()) iterator->name = chatName;
@@ -1227,7 +1265,8 @@ int main()
         const bool duplicate = std::any_of(
             iterator->messages.rbegin(), iterator->messages.rend(),
             [&](const ChatItem::Message &message) {
-                if (message.outgoing != outgoing || message.text != text) {
+                if (message.outgoing != outgoing || message.fromUin != fromUin
+                    || message.text != text || message.mediaUrl != mediaUrl) {
                     return false;
                 }
                 return std::llabs(message.time - time) <= 15;
@@ -1243,18 +1282,14 @@ int main()
                         ? std::to_string(fromUin) : contact->second.name;
                 }
             }
-            MediaImage *mediaImage = makeMediaImage(app, media);
-            iterator->messages.push_back(
+            const auto position = std::upper_bound(
+                iterator->messages.begin(), iterator->messages.end(), time,
+                [](std::int64_t time, const ChatItem::Message &message) {
+                    return time < message.time;
+                });
+            iterator->messages.insert(position,
                 {outgoing, fromUin, std::move(sender), text, time,
-                 mediaType, mediaImage});
-            if (history) {
-                std::stable_sort(
-                    iterator->messages.begin(), iterator->messages.end(),
-                    [](const ChatItem::Message &left,
-                       const ChatItem::Message &right) {
-                        return left.time < right.time;
-                    });
-            }
+                 mediaType, mediaUrl.empty() ? 0 : ++app.nextMediaId, mediaUrl});
             constexpr std::size_t maximumMessages = 300;
             if (iterator->messages.size() > maximumMessages) {
                 iterator->messages.erase(
@@ -1263,14 +1298,18 @@ int main()
                         + (iterator->messages.size() - maximumMessages));
             }
         }
-        iterator->preview = text;
-        iterator->lastActivity = std::max(iterator->lastActivity, time);
+        if (time >= iterator->lastActivity) {
+            iterator->preview = text;
+            iterator->lastActivity = time;
+        }
         if (app.selectedChat < 0) {
             app.selectedChat =
                 static_cast<int>(std::distance(app.chats.begin(), iterator));
         }
-        reorderChats(app);
-        if (app.page == Page::Main) render(app);
+        if (!history) {
+            reorderChats(app);
+            app.mainDirty = true;
+        }
     };
     app.api.onHistoryDone = [&app](std::uint64_t uin, int type,
                                    const std::string &error) {
@@ -1278,7 +1317,8 @@ int main()
         if (chat == app.chats.end() || chat->history != ChatItem::History::Loading) return;
         chat->history = error.empty() ? ChatItem::History::Loaded
                                       : ChatItem::History::Failed;
-        if (app.page == Page::Main) render(app);
+        reorderChats(app);
+        app.mainDirty = true;
     };
     app.api.onRecent = [&app](std::uint64_t uin, int type,
                               const std::string &name,
@@ -1300,8 +1340,7 @@ int main()
                     + std::to_string(uin);
             }
             app.chats.push_back(
-                ChatItem{uin, uid, display, avatarFor(app, uin, type),
-                         type, "", {}, time});
+                ChatItem{uin, uid, display, type, "", {}, time});
             iterator = std::prev(app.chats.end());
         }
         if (iterator->uid.empty()) {
@@ -1323,7 +1362,7 @@ int main()
             ensureHistoryLoaded(
                 app, static_cast<std::size_t>(app.selectedChat));
         }
-        if (app.page == Page::Main) render(app);
+        app.mainDirty = true;
     };
     app.api.onPinned = [&app](int order, int type, std::uint64_t uin,
                               const std::string &uid) {
@@ -1347,8 +1386,7 @@ int main()
                 name = (type == 82 ? "群聊 " : "QQ ") + std::to_string(uin);
             }
             app.chats.push_back(ChatItem{
-                uin, resolvedUid, name, avatarFor(app, uin, type),
-                type, "", {}, 0, true, order});
+                uin, resolvedUid, name, type, "", {}, 0, true, order});
             iterator = std::prev(app.chats.end());
         } else {
             iterator->pinned = true;
@@ -1363,27 +1401,51 @@ int main()
         if (app.selectedChat >= 0) {
             ensureHistoryLoaded(app, static_cast<std::size_t>(app.selectedChat));
         }
-        if (app.page == Page::Main) render(app);
+        app.mainDirty = true;
     };
+    app.assetLoader.start();
     app.api.start();
     render(app);
 
     int x11Fd = ConnectionNumber(app.display);
     int eventFd = app.api.eventFd();
+    const int assetFd = app.assetLoader.eventFd();
     bool running = true;
     while (running) {
-        pollfd fds[2] = {
+        pollfd fds[] = {
             {x11Fd, POLLIN, 0},
             {eventFd, POLLIN, 0},
+            {assetFd, POLLIN, 0},
         };
         const int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
-        const int ready = ::poll(fds, 2, timeout);
+        const int ready = ::poll(fds, 3, timeout);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (ready == 0 && app.composer.scrollDrag()) render(app);
         if (eventFd >= 0 && (fds[1].revents & POLLIN)) app.api.readEvents();
+        if (app.mainDirty && app.page == Page::Main) {
+            app.mainDirty = false;
+            render(app);
+        }
+        if (assetFd >= 0 && (fds[2].revents & POLLIN)) {
+            const auto results = app.assetLoader.takeResults();
+            for (const auto &result : results) {
+                switch (result.key.kind) {
+                case ImageKind::Thumbnail:
+                    app.thumbnails.store(result.key.id, makeMediaImage(app, result.bytes));
+                    break;
+                case ImageKind::UserAvatar:
+                    app.userAvatars.store(result.key.id, makeAvatar(app, result.bytes));
+                    break;
+                case ImageKind::GroupAvatar:
+                    app.groupAvatars.store(result.key.id, makeAvatar(app, result.bytes));
+                    break;
+                }
+            }
+            if (!results.empty() && app.page == Page::Main) render(app);
+        }
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
@@ -1489,23 +1551,10 @@ int main()
         }
     }
     app.api.shutdown();
+    app.assetLoader.shutdown();
     if (app.qrImage) {
         app.qrImage->data = nullptr;
         XDestroyImage(app.qrImage);
-    }
-    for (auto &avatar : app.avatarStorage) {
-        if (avatar && avatar->image) {
-            avatar->image->data = nullptr;
-            XDestroyImage(avatar->image);
-            avatar->image = nullptr;
-        }
-    }
-    for (auto &media : app.mediaStorage) {
-        if (media && media->image) {
-            media->image->data = nullptr;
-            XDestroyImage(media->image);
-            media->image = nullptr;
-        }
     }
     for (const auto &[side, mask] : app.avatarMasks) {
         (void)side;

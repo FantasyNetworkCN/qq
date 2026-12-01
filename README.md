@@ -44,3 +44,8 @@ ctest --test-dir build --output-on-failure
 - `Ctrl+A / C / X / V` 全选、复制、剪切、粘贴；`Ctrl+Z` 撤销，`Ctrl+Shift+Z` 或 `Ctrl+Y` 重做。也可用右键菜单操作。
 - `Ctrl+←/→` 按词移动，`Home/End` 跳到当前段落首尾，`Ctrl+Home/End` 跳到草稿首尾。
 - `Enter` 发送，`Shift+Enter` 换行。长文本自动折行，可用滚轮查看；切换会话时保留当前运行期间的草稿。
+
+### 历史消息
+
+打开会话时先显示最近一页的文字与附件占位。头像和可见附件的缩略图在同一进程的后台线程按需加载，不阻塞 QQ 消息收发，也不会写入磁盘。
+如需排查慢在哪，使用 `QQ_HISTORY_DEBUG=1 ./build/qq` 启动；历史日志会分别显示请求排队、拉取和解析、向界面分发的毫秒数。
