@@ -39,28 +39,48 @@
 #include <vector>
 
 namespace {
-constexpr int kLoginWidth = 420;
-constexpr int kLoginHeight = 540;
-constexpr int kMainWidth = 960;
-constexpr int kMainHeight = 640;
+constexpr int kLoginWidth = 460;
+constexpr int kLoginHeight = 620;
+constexpr int kMainWidth = 1080;
+constexpr int kMainHeight = 720;
 constexpr int kSidebarWidth = 360;
-constexpr int kComposerLeft = kSidebarWidth + 28;
-constexpr int kComposerWidth = kMainWidth - kSidebarWidth - 154;
-constexpr int kComposerBottom = kMainHeight - 16;
-constexpr int kPhotoCardSide = 136;
-constexpr int kQuoteHeight = 54;
+constexpr int kTopBarHeight = 76;
+constexpr int kChatRowStart = 176;
+constexpr int kChatRowHeight = 86;
+constexpr int kVisibleRows = 6;
+constexpr int kMessageMaxWidth = 480;
+constexpr int kComposerLeft = kSidebarWidth + 24;
+constexpr int kComposerBottom = kMainHeight - 24;
+constexpr int kSendSide = 52;
+constexpr int kComposerWidth = kMainWidth - kComposerLeft - kSendSide - 48;
+constexpr int kPhotoCardSide = 148;
+constexpr int kQuoteHeight = 58;
 // Leave room under the application's 100 MiB budget for image caches and I/O.
 constexpr std::size_t kMessageCacheBytes = 48 * 1024 * 1024;
-constexpr qq::ui::ComposerBox kSendButton{kMainWidth - 112, kMainHeight - 58, 84, 42};
-constexpr unsigned long kBackground = 0x17212b;
-constexpr unsigned long kPanel = 0x242f3d;
-constexpr unsigned long kAccent = 0x2aabee;
-constexpr unsigned long kText = 0xf5f5f5;
-constexpr unsigned long kMuted = 0xaeb9c4;
-constexpr unsigned long kMainBackground = 0x0e1621;
-constexpr unsigned long kMainPanel = 0x17212b;
-constexpr unsigned long kDivider = 0x101a24;
-constexpr unsigned long kPhotoBackdrop = 0x090f16;
+constexpr qq::ui::ComposerBox kSendButton{
+    kMainWidth - 24 - kSendSide, kMainHeight - 24 - kSendSide,
+    kSendSide, kSendSide};
+constexpr qq::ui::ComposerBox kRefreshButton{142, 540, 176, 44};
+
+// Material Design 3 dark scheme, seeded from the QQ blue accent.
+constexpr unsigned long kSurface = 0x0f141a;
+constexpr unsigned long kSurfaceContainerLowest = 0x090d12;
+constexpr unsigned long kSurfaceContainerLow = 0x171c22;
+constexpr unsigned long kSurfaceContainer = 0x1b2026;
+constexpr unsigned long kSurfaceContainerHigh = 0x252a31;
+constexpr unsigned long kSurfaceContainerHighest = 0x30363d;
+constexpr unsigned long kPrimary = 0xa8c7fa;
+constexpr unsigned long kOnPrimary = 0x003258;
+constexpr unsigned long kPrimaryContainer = 0x004a77;
+constexpr unsigned long kOnPrimaryContainer = 0xcfe5ff;
+constexpr unsigned long kSecondaryContainer = 0x394857;
+constexpr unsigned long kOnSecondaryContainer = 0xd4e4f7;
+constexpr unsigned long kOnSurface = 0xdfe2e8;
+constexpr unsigned long kOnSurfaceVariant = 0xc1c7ce;
+constexpr unsigned long kOutline = 0x8b9198;
+constexpr unsigned long kOutlineVariant = 0x41474d;
+constexpr unsigned long kError = 0xffb4ab;
+constexpr unsigned long kPhotoBackdrop = 0x090d12;
 
 enum class Page
 {
@@ -182,7 +202,10 @@ struct App
     XftColor textColor{};
     XftColor mutedColor{};
     XftColor buttonColor{};
+    XftColor onPrimaryColor{};
+    XftColor onPrimaryContainerColor{};
     XftColor successColor{};
+    XftColor errorColor{};
     XImage *qrImage = nullptr;
     std::vector<uint32_t> qrPixels;
     ImageCache<AvatarImage, 128> userAvatars;
@@ -592,6 +615,181 @@ void fillCircle(App &app, int centerX, int centerY, int radius,
              radius * 2, radius * 2, 0, 360 * 64);
 }
 
+void fillRoundedRectRadii(App &app, int x, int y, int width, int height,
+                          int topLeft, int topRight, int bottomRight,
+                          int bottomLeft, unsigned long color)
+{
+    const int half = std::min(width, height) / 2;
+    const int tl = std::clamp(topLeft, 0, half);
+    const int tr = std::clamp(topRight, 0, half);
+    const int br = std::clamp(bottomRight, 0, half);
+    const int bl = std::clamp(bottomLeft, 0, half);
+    XSetForeground(app.display, app.gc, color);
+    XFillRectangle(app.display, app.canvas, app.gc,
+                   x + tl, y, width - tl - tr, height);
+    XFillRectangle(app.display, app.canvas, app.gc,
+                   x, y + tl, width, height - tl - bl);
+    if (tl > 0) {
+        XFillArc(app.display, app.canvas, app.gc, x, y,
+                 tl * 2, tl * 2, 90 * 64, 90 * 64);
+    }
+    if (tr > 0) {
+        XFillArc(app.display, app.canvas, app.gc, x + width - tr * 2, y,
+                 tr * 2, tr * 2, 0, 90 * 64);
+    }
+    if (br > 0) {
+        XFillArc(app.display, app.canvas, app.gc,
+                 x + width - br * 2, y + height - br * 2,
+                 br * 2, br * 2, 270 * 64, 90 * 64);
+    }
+    if (bl > 0) {
+        XFillArc(app.display, app.canvas, app.gc, x, y + height - bl * 2,
+                 bl * 2, bl * 2, 180 * 64, 90 * 64);
+    }
+}
+
+void strokeRoundedRect(App &app, int x, int y, int width, int height,
+                       int radius, unsigned long color, int thickness = 1)
+{
+    XSetForeground(app.display, app.gc, color);
+    XSetLineAttributes(app.display, app.gc, thickness, LineSolid, CapRound, JoinRound);
+    XDrawLine(app.display, app.canvas, app.gc, x + radius, y, x + width - radius, y);
+    XDrawLine(app.display, app.canvas, app.gc,
+              x + radius, y + height - 1, x + width - radius, y + height - 1);
+    XDrawLine(app.display, app.canvas, app.gc, x, y + radius, x, y + height - radius);
+    XDrawLine(app.display, app.canvas, app.gc,
+              x + width - 1, y + radius, x + width - 1, y + height - radius);
+    XDrawArc(app.display, app.canvas, app.gc, x, y,
+             radius * 2, radius * 2, 90 * 64, 90 * 64);
+    XDrawArc(app.display, app.canvas, app.gc, x + width - radius * 2, y,
+             radius * 2, radius * 2, 0, 90 * 64);
+    XDrawArc(app.display, app.canvas, app.gc,
+             x + width - radius * 2, y + height - radius * 2,
+             radius * 2, radius * 2, 270 * 64, 90 * 64);
+    XDrawArc(app.display, app.canvas, app.gc,
+             x, y + height - radius * 2, radius * 2, radius * 2, 180 * 64, 90 * 64);
+    XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
+}
+
+std::string ellipsizeText(App &app, XftFont *font, const std::string &text, int width)
+{
+    if (width <= 0) return {};
+    if (text.empty() || textWidth(app, font, text) <= width) return text;
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const std::size_t start = offset;
+        decodeUtf8(text, offset);
+        if (textWidth(app, font, text.substr(0, start) + "…") > width) {
+            return text.substr(0, start) + "…";
+        }
+    }
+    return "…";
+}
+
+std::string formatChatTime(std::int64_t epoch)
+{
+    if (epoch <= 0) return {};
+    const std::time_t time = static_cast<std::time_t>(epoch);
+    std::tm local{};
+    std::tm now{};
+    const std::time_t current = std::time(nullptr);
+    localtime_r(&time, &local);
+    localtime_r(&current, &now);
+    char buffer[32]{};
+    if (local.tm_year == now.tm_year && local.tm_yday == now.tm_yday) {
+        std::strftime(buffer, sizeof(buffer), "%H:%M", &local);
+    } else if (local.tm_year == now.tm_year) {
+        std::strftime(buffer, sizeof(buffer), "%m/%d", &local);
+    } else {
+        std::strftime(buffer, sizeof(buffer), "%Y/%m/%d", &local);
+    }
+    return buffer;
+}
+
+std::string topBarChatName(const ChatItem &chat)
+{
+    const std::string fallback = chat.type == 82 ? "群聊 " : "QQ ";
+    if (chat.name.rfind(fallback, 0) == 0) {
+        const std::string suffix = chat.name.substr(fallback.size());
+        if (!suffix.empty()
+            && std::all_of(suffix.begin(), suffix.end(),
+                           [](unsigned char c) { return c >= '0' && c <= '9'; })) {
+            return chat.type == 82 ? "群聊" : "好友";
+        }
+    }
+    return chat.name;
+}
+
+void drawSearchIcon(App &app, int centerX, int centerY, unsigned long color)
+{
+    XSetForeground(app.display, app.gc, color);
+    XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
+    XDrawArc(app.display, app.canvas, app.gc,
+             centerX - 8, centerY - 8, 13, 13, 0, 360 * 64);
+    XDrawLine(app.display, app.canvas, app.gc,
+              centerX + 3, centerY + 3, centerX + 9, centerY + 9);
+    XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
+}
+
+void drawRefreshIcon(App &app, int centerX, int centerY, unsigned long color)
+{
+    XSetForeground(app.display, app.gc, color);
+    XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
+    XDrawArc(app.display, app.canvas, app.gc,
+             centerX - 8, centerY - 8, 16, 16, 40 * 64, 285 * 64);
+    XPoint arrow[] = {
+        {static_cast<short>(centerX + 4), static_cast<short>(centerY - 10)},
+        {static_cast<short>(centerX + 11), static_cast<short>(centerY - 7)},
+        {static_cast<short>(centerX + 5), static_cast<short>(centerY - 2)},
+    };
+    XFillPolygon(app.display, app.canvas, app.gc, arrow, 3, Convex, CoordModeOrigin);
+    XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
+}
+
+void drawSendIcon(App &app, int centerX, int centerY, unsigned long color)
+{
+    XSetForeground(app.display, app.gc, color);
+    XPoint plane[] = {
+        {static_cast<short>(centerX - 8), static_cast<short>(centerY - 8)},
+        {static_cast<short>(centerX + 10), static_cast<short>(centerY)},
+        {static_cast<short>(centerX - 8), static_cast<short>(centerY + 8)},
+        {static_cast<short>(centerX - 5), static_cast<short>(centerY)},
+    };
+    XFillPolygon(app.display, app.canvas, app.gc, plane, 4, Nonconvex, CoordModeOrigin);
+}
+
+void drawPinIcon(App &app, int centerX, int centerY, unsigned long color)
+{
+    XSetForeground(app.display, app.gc, color);
+    XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
+    XDrawLine(app.display, app.canvas, app.gc,
+              centerX - 4, centerY + 5, centerX + 4, centerY - 5);
+    XDrawLine(app.display, app.canvas, app.gc,
+              centerX - 5, centerY - 1, centerX, centerY - 6);
+    XDrawLine(app.display, app.canvas, app.gc,
+              centerX + 1, centerY - 6, centerX + 6, centerY - 1);
+    XDrawLine(app.display, app.canvas, app.gc,
+              centerX - 2, centerY + 7, centerX - 5, centerY + 10);
+    XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
+}
+
+void drawQqMark(App &app, int centerX, int centerY, unsigned long color)
+{
+    XSetForeground(app.display, app.gc, color);
+    XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
+    XDrawArc(app.display, app.canvas, app.gc,
+             centerX - 16, centerY - 14, 32, 26, 0, 360 * 64);
+    XDrawLine(app.display, app.canvas, app.gc,
+              centerX - 9, centerY + 11, centerX - 13, centerY + 17);
+    XDrawLine(app.display, app.canvas, app.gc,
+              centerX - 13, centerY + 17, centerX - 4, centerY + 13);
+    XFillArc(app.display, app.canvas, app.gc,
+             centerX - 8, centerY - 6, 4, 4, 0, 360 * 64);
+    XFillArc(app.display, app.canvas, app.gc,
+             centerX + 4, centerY - 6, 4, 4, 0, 360 * 64);
+    XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
+}
+
 XImage *makeScaledQr(App &app, const std::vector<std::uint8_t> &encoded)
 {
     png_image image{};
@@ -838,7 +1036,7 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
             app.display, app.visual, DefaultDepth(app.display, 0), ZPixmap, 0,
             reinterpret_cast<char *>(scaled.data()), side, side, 32, 0);
         if (!scaledImage) {
-            fillCircle(app, centerX, centerY, radius, kAccent);
+            fillCircle(app, centerX, centerY, radius, kPrimaryContainer);
             return;
         }
         scaledImage->red_mask = 0xff0000;
@@ -868,7 +1066,7 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
         XDestroyImage(scaledImage);
         return;
     }
-    fillCircle(app, centerX, centerY, radius, kAccent);
+    fillCircle(app, centerX, centerY, radius, kPrimaryContainer);
     std::string initial = "Q";
     if (!fallback.empty()) {
         std::size_t length = 0;
@@ -879,33 +1077,50 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
     XftTextExtentsUtf8(app.display, app.titleFont,
                        reinterpret_cast<const FcChar8 *>(initial.c_str()),
                        static_cast<int>(initial.size()), &extents);
-    drawText(app, app.titleFont, app.buttonColor,
+    drawText(app, app.titleFont, app.onPrimaryContainerColor,
              centerX - extents.xOff / 2, centerY + 7, initial);
 }
 
 void renderLogin(App &app)
 {
-    XSetForeground(app.display, app.gc, rgb(kBackground));
+    XSetForeground(app.display, app.gc, rgb(kSurface));
     XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kLoginWidth, kLoginHeight);
 
-    XSetForeground(app.display, app.gc, rgb(kPanel));
-    XFillRectangle(app.display, app.canvas, app.gc, 36, 84, 348, 352);
-    drawCenteredText(app, app.titleFont, app.textColor, 52, app.title);
+    // Soft tonal shapes give the sign-in surface the depth of an MD3 hero card.
+    fillCircle(app, kLoginWidth + 34, 26, 150, 0x15212b);
+    fillCircle(app, -42, kLoginHeight - 18, 132, 0x171e26);
+    fillRoundedRect(app, 32, 32, kLoginWidth - 64, kLoginHeight - 64,
+                    32, kSurfaceContainerLow);
+    strokeRoundedRect(app, 32, 32, kLoginWidth - 64, kLoginHeight - 64,
+                      32, kOutlineVariant);
+
+    fillCircle(app, kLoginWidth / 2, 78, 27, kPrimaryContainer);
+    drawQqMark(app, kLoginWidth / 2, 78, kOnPrimaryContainer);
+    drawCenteredText(app, app.titleFont, app.textColor, 131, "QQ");
+    drawCenteredText(app, app.bodyFont, app.mutedColor, 155,
+                     "使用手机 QQ 扫描二维码登录");
+
+    fillRoundedRect(app, 68, 176, 324, 324, 24, kSurfaceContainerHighest);
 
     if (app.qrImage) {
-        XSetForeground(app.display, app.gc, 0xffffff);
-        XFillRectangle(app.display, app.canvas, app.gc, 60, 100, 300, 300);
+        fillRoundedRect(app, 80, 188, 300, 300, 12, 0xffffff);
         XPutImage(app.display, app.canvas, app.gc, app.qrImage,
-                  0, 0, 60, 100, 300, 300);
+                  0, 0, 80, 188, 300, 300);
     } else {
-        drawCenteredText(app, app.bodyFont, app.mutedColor, 255, "正在加载二维码…");
+        fillCircle(app, kLoginWidth / 2, 322, 26, kSurfaceContainerHigh);
+        drawRefreshIcon(app, kLoginWidth / 2, 322, kPrimary);
+        drawCenteredText(app, app.bodyFont, app.mutedColor, 370, "正在加载二维码…");
     }
 
-    drawCenteredText(app, app.bodyFont, app.mutedColor, 428, app.status);
+    const auto status = ellipsizeText(app, app.bodyFont, app.status, 380);
+    drawCenteredText(app, app.bodyFont, app.mutedColor, 526, status);
 
-    XSetForeground(app.display, app.gc, rgb(kAccent));
-    XFillRectangle(app.display, app.canvas, app.gc, 140, 458, 140, 38);
-    drawCenteredText(app, app.bodyFont, app.buttonColor, 483, "刷新二维码");
+    const auto &refresh = kRefreshButton;
+    fillRoundedRect(app, refresh.x, refresh.y, refresh.width, refresh.height,
+                    22, kPrimary);
+    drawRefreshIcon(app, refresh.x + 27, refresh.y + 22, kOnPrimary);
+    drawText(app, app.bodyFont, app.onPrimaryColor,
+             refresh.x + 48, refresh.y + 27, "刷新二维码");
     XFlush(app.display);
 }
 
@@ -913,102 +1128,138 @@ void renderMain(App &app)
 {
     app.photoCards.clear();
     app.nextAvatarRetry = Clock::time_point::max();
-    XSetForeground(app.display, app.gc, rgb(kMainBackground));
+    XSetForeground(app.display, app.gc, rgb(kSurface));
     XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kMainWidth, kMainHeight);
 
-    XSetForeground(app.display, app.gc, rgb(kMainPanel));
+    XSetForeground(app.display, app.gc, rgb(kSurfaceContainerLow));
     XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kSidebarWidth, kMainHeight);
-    XSetForeground(app.display, app.gc, rgb(kDivider));
+    XSetForeground(app.display, app.gc, rgb(kOutlineVariant));
     XFillRectangle(app.display, app.canvas, app.gc,
                    kSidebarWidth - 1, 0, 1, kMainHeight);
 
     auto *selfAvatar = avatarFor(app, app.selfUin, 166);
-    drawAvatar(app, selfAvatar, 34, 31, 20, "Q");
-    drawText(app, app.titleFont, app.textColor, 64, 36, "消息");
+    drawAvatar(app, selfAvatar, 44, 38, 24, "Q");
+    drawText(app, app.titleFont, app.textColor, 82, 34, "消息");
+    drawText(app, app.bodyFont, app.mutedColor, 82, 57,
+             ellipsizeText(app, app.bodyFont,
+                           app.contactsLoaded ? "最近会话" : app.syncMessage, 240));
 
-    fillRoundedRect(app, 16, 76, kSidebarWidth - 32, 40, 20, kPanel);
-    drawText(app, app.bodyFont, app.mutedColor, 36, 102, "搜索");
-    XSetForeground(app.display, app.gc, rgb(kMuted));
-    XDrawLine(app.display, app.canvas, app.gc, 24, 116, kSidebarWidth - 24, 116);
+    fillRoundedRect(app, 20, 84, kSidebarWidth - 40, 52, 26,
+                    kSurfaceContainerHigh);
+    drawSearchIcon(app, 45, 110, kOnSurfaceVariant);
+    drawText(app, app.bodyFont, app.mutedColor, 68, 115, "搜索会话");
 
-    constexpr int rowStart = 128;
-    constexpr int rowHeight = 82;
-    constexpr int visibleRows = 6;
+    drawText(app, app.bodyFont, app.mutedColor, 22, 165, "最近会话");
+    const std::string chatCount = std::to_string(app.chats.size());
+    const int countWidth = textWidth(app, app.bodyFont, chatCount) + 20;
+    const int countX = kSidebarWidth - 20 - countWidth;
+    fillRoundedRect(app, countX, 149, countWidth, 22, 11,
+                    kSurfaceContainerHigh);
+    drawText(app, app.bodyFont, app.mutedColor,
+             countX + 10, 164, chatCount);
+
     if (app.chats.empty()) {
-        drawText(app, app.bodyFont, app.mutedColor, 24, 170, app.syncMessage);
+        const auto message = ellipsizeText(app, app.bodyFont, app.syncMessage,
+                                          kSidebarWidth - 48);
+        drawText(app, app.bodyFont, app.mutedColor, 24, 220, message);
     } else {
         const int end = std::min<int>(app.chats.size(),
-                                      app.chatScroll + visibleRows);
+                                      app.chatScroll + kVisibleRows);
         for (int index = app.chatScroll; index < end; ++index) {
             const int row = index - app.chatScroll;
-            const int y = rowStart + row * rowHeight;
+            const int y = kChatRowStart + row * kChatRowHeight;
             if (index == app.selectedChat) {
-                fillRoundedRect(app, 8, y, kSidebarWidth - 16, rowHeight - 2,
-                                12, 0x213140);
-                XSetForeground(app.display, app.gc, rgb(kAccent));
-                XFillRectangle(app.display, app.canvas, app.gc, 8, y + 16, 3, 50);
+                fillRoundedRect(app, 12, y + 2, kSidebarWidth - 24,
+                                kChatRowHeight - 4, 18, kSecondaryContainer);
             }
             const auto &chat = app.chats[index];
-            drawAvatar(app, avatarFor(app, chat.uin, chat.type), 52, y + 41, 25, chat.name);
-            drawText(app, app.titleFont, app.textColor, 92, y + 30,
-                     chat.name.size() > 20 ? chat.name.substr(0, 20) + "…"
-                                           : chat.name);
-            if (chat.pinned) {
+            const std::string time = formatChatTime(chat.lastActivity);
+            const int timeWidth = textWidth(app, app.bodyFont, time);
+            drawAvatar(app, avatarFor(app, chat.uin, chat.type),
+                       48, y + 43, 26, chat.name);
+            const int titleWidth =
+                kSidebarWidth - 88 - 28 - (time.empty() ? 0 : timeWidth + 14);
+            drawText(app, app.titleFont, app.textColor, 88, y + 34,
+                     ellipsizeText(app, app.titleFont, chat.name, titleWidth));
+            if (!time.empty()) {
                 drawText(app, app.bodyFont, app.mutedColor,
-                         kSidebarWidth - 54, y + 30, "置顶");
+                         kSidebarWidth - 22 - timeWidth, y + 31, time);
             }
-            drawText(app, app.bodyFont, app.mutedColor, 92, y + 53,
-                     !chat.preview.empty()
-                         ? chat.preview.substr(
-                               0, std::min<std::size_t>(chat.preview.size(), 28))
-                         : (chat.type == 82 ? "群号 " : "QQ号 ")
-                               + std::to_string(chat.uin));
-            XSetForeground(app.display, app.gc, rgb(kDivider));
-            XDrawLine(app.display, app.canvas, app.gc,
-                      92, y + rowHeight - 1, kSidebarWidth - 16,
-                      y + rowHeight - 1);
+            int previewWidth = kSidebarWidth - 88 - 24;
+            if (chat.pinned) {
+                constexpr int pinWidth = 54;
+                const int pinX = kSidebarWidth - 22 - pinWidth;
+                fillRoundedRect(app, pinX, y + 49, pinWidth, 22, 11,
+                                index == app.selectedChat
+                                    ? kPrimaryContainer : kSurfaceContainerHigh);
+                drawPinIcon(app, pinX + 12, y + 60,
+                            index == app.selectedChat
+                                ? kOnPrimaryContainer : kPrimary);
+                drawText(app, app.bodyFont, app.mutedColor,
+                         pinX + 21, y + 65, "置顶");
+                previewWidth -= pinWidth + 12;
+            }
+            const std::string preview = chat.preview.empty()
+                ? (chat.type == 82 ? "暂无群消息" : "暂无消息")
+                : chat.preview;
+            drawText(app, app.bodyFont, app.mutedColor, 88, y + 63,
+                     ellipsizeText(app, app.bodyFont, preview, previewWidth));
+            if (index != app.selectedChat && index + 1 < end) {
+                XSetForeground(app.display, app.gc, rgb(kOutlineVariant));
+                XDrawLine(app.display, app.canvas, app.gc,
+                          88, y + kChatRowHeight - 1, kSidebarWidth - 22,
+                          y + kChatRowHeight - 1);
+            }
         }
     }
 
-    XSetForeground(app.display, app.gc, rgb(kMainPanel));
+    XSetForeground(app.display, app.gc, rgb(kSurfaceContainer));
     XFillRectangle(app.display, app.canvas, app.gc,
-                   kSidebarWidth, 0, kMainWidth - kSidebarWidth, 64);
-    XSetForeground(app.display, app.gc, rgb(kDivider));
+                   kSidebarWidth, 0, kMainWidth - kSidebarWidth, kTopBarHeight);
+    XSetForeground(app.display, app.gc, rgb(kOutlineVariant));
     XFillRectangle(app.display, app.canvas, app.gc,
-                   kSidebarWidth, 63, kMainWidth - kSidebarWidth, 1);
+                   kSidebarWidth, kTopBarHeight - 1,
+                   kMainWidth - kSidebarWidth, 1);
     ChatItem *selected =
         app.selectedChat >= 0
                 && static_cast<std::size_t>(app.selectedChat) < app.chats.size()
             ? &app.chats[app.selectedChat]
             : nullptr;
-    const bool historyFailed = selected && selected->history.state == ChatHistory::State::Failed;
     constexpr const char *historyRetry = "历史消息加载失败，向上滚动或点击会话重试";
-    drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 37,
-             selected ? selected->name : "会话");
-    drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 28, 56,
-             historyFailed && !selected->messages.empty() ? historyRetry
-             : selected ? "QQ号 " + std::to_string(selected->uin) : app.syncMessage);
+    if (selected) {
+        const std::string headerName = topBarChatName(*selected);
+        drawAvatar(app, avatarFor(app, selected->uin, selected->type),
+                   kSidebarWidth + 44, 38, 20, headerName);
+        drawText(app, app.titleFont, app.textColor, kSidebarWidth + 76, 34,
+                 ellipsizeText(app, app.titleFont, headerName,
+                               kMainWidth - kSidebarWidth - 104));
+        const std::string kind = selected->type == 82 ? "群聊" : "好友";
+        drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 76, 57,
+                 selected->pinned ? "置顶 · " + kind : kind);
+    } else {
+        drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 34, "会话");
+        drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 28, 57,
+                 ellipsizeText(app, app.bodyFont, app.syncMessage,
+                               kMainWidth - kSidebarWidth - 80));
+    }
 
     if (selected) {
         if (selected->messages.empty()) {
             const int centerX = kSidebarWidth + (kMainWidth - kSidebarWidth) / 2;
-            const int centerY = 280;
+            const int centerY = (kTopBarHeight + kMainHeight) / 2 - 34;
+            fillCircle(app, centerX, centerY, 63, kSurfaceContainer);
             drawAvatar(app, avatarFor(app, selected->uin, selected->type),
                        centerX, centerY, 52, selected->name);
-            XGlyphInfo extents{};
-            XftTextExtentsUtf8(app.display, app.titleFont,
-                               reinterpret_cast<const FcChar8 *>(selected->name.c_str()),
-                               static_cast<int>(selected->name.size()), &extents);
+            const auto displayName =
+                ellipsizeText(app, app.titleFont, selected->name,
+                              kMainWidth - kSidebarWidth - 120);
             drawText(app, app.titleFont, app.textColor,
-                     centerX - extents.xOff / 2, centerY + 82, selected->name);
-            const std::string account =
-                (selected->type == 82 ? "群号 " : "QQ号 ")
-                + std::to_string(selected->uin);
-            XftTextExtentsUtf8(app.display, app.bodyFont,
-                               reinterpret_cast<const FcChar8 *>(account.c_str()),
-                               static_cast<int>(account.size()), &extents);
+                     centerX - textWidth(app, app.titleFont, displayName) / 2,
+                     centerY + 84, displayName);
+            const std::string kind = selected->type == 82 ? "群聊" : "好友";
             drawText(app, app.bodyFont, app.mutedColor,
-                     centerX - extents.xOff / 2, centerY + 108, account);
+                     centerX - textWidth(app, app.bodyFont, kind) / 2,
+                     centerY + 110, kind);
             const char *historyStatus = "等待会话同步后加载历史消息";
             switch (selected->history.state) {
             case ChatHistory::State::Waiting: break;
@@ -1018,9 +1269,16 @@ void renderMain(App &app)
             case ChatHistory::State::Failed: historyStatus = historyRetry; break;
             case ChatHistory::State::Limited: historyStatus = "已达到本次运行的历史缓存上限"; break;
             }
-            drawText(app, app.bodyFont, app.mutedColor,
+            fillRoundedRect(app,
+                            centerX - textWidth(app, app.bodyFont, historyStatus) / 2 - 14,
+                            centerY + 124,
+                            textWidth(app, app.bodyFont, historyStatus) + 28,
+                            30, 15, kSurfaceContainer);
+            drawText(app, app.bodyFont,
+                     selected->history.state == ChatHistory::State::Failed
+                         ? app.errorColor : app.mutedColor,
                      centerX - textWidth(app, app.bodyFont, historyStatus) / 2,
-                     centerY + 138, historyStatus);
+                     centerY + 144, historyStatus);
         } else {
             struct BubbleLayout
             {
@@ -1035,7 +1293,7 @@ void renderMain(App &app)
             const int composerHeight =
                 app.composer.preferredHeight(kComposerWidth);
             const int messageBottom =
-                kComposerBottom - composerHeight - 28;
+                kComposerBottom - composerHeight - 18;
             const int availableHeight = messageBottom - 112;
             std::vector<BubbleLayout> bubbles;
             int usedHeight = 0;
@@ -1050,7 +1308,7 @@ void renderMain(App &app)
                 bubble.media = app.thumbnails.get(iterator->mediaId);
                 const bool visual = bubble.photo || bubble.media;
                 if (!iterator->text.empty() && (!visual || !iterator->mediaOnly)) {
-                    bubble.lines = wrapMessageText(app, *iterator, 390);
+                    bubble.lines = wrapMessageText(app, *iterator, 430);
                 }
                 if (!iterator->outgoing) {
                     bubble.sender = iterator->senderName;
@@ -1067,7 +1325,7 @@ void renderMain(App &app)
                     const auto &quote = *iterator->reply;
                     const auto previewWidth = textWidth(app, app.bodyFont, quote.text);
                     maximumLineWidth = std::max(maximumLineWidth,
-                                                std::clamp(previewWidth + 14, 150, 390));
+                                                std::clamp(previewWidth + 20, 160, 430));
                 }
                 for (const auto &line : bubble.lines) {
                     int lineWidth = 0;
@@ -1075,12 +1333,12 @@ void renderMain(App &app)
                     maximumLineWidth = std::max(maximumLineWidth, lineWidth);
                 }
                 bubble.width =
-                    std::clamp(maximumLineWidth + 32, 120, 430);
+                    std::clamp(maximumLineWidth + 40, 140, kMessageMaxWidth);
                 const int mediaHeight =
                     (bubble.photo ? kPhotoCardSide : bubble.media ? bubble.media->height : 0)
-                    + (visual ? 16 : 0);
-                bubble.height = static_cast<int>(bubble.lines.size()) * 20
-                    + (bubble.lines.empty() ? 0 : visual ? 10 : 20)
+                    + (visual ? 20 : 0);
+                bubble.height = static_cast<int>(bubble.lines.size()) * 21
+                    + (bubble.lines.empty() ? 0 : visual ? 10 : 22)
                     + mediaHeight + (iterator->reply ? kQuoteHeight : 0)
                     + (bubble.sender.empty() ? 0 : 18);
                 const int consumed = bubble.height + 10;
@@ -1121,13 +1379,13 @@ void renderMain(App &app)
                 const int senderHeight = bubble.sender.empty() ? 0 : 18;
                 const int bodyHeight = bubble.height - senderHeight;
                 const int bubbleX = incoming
-                    ? kSidebarWidth + 52
-                    : kMainWidth - 52 - bubble.width;
+                    ? kSidebarWidth + 56
+                    : kMainWidth - 56 - bubble.width;
                 const int bubbleY = y + senderHeight;
                 if (incoming) {
                     AvatarImage *avatar =
                         avatarFor(app, message.fromUin, 166, selected->type == 82);
-                    drawAvatar(app, avatar, kSidebarWidth + 24,
+                    drawAvatar(app, avatar, kSidebarWidth + 28,
                                bubbleY + 24, 18,
                                bubble.sender.empty() ? "Q" : bubble.sender);
                     if (!bubble.sender.empty()) {
@@ -1135,43 +1393,50 @@ void renderMain(App &app)
                                  bubbleX, y + 14, bubble.sender);
                     }
                 } else {
-                    drawAvatar(app, selfAvatar, kMainWidth - 24,
+                    drawAvatar(app, selfAvatar, kMainWidth - 28,
                                bubbleY + 24, 18, "我");
                 }
-                const auto bubbleColor = incoming ? kMainPanel : kAccent;
-                fillRoundedRect(app, bubbleX, bubbleY, bubble.width,
-                                bodyHeight, 14, bubbleColor);
+                const auto bubbleColor =
+                    incoming ? kSurfaceContainerHigh : kPrimaryContainer;
+                fillRoundedRectRadii(app, bubbleX, bubbleY, bubble.width,
+                                     bodyHeight, incoming ? 18 : 6,
+                                     incoming ? 6 : 18, 18, 18, bubbleColor);
                 const int contentY = bubbleY + (message.reply ? kQuoteHeight : 0);
                 if (message.reply) {
                     const auto &quote = *message.reply;
-                    const int quoteX = bubbleX + 8;
-                    const int quoteY = bubbleY + 8;
-                    fillRoundedRect(app, quoteX, quoteY, bubble.width - 16,
-                                    41, 7, incoming ? 0x223343 : 0x2179a5);
-                    fillRoundedRect(app, quoteX + 3, quoteY + 4, 3, 33, 1,
-                                    incoming ? kAccent : kText);
+                    const int quoteX = bubbleX + 10;
+                    const int quoteY = bubbleY + 9;
+                    fillRoundedRect(app, quoteX, quoteY, bubble.width - 20,
+                                    44, 10,
+                                    incoming ? kSurfaceContainerHighest : 0x0b5d91);
+                    fillRoundedRect(app, quoteX + 5, quoteY + 6, 3, 32, 2,
+                                    incoming ? kPrimary : kOnPrimaryContainer);
                     const auto name = quotedSender(app, *selected, quote);
                     const auto preview = quote.text.empty() ? "原消息内容不可用" : quote.text;
-                    drawText(app, app.bodyFont, app.buttonColor, quoteX + 12, quoteY + 16,
-                             fitQuoteLine(app, name, bubble.width - 36));
-                    drawText(app, app.bodyFont, incoming ? app.mutedColor : app.buttonColor,
-                             quoteX + 12, quoteY + 35,
-                             fitQuoteLine(app, preview, bubble.width - 36));
+                    drawText(app, app.bodyFont,
+                             incoming ? app.textColor : app.onPrimaryContainerColor,
+                             quoteX + 14, quoteY + 18,
+                             fitQuoteLine(app, name, bubble.width - 48));
+                    drawText(app, app.bodyFont,
+                             incoming ? app.mutedColor : app.onPrimaryContainerColor,
+                             quoteX + 14, quoteY + 37,
+                             fitQuoteLine(app, preview, bubble.width - 48));
                 }
                 if (bubble.photo) {
-                    const int x = bubbleX + 8;
-                    const int photoY = contentY + 8;
+                    const int x = bubbleX + 10;
+                    const int photoY = contentY + 10;
                     const qq::ui::ComposerBox card{x, photoY, kPhotoCardSide, kPhotoCardSide};
-                    fillRoundedRect(app, x, photoY, kPhotoCardSide, kPhotoCardSide, 10,
-                                    bubble.media ? kPhotoBackdrop : 0x253443);
+                    fillRoundedRect(app, x, photoY, kPhotoCardSide, kPhotoCardSide, 14,
+                                    bubble.media ? kPhotoBackdrop : kSurfaceContainerHighest);
                     const int centerX = x + kPhotoCardSide / 2;
                     const int centerY = photoY + kPhotoCardSide / 2;
                     if (bubble.media) {
                         drawFittedPhoto(app, *bubble.media,
                             {card.x + 3, card.y + 3, card.width - 6, card.height - 6});
                     } else {
-                        fillCircle(app, centerX, centerY, 20, 0x344859);
-                        XSetForeground(app.display, app.gc, rgb(message.mediaId ? kText : kMuted));
+                        fillCircle(app, centerX, centerY, 22, kSurfaceContainer);
+                        XSetForeground(app.display, app.gc,
+                                       message.mediaId ? kPrimary : kOnSurfaceVariant);
                         XDrawLine(app.display, app.canvas, app.gc, centerX, centerY - 8,
                                   centerX, centerY + 6);
                         XDrawLine(app.display, app.canvas, app.gc, centerX - 5, centerY + 1,
@@ -1195,13 +1460,13 @@ void renderMain(App &app)
                 } else if (bubble.media && bubble.media->image) {
                     XPutImage(app.display, app.canvas, app.gc,
                               bubble.media->image, 0, 0,
-                              bubbleX + 8, contentY + 8,
+                              bubbleX + 10, contentY + 10,
                               bubble.media->width, bubble.media->height);
                     if (message.mediaKind == MediaKind::Video) {
                         const int centerX =
-                            bubbleX + 8 + bubble.media->width / 2;
+                            bubbleX + 10 + bubble.media->width / 2;
                         const int centerY =
-                            contentY + 8 + bubble.media->height / 2;
+                            contentY + 10 + bubble.media->height / 2;
                         XPoint triangle[] = {
                             {static_cast<short>(centerX - 8),
                              static_cast<short>(centerY - 12)},
@@ -1215,47 +1480,54 @@ void renderMain(App &app)
                                      triangle, 3, Convex, CoordModeOrigin);
                     }
                 }
-                int textY = contentY + (bubble.photo ? kPhotoCardSide + 34
-                                       : bubble.media ? bubble.media->height + 34 : 24);
+                int textY = contentY + (bubble.photo ? kPhotoCardSide + 38
+                                       : bubble.media ? bubble.media->height + 38 : 25);
                 for (const auto &line : bubble.lines) {
-                    int textX = bubbleX + 16;
+                    int textX = bubbleX + 18;
                     for (const auto &run : line) {
                         if (run.face) drawFace(app, *run.face, textX, textY - 15, bubbleColor);
                         else drawText(app, app.bodyFont,
-                                      incoming ? app.textColor : app.buttonColor,
+                                      incoming ? app.textColor : app.onPrimaryContainerColor,
                                       textX, textY, run.text);
                         textX += run.width;
                     }
-                    textY += 20;
+                    textY += 21;
                 }
                 y += bubble.height + 10;
             }
         }
     } else {
         const std::string empty = app.contactsLoaded
-            ? "暂无聊天会话"
+            ? "选择左侧会话开始聊天"
             : "正在获取真实会话与头像…";
-        XGlyphInfo extents{};
-        XftTextExtentsUtf8(app.display, app.titleFont,
-                           reinterpret_cast<const FcChar8 *>(empty.c_str()),
-                           static_cast<int>(empty.size()), &extents);
+        const int centerY = (kTopBarHeight + kMainHeight) / 2 - 10;
+        fillCircle(app, kSidebarWidth + (kMainWidth - kSidebarWidth) / 2,
+                   centerY - 34, 38, kSurfaceContainer);
+        drawQqMark(app, kSidebarWidth + (kMainWidth - kSidebarWidth) / 2,
+                   centerY - 34, kPrimary);
         drawText(app, app.titleFont, app.mutedColor,
-                 (kSidebarWidth + kMainWidth - extents.xOff) / 2, 300, empty);
+                 (kSidebarWidth + kMainWidth
+                  - textWidth(app, app.titleFont, empty)) / 2,
+                 centerY + 30, empty);
     }
 
     const int composerHeight = app.composer.preferredHeight(kComposerWidth);
     const qq::ui::ComposerBox box{kComposerLeft, kComposerBottom - composerHeight,
                                   kComposerWidth, composerHeight};
-    XSetForeground(app.display, app.gc, rgb(kDivider));
-    XFillRectangle(app.display, app.canvas, app.gc,
-                   kSidebarWidth, box.y - 16,
-                   kMainWidth - kSidebarWidth, 1);
-    fillRoundedRect(app, box.x, box.y, box.width, box.height, 14,
-                    app.composer.focused() ? 0x1b2936 : kMainPanel);
+    fillRoundedRect(app, box.x, box.y, box.width, box.height, 22,
+                    app.composer.focused() ? kSurfaceContainerHigh
+                                           : kSurfaceContainer);
+    if (app.composer.focused()) {
+        strokeRoundedRect(app, box.x, box.y, box.width, box.height,
+                          22, kPrimary, 1);
+    }
     const auto &send = kSendButton;
-    fillRoundedRect(app, send.x, send.y, send.width, send.height, 21,
-                    selected && !app.composer.text().empty() ? kAccent : kPanel);
-    drawText(app, app.bodyFont, app.buttonColor, send.x + 20, send.y + 26, "发送");
+    const bool canSend = selected
+        && app.composer.text().find_first_not_of(" \t\n") != std::string::npos;
+    fillCircle(app, send.x + send.width / 2, send.y + send.height / 2,
+               send.width / 2, canSend ? kPrimary : kSurfaceContainerHigh);
+    drawSendIcon(app, send.x + send.width / 2, send.y + send.height / 2,
+                 canSend ? kOnPrimary : kOnSurfaceVariant);
     app.composer.draw(box, app.canvas, app.textDraw, app.gc, app.textColor, app.mutedColor);
     XCopyArea(app.display, app.canvas, app.window, app.gc,
               0, 0, kMainWidth, kMainHeight, 0, 0);
@@ -1292,34 +1564,44 @@ void drawPhotoViewer(App &app)
     const Drawable savedCanvas = app.canvas;
     app.canvas = viewer.buffer;
     XftDrawChange(app.textDraw, app.canvas);
-    XSetForeground(app.display, app.gc, rgb(kPhotoBackdrop));
+    XSetForeground(app.display, app.gc, rgb(kSurface));
     XFillRectangle(app.display, app.canvas, app.gc, 0, 0, viewer.width, viewer.height);
-    drawText(app, app.titleFont, app.textColor, 24, 40, "图片预览");
+    XSetForeground(app.display, app.gc, rgb(kSurfaceContainer));
+    XFillRectangle(app.display, app.canvas, app.gc, 0, 0, viewer.width, 72);
+    XSetForeground(app.display, app.gc, rgb(kOutlineVariant));
+    XFillRectangle(app.display, app.canvas, app.gc, 0, 71, viewer.width, 1);
+    drawText(app, app.titleFont, app.textColor, 24, 44, "图片预览");
     const auto close = photoCloseBox(viewer);
     const int x = close.x + 22;
     const int y = close.y + 22;
-    fillCircle(app, x, y, 20, kPanel);
-    XSetForeground(app.display, app.gc, rgb(kText));
+    fillCircle(app, x, y, 22, kSurfaceContainerHigh);
+    XSetForeground(app.display, app.gc, rgb(kOnSurface));
+    XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
     XDrawLine(app.display, app.canvas, app.gc, x - 6, y - 6, x + 6, y + 6);
     XDrawLine(app.display, app.canvas, app.gc, x - 6, y + 6, x + 6, y - 6);
+    XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
     const int centerX = viewer.width / 2;
     const int centerY = viewer.height / 2;
     const auto *image = viewer.image ? viewer.image.get() : app.thumbnails.get(viewer.id);
     if (image && viewer.state != App::PhotoViewer::State::Loading) {
-        drawFittedPhoto(app, *image, {24, 64, viewer.width - 48, viewer.height - 112});
+        fillRoundedRect(app, 16, 80, viewer.width - 32, viewer.height - 120,
+                        20, kSurfaceContainerLowest);
+        drawFittedPhoto(app, *image, {24, 88, viewer.width - 48, viewer.height - 136});
         if (!viewer.image) {
             const std::string label = "原图不可用 · 当前显示缩略图";
             drawText(app, app.bodyFont, app.mutedColor,
-                     centerX - textWidth(app, app.bodyFont, label) / 2, viewer.height - 40, label);
+                     centerX - textWidth(app, app.bodyFont, label) / 2,
+                     viewer.height - 44, label);
         }
     } else if (viewer.state == App::PhotoViewer::State::Failed) {
         const std::string label = "图片加载失败或链接已失效";
-        drawText(app, app.bodyFont, app.textColor,
+        drawText(app, app.bodyFont, app.errorColor,
                  centerX - textWidth(app, app.bodyFont, label) / 2, centerY, label);
         const auto retryBox = photoRetryBox(viewer);
-        fillRoundedRect(app, retryBox.x, retryBox.y, retryBox.width, retryBox.height, 18, kAccent);
+        fillRoundedRect(app, retryBox.x, retryBox.y, retryBox.width,
+                        retryBox.height, 18, kPrimary);
         const std::string retry = "重试";
-        drawText(app, app.bodyFont, app.buttonColor,
+        drawText(app, app.bodyFont, app.onPrimaryColor,
                  centerX - textWidth(app, app.bodyFont, retry) / 2,
                  retryBox.y + 24, retry);
     } else {
@@ -1327,7 +1609,7 @@ void drawPhotoViewer(App &app)
         const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
             Clock::now().time_since_epoch()).count();
         const int angle = static_cast<int>((millis % 1000) * 360 / 1000);
-        XSetForeground(app.display, app.gc, rgb(kAccent));
+        XSetForeground(app.display, app.gc, rgb(kPrimary));
         XSetLineAttributes(app.display, app.gc, 3, LineSolid, CapRound, JoinRound);
         XDrawArc(app.display, app.canvas, app.gc, centerX - side / 2, centerY - side / 2,
                  side, side, angle * 64, 245 * 64);
@@ -1337,8 +1619,10 @@ void drawPhotoViewer(App &app)
                  centerX - textWidth(app, app.bodyFont, label) / 2, centerY + 46, label);
     }
     const std::string hint = "Esc 关闭";
-    drawText(app, app.bodyFont, app.mutedColor,
-             centerX - textWidth(app, app.bodyFont, hint) / 2, viewer.height - 17, hint);
+    fillRoundedRect(app, centerX - 48, viewer.height - 34, 96, 24, 12,
+                    kSurfaceContainer);
+    drawText(app, app.bodyFont, app.mutedColor, centerX - 25,
+             viewer.height - 17, hint);
     XCopyArea(app.display, app.canvas, viewer.window, app.gc, 0, 0, viewer.width, viewer.height, 0, 0);
     app.canvas = savedCanvas;
     XftDrawChange(app.textDraw, app.canvas);
@@ -1512,6 +1796,20 @@ void setWindowTitle(App &app, const std::string &title)
                     static_cast<int>(title.size()));
 }
 
+void lockWindowSize(App &app, int width, int height)
+{
+    XSizeHints hints{};
+    hints.flags = PMinSize | PMaxSize | PBaseSize | PWinGravity;
+    hints.min_width = width;
+    hints.max_width = width;
+    hints.min_height = height;
+    hints.max_height = height;
+    hints.base_width = width;
+    hints.base_height = height;
+    hints.win_gravity = StaticGravity;
+    XSetWMNormalHints(app.display, app.window, &hints);
+}
+
 void showMainPage(App &app, const std::string &loginPayload)
 {
     constexpr std::string_view prefix = "uin=";
@@ -1552,6 +1850,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     const int screen = DefaultScreen(app.display);
     const int x = std::max(0, (DisplayWidth(app.display, screen) - kMainWidth) / 2);
     const int y = std::max(0, (DisplayHeight(app.display, screen) - kMainHeight) / 2);
+    lockWindowSize(app, kMainWidth, kMainHeight);
     XMoveResizeWindow(app.display, app.window, x, y, kMainWidth, kMainHeight);
     setWindowTitle(app, "QQ");
     render(app);
@@ -1571,7 +1870,8 @@ bool initX11(App &app)
     app.window = XCreateSimpleWindow(app.display, RootWindow(app.display, screen),
                                      0, 0, kLoginWidth, kLoginHeight, 0,
                                      BlackPixel(app.display, screen),
-                                     rgb(kBackground));
+                                     rgb(kSurface));
+    lockWindowSize(app, kLoginWidth, kLoginHeight);
     setWindowTitle(app, "QQ 客户端登录");
 
     XClassHint classHint{};
@@ -1591,7 +1891,7 @@ bool initX11(App &app)
                 && (12 - cornerX) * (12 - cornerX) + (12 - cornerY) * (12 - cornerY) > 144) {
                 continue;
             }
-            icon[2 + y * iconSide + x] = 0xff2aabeeUL;
+            icon[2 + y * iconSide + x] = 0xff000000UL | kPrimary;
         }
     }
     auto strokeCircle = [&](int centerX, int centerY, int radius) {
@@ -1603,7 +1903,7 @@ bool initX11(App &app)
                 if (x >= 0 && x < iconSide && y >= 0 && y < iconSide
                     && distance >= (radius - 2) * (radius - 2)
                     && distance <= (radius + 2) * (radius + 2)) {
-                    icon[2 + y * iconSide + x] = 0xffffffffUL;
+                    icon[2 + y * iconSide + x] = 0xff000000UL | kOnPrimary;
                 }
             }
         }
@@ -1611,8 +1911,8 @@ bool initX11(App &app)
     strokeCircle(23, 26, 10);
     strokeCircle(41, 37, 10);
     for (int i = 0; i < 9; ++i) {
-        icon[2 + (49 + i) * iconSide + (49 + i)] = 0xffffffffUL;
-        icon[2 + (49 + i) * iconSide + (50 + i)] = 0xffffffffUL;
+        icon[2 + (49 + i) * iconSide + (49 + i)] = 0xff000000UL | kOnPrimary;
+        icon[2 + (49 + i) * iconSide + (50 + i)] = 0xff000000UL | kOnPrimary;
     }
     XChangeProperty(app.display, app.window,
                     XInternAtom(app.display, "_NET_WM_ICON", False),
@@ -1648,10 +1948,14 @@ bool initX11(App &app)
         app.emojiBodyFont =
             XftFontOpenName(app.display, screen, "Noto Emoji:size=12");
     }
-    XftColorAllocName(app.display, app.visual, app.colormap, "#f5f5f5", &app.textColor);
-    XftColorAllocName(app.display, app.visual, app.colormap, "#aeb9c4", &app.mutedColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#dfe2e8", &app.textColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#c1c7ce", &app.mutedColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#ffffff", &app.buttonColor);
-    XftColorAllocName(app.display, app.visual, app.colormap, "#4dcd5e", &app.successColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#003258", &app.onPrimaryColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#cfe5ff",
+                      &app.onPrimaryContainerColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#6dd58c", &app.successColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#ffb4ab", &app.errorColor);
 
     app.wmDeleteWindow =
         XInternAtom(app.display, "WM_DELETE_WINDOW", False);
@@ -1722,12 +2026,11 @@ int main()
             ? "已同步 " + std::to_string(count) + " 项资料"
             : message + "，" + std::to_string(count) + " 项资料";
         if (!app.chats.empty()) {
-            constexpr int visibleRows = 6;
             if (app.selectedChat < app.chatScroll) {
                 app.chatScroll = app.selectedChat;
-            } else if (app.selectedChat >= app.chatScroll + visibleRows) {
+            } else if (app.selectedChat >= app.chatScroll + kVisibleRows) {
                 app.chatScroll =
-                    std::max(0, app.selectedChat - visibleRows + 1);
+                    std::max(0, app.selectedChat - kVisibleRows + 1);
             }
         }
         app.mainDirty = true;
@@ -2019,8 +2322,10 @@ int main()
                     XSetInputFocus(app.display, app.window, RevertToParent, mouse.time);
                 }
                 if (app.page == Page::Login) {
-                    if (mouse.button == Button1 && mouse.x >= 140 && mouse.x <= 280
-                        && mouse.y >= 458 && mouse.y <= 496) app.api.refresh();
+                    if (mouse.button == Button1
+                        && kRefreshButton.contains(mouse.x, mouse.y)) {
+                        app.api.refresh();
+                    }
                     continue;
                 }
                 if (handlePhotoClick(app, mouse)) {
@@ -2050,19 +2355,16 @@ int main()
                         }
                     }
                 } else if (mouse.x < kSidebarWidth) {
-                    constexpr int rowStart = 128;
-                    constexpr int rowHeight = 82;
-                    constexpr int visibleRows = 6;
                     if (mouse.button == Button4) {
                         app.chatScroll = std::max(0, app.chatScroll - 1);
                     } else if (mouse.button == Button5) {
                         const int maximum = std::max(
-                            0, static_cast<int>(app.chats.size()) - visibleRows);
+                            0, static_cast<int>(app.chats.size()) - kVisibleRows);
                         app.chatScroll = std::min(maximum, app.chatScroll + 1);
                     } else if (mouse.button == Button1) {
-                        const int row = (mouse.y - rowStart) / rowHeight;
+                        const int row = (mouse.y - kChatRowStart) / kChatRowHeight;
                         const int index = app.chatScroll + row;
-                        if (mouse.y >= rowStart && row < visibleRows
+                        if (mouse.y >= kChatRowStart && row < kVisibleRows
                             && static_cast<std::size_t>(index) < app.chats.size()) {
                             selectChat(app, index);
                         } else {

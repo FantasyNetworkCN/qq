@@ -12,9 +12,12 @@
 namespace qq::ui {
 namespace {
 constexpr auto units = PANGO_SCALE;
-constexpr int selectionColor = 0x235271;
-constexpr int inactiveSelectionColor = 0x334653;
-constexpr int accentColor = 0x2aabee;
+constexpr int selectionColor = 0x004a77;
+constexpr int inactiveSelectionColor = 0x2b3948;
+constexpr int menuSelectionColor = 0x394857;
+constexpr int accentColor = 0xa8c7fa;
+constexpr int menuSurfaceColor = 0x252a31;
+constexpr int menuOutlineColor = 0x41474d;
 constexpr auto pasteTimeout = std::chrono::seconds(3);
 constexpr std::array menuLabels{
     "撤销          Ctrl+Z", "重做          Ctrl+Y", "剪切          Ctrl+X",
@@ -27,6 +30,24 @@ void fill(Display *display, Drawable surface, GC gc, unsigned long color,
     if (width <= 0 || height <= 0) return;
     XSetForeground(display, gc, color);
     XFillRectangle(display, surface, gc, x, y, width, height);
+}
+
+void fillRounded(Display *display, Drawable surface, GC gc, unsigned long color,
+                 int x, int y, int width, int height, int radius)
+{
+    radius = std::clamp(radius, 0, std::min(width, height) / 2);
+    fill(display, surface, gc, color, x + radius, y, width - radius * 2, height);
+    fill(display, surface, gc, color, x, y + radius, width, height - radius * 2);
+    if (radius <= 0) return;
+    XSetForeground(display, gc, color);
+    XFillArc(display, surface, gc, x, y,
+             radius * 2, radius * 2, 90 * 64, 90 * 64);
+    XFillArc(display, surface, gc, x + width - radius * 2, y,
+             radius * 2, radius * 2, 0, 90 * 64);
+    XFillArc(display, surface, gc, x + width - radius * 2, y + height - radius * 2,
+             radius * 2, radius * 2, 270 * 64, 90 * 64);
+    XFillArc(display, surface, gc, x, y + height - radius * 2,
+             radius * 2, radius * 2, 180 * 64, 90 * 64);
 }
 
 std::string fromLatin1(std::string_view text)
@@ -199,7 +220,7 @@ int X11Composer::preferredHeight(int width)
     pango_layout_set_width(layout_, std::max(1, width - 2 * horizontalPadding) * units);
     int height = 0;
     pango_layout_get_pixel_size(layout_, nullptr, &height);
-    return std::clamp(height + 2 * verticalPadding, 42, maxHeight);
+    return std::clamp(height + 2 * verticalPadding, 52, maxHeight);
 }
 
 PangoRectangle X11Composer::caretPosition() const
@@ -298,19 +319,20 @@ void X11Composer::draw(ComposerBox bounds, Drawable surface, XftDraw *draw, GC g
     XSetClipMask(display_, gc, None);
 
     if (!menuOpen_) return;
-    fill(display_, surface, gc, 0x0b1117, menu_.x - 1, menu_.y - 1,
-         menu_.width + 2, menu_.height + 2);
-    fill(display_, surface, gc, 0x242f3d, menu_.x, menu_.y, menu_.width, menu_.height);
+    fillRounded(display_, surface, gc, menuOutlineColor,
+                menu_.x - 1, menu_.y - 1, menu_.width + 2, menu_.height + 2, 15);
+    fillRounded(display_, surface, gc, menuSurfaceColor,
+                menu_.x, menu_.y, menu_.width, menu_.height, 14);
     for (int i = 0; i < actionCount; ++i) {
         const bool enabled = actionEnabled(static_cast<Action>(i));
         const int rowY = menu_.y + menuPadding + i * menuRow;
         if (enabled && i == menuSelected_) {
-            fill(display_, surface, gc, selectionColor, menu_.x + 4, rowY,
-                 menu_.width - 8, menuRow);
+            fillRounded(display_, surface, gc, menuSelectionColor,
+                        menu_.x + 5, rowY, menu_.width - 10, menuRow - 2, 9);
         }
         pango_layout_set_text(menuLayout_, menuLabels[i], -1);
         pango_xft_render_layout(draw, enabled ? &text : &muted, menuLayout_,
-                                 (menu_.x + 12) * units, (rowY + 5) * units);
+                                 (menu_.x + 14) * units, (rowY + 7) * units);
     }
 }
 

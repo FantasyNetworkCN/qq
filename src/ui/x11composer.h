@@ -43,12 +43,12 @@ public:
 
 private:
     enum class Action { Undo, Redo, Cut, Copy, Paste, SelectAll };
-    static constexpr int horizontalPadding = 18;
-    static constexpr int verticalPadding = 9;
-    static constexpr int maxHeight = 104;
-    static constexpr int menuWidth = 174;
-    static constexpr int menuRow = 28;
-    static constexpr int menuPadding = 5;
+    static constexpr int horizontalPadding = 20;
+    static constexpr int verticalPadding = 11;
+    static constexpr int maxHeight = 112;
+    static constexpr int menuWidth = 210;
+    static constexpr int menuRow = 32;
+    static constexpr int menuPadding = 6;
     static constexpr int actionCount = 6;
     static constexpr int menuHeight = actionCount * menuRow + menuPadding * 2;
     static constexpr std::size_t maxPaste = Composer::maxBytes * 4;
