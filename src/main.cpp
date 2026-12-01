@@ -317,7 +317,7 @@ int composerBottom(const App &app)
 
 int composerWidth(const App &app)
 {
-    return std::max(160, app.windowWidth - composerLeft(app) - 144);
+    return std::max(160, app.windowWidth - composerLeft(app) - kSendSide - 48);
 }
 
 qq::ui::ComposerBox sendButton(const App &app)
@@ -326,11 +326,11 @@ qq::ui::ComposerBox sendButton(const App &app)
             app.windowHeight - 24 - kSendSide, kSendSide, kSendSide};
 }
 
-qq::ui::ComposerBox attachButton(const App &app)
+qq::ui::ComposerBox attachButton(App &app)
 {
-    const auto send = sendButton(app);
-    return {send.x - kAttachSide - 12, send.y + (kSendSide - kAttachSide) / 2,
-            kAttachSide, kAttachSide};
+    const int height = app.composer.preferredHeight(composerWidth(app));
+    return {composerLeft(app), composerBottom(app) - height,
+            kAttachSide, height};
 }
 
 int messageMaximumWidth(const App &app)
@@ -920,22 +920,22 @@ void drawSendIcon(App &app, int centerX, int centerY, unsigned long color)
     XFillPolygon(app.display, app.canvas, app.gc, plane, 4, Nonconvex, CoordModeOrigin);
 }
 
-void drawImageIcon(App &app, int centerX, int centerY, unsigned long color)
+void drawPaperclipIcon(App &app, int centerX, int centerY, unsigned long color)
 {
     XSetForeground(app.display, app.gc, color);
     XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
-    XDrawRectangle(app.display, app.canvas, app.gc,
-                   centerX - 9, centerY - 8, 18, 16);
-    XFillArc(app.display, app.canvas, app.gc,
-             centerX + 1, centerY - 5, 5, 5, 0, 360 * 64);
-    XPoint mountain[] = {
-        {static_cast<short>(centerX - 7), static_cast<short>(centerY + 6)},
-        {static_cast<short>(centerX - 1), static_cast<short>(centerY - 1)},
-        {static_cast<short>(centerX + 4), static_cast<short>(centerY + 4)},
-        {static_cast<short>(centerX + 7), static_cast<short>(centerY + 1)},
-        {static_cast<short>(centerX + 9), static_cast<short>(centerY + 6)},
+    XPoint clip[] = {
+        {static_cast<short>(centerX - 8), static_cast<short>(centerY - 1)},
+        {static_cast<short>(centerX + 1), static_cast<short>(centerY - 10)},
+        {static_cast<short>(centerX + 8), static_cast<short>(centerY - 3)},
+        {static_cast<short>(centerX - 2), static_cast<short>(centerY + 7)},
+        {static_cast<short>(centerX - 6), static_cast<short>(centerY + 3)},
+        {static_cast<short>(centerX + 2), static_cast<short>(centerY - 5)},
+        {static_cast<short>(centerX + 4), static_cast<short>(centerY - 3)},
+        {static_cast<short>(centerX - 2), static_cast<short>(centerY + 3)},
     };
-    XDrawLines(app.display, app.canvas, app.gc, mountain, 5, CoordModeOrigin);
+    XDrawLines(app.display, app.canvas, app.gc, clip, std::size(clip),
+               CoordModeOrigin);
     XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
 }
 
@@ -1886,11 +1886,8 @@ void renderMain(App &app)
                           22, kPrimary, 1);
     }
     const auto attach = attachButton(app);
-    fillCircle(app, attach.x + attach.width / 2,
-               attach.y + attach.height / 2, attach.width / 2,
-               kSurfaceContainerHigh);
-    drawImageIcon(app, attach.x + attach.width / 2,
-                  attach.y + attach.height / 2, kPrimary);
+    drawPaperclipIcon(app, attach.x + attach.width / 2,
+                      box.y + box.height / 2, kOnSurfaceVariant);
     const auto send = sendButton(app);
     const bool canSend = selected
         && app.composer.text().find_first_not_of(" \t\n") != std::string::npos;
@@ -1898,7 +1895,10 @@ void renderMain(App &app)
                send.width / 2, canSend ? kPrimary : kSurfaceContainerHigh);
     drawSendIcon(app, send.x + send.width / 2, send.y + send.height / 2,
                  canSend ? kOnPrimary : kOnSurfaceVariant);
-    app.composer.draw(box, app.canvas, app.textDraw, app.gc, app.textColor, app.mutedColor);
+    const qq::ui::ComposerBox textBox{
+        box.x + kAttachSide, box.y, box.width - kAttachSide, box.height};
+    app.composer.draw(textBox, app.canvas, app.textDraw, app.gc,
+                      app.textColor, app.mutedColor);
     XCopyArea(app.display, app.canvas, app.window, app.gc,
               0, 0, width, height, 0, 0);
     XFlush(app.display);
