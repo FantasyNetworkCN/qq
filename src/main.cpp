@@ -85,6 +85,8 @@ struct App
     XIC inputContext = nullptr;
     XftFont *titleFont = nullptr;
     XftFont *bodyFont = nullptr;
+    XftFont *emojiTitleFont = nullptr;
+    XftFont *emojiBodyFont = nullptr;
     XftColor textColor{};
     XftColor mutedColor{};
     XftColor buttonColor{};
@@ -93,6 +95,7 @@ struct App
     std::vector<uint32_t> qrPixels;
     std::vector<std::unique_ptr<AvatarImage>> avatarStorage;
     std::unordered_map<std::uint64_t, AvatarImage *> avatars;
+    std::unordered_map<int, Pixmap> avatarMasks;
     AvatarImage *selfAvatar = nullptr;
     struct ContactInfo
     {
@@ -140,10 +143,13 @@ void reorderChats(App &app)
                          if (left.pinned != right.pinned) {
                              return left.pinned;
                          }
+                         if (left.lastActivity != right.lastActivity) {
+                             return left.lastActivity > right.lastActivity;
+                         }
                          if (left.pinned && left.pinnedRank != right.pinnedRank) {
                              return left.pinnedRank < right.pinnedRank;
                          }
-                         return left.lastActivity > right.lastActivity;
+                         return false;
                      });
     if (selectedUin != 0) {
         for (std::size_t i = 0; i < app.chats.size(); ++i) {
@@ -161,11 +167,94 @@ unsigned long rgb(unsigned long value)
     return value;
 }
 
+std::uint32_t decodeUtf8(const std::string &text, std::size_t &offset)
+{
+    const auto byte = [&](std::size_t index) {
+        return static_cast<std::uint8_t>(text[index]);
+    };
+    const std::uint8_t first = byte(offset++);
+    if (first < 0x80) return first;
+    int continuation = 0;
+    std::uint32_t value = 0;
+    if ((first & 0xe0) == 0xc0) {
+        continuation = 1;
+        value = first & 0x1f;
+    } else if ((first & 0xf0) == 0xe0) {
+        continuation = 2;
+        value = first & 0x0f;
+    } else if ((first & 0xf8) == 0xf0) {
+        continuation = 3;
+        value = first & 0x07;
+    } else {
+        return 0xfffd;
+    }
+    if (offset + continuation > text.size()) {
+        offset = text.size();
+        return 0xfffd;
+    }
+    for (int i = 0; i < continuation; ++i) {
+        const std::uint8_t next = byte(offset++);
+        if ((next & 0xc0) != 0x80) return 0xfffd;
+        value = (value << 6) | (next & 0x3f);
+    }
+    return value;
+}
+
+bool isEmojiCodePoint(std::uint32_t character)
+{
+    return (character >= 0x1f000 && character <= 0x1faff)
+        || (character >= 0x2600 && character <= 0x27bf)
+        || (character >= 0x2300 && character <= 0x23ff)
+        || (character >= 0x2b00 && character <= 0x2bff)
+        || character == 0x00a9 || character == 0x00ae
+        || character == 0x203c || character == 0x2049
+        || character == 0x2122 || character == 0x2139
+        || character == 0x2640 || character == 0x2642
+        || character == 0x200d || character == 0x20e3
+        || character == 0xfe0f;
+}
+
 void drawText(App &app, XftFont *font, XftColor &color, int x, int y, const std::string &text)
 {
-    XftDrawStringUtf8(app.textDraw, &color, font, x, y,
-                      reinterpret_cast<const FcChar8 *>(text.c_str()),
-                      static_cast<int>(text.size()));
+    XftFont *emojiFont =
+        font == app.titleFont ? app.emojiTitleFont : app.emojiBodyFont;
+    if (!emojiFont || text.empty()) {
+        XftDrawStringUtf8(app.textDraw, &color, font, x, y,
+                          reinterpret_cast<const FcChar8 *>(text.c_str()),
+                          static_cast<int>(text.size()));
+        return;
+    }
+
+    std::size_t offset = 0;
+    std::size_t runStart = 0;
+    bool runEmoji = false;
+    bool first = true;
+    const auto flush = [&](std::size_t end) {
+        if (end <= runStart) return;
+        XftFont *runFont = runEmoji ? emojiFont : font;
+        const std::string run = text.substr(runStart, end - runStart);
+        XGlyphInfo extents{};
+        XftTextExtentsUtf8(app.display, runFont,
+                           reinterpret_cast<const FcChar8 *>(run.c_str()),
+                           static_cast<int>(run.size()), &extents);
+        XftDrawStringUtf8(app.textDraw, &color, runFont, x, y,
+                          reinterpret_cast<const FcChar8 *>(run.c_str()),
+                          static_cast<int>(run.size()));
+        x += extents.xOff;
+    };
+    while (offset < text.size()) {
+        const std::size_t characterStart = offset;
+        const bool emoji = isEmojiCodePoint(decodeUtf8(text, offset));
+        if (first) {
+            runEmoji = emoji;
+            first = false;
+        } else if (emoji != runEmoji) {
+            flush(characterStart);
+            runStart = characterStart;
+            runEmoji = emoji;
+        }
+    }
+    flush(text.size());
 }
 
 void drawCenteredText(App &app, XftFont *font, XftColor &color, int y, const std::string &text)
@@ -249,7 +338,7 @@ XImage *makeScaledQr(App &app, const std::vector<std::uint8_t> &encoded)
 }
 
 AvatarImage *makeAvatar(App &app, const std::vector<std::uint8_t> &encoded,
-                        int side = 48)
+                        int side = 104)
 {
     if (encoded.empty()) return nullptr;
     png_image image{};
@@ -300,9 +389,32 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
                 int radius, const std::string &fallback)
 {
     if (avatar && avatar->image) {
+        int side = radius * 2;
+        if (avatar->image->width < side || avatar->image->height < side) {
+            side = std::min(avatar->image->width, avatar->image->height);
+        }
+        const int x = centerX - side / 2;
+        const int y = centerY - side / 2;
+        auto maskEntry = app.avatarMasks.find(side);
+        if (maskEntry == app.avatarMasks.end()) {
+            const Pixmap mask =
+                XCreatePixmap(app.display, app.window, side, side, 1);
+            GC maskGc = XCreateGC(app.display, mask, 0, nullptr);
+            XSetForeground(app.display, maskGc, 0);
+            XFillRectangle(app.display, mask, maskGc, 0, 0, side, side);
+            XSetForeground(app.display, maskGc, 1);
+            XFillArc(app.display, mask, maskGc, 0, 0, side, side, 0, 360 * 64);
+            XFreeGC(app.display, maskGc);
+            maskEntry = app.avatarMasks.emplace(side, mask).first;
+        }
+        const int sourceX = (avatar->image->width - side) / 2;
+        const int sourceY = (avatar->image->height - side) / 2;
+        XSetClipMask(app.display, app.gc, maskEntry->second);
+        XSetClipOrigin(app.display, app.gc, x, y);
         XPutImage(app.display, app.window, app.gc, avatar->image,
-                  0, 0, centerX - radius, centerY - radius,
-                  radius * 2, radius * 2);
+                  sourceX, sourceY, x, y, side, side);
+        XSetClipMask(app.display, app.gc, None);
+        XSetClipOrigin(app.display, app.gc, 0, 0);
         return;
     }
     fillCircle(app, centerX, centerY, radius, kAccent);
@@ -637,6 +749,18 @@ bool initX11(App &app)
     }
     if (!app.bodyFont) {
         app.bodyFont = XftFontOpenName(app.display, screen, "sans:size=11");
+    }
+    app.emojiTitleFont =
+        XftFontOpenName(app.display, screen, "Noto Color Emoji:size=16");
+    if (!app.emojiTitleFont) {
+        app.emojiTitleFont =
+            XftFontOpenName(app.display, screen, "Noto Emoji:size=16");
+    }
+    app.emojiBodyFont =
+        XftFontOpenName(app.display, screen, "Noto Color Emoji:size=12");
+    if (!app.emojiBodyFont) {
+        app.emojiBodyFont =
+            XftFontOpenName(app.display, screen, "Noto Emoji:size=12");
     }
     XftColorAllocName(app.display, app.visual, app.colormap, "#f5f5f5", &app.textColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#aeb9c4", &app.mutedColor);
@@ -975,6 +1099,12 @@ int main()
             avatar->image = nullptr;
         }
     }
+    for (const auto &[side, mask] : app.avatarMasks) {
+        (void)side;
+        XFreePixmap(app.display, mask);
+    }
+    if (app.emojiTitleFont) XftFontClose(app.display, app.emojiTitleFont);
+    if (app.emojiBodyFont) XftFontClose(app.display, app.emojiBodyFont);
     if (app.inputContext) XDestroyIC(app.inputContext);
     if (app.inputMethod) XCloseIM(app.inputMethod);
     XftDrawDestroy(app.textDraw);
