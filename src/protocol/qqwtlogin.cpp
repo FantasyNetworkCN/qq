@@ -901,8 +901,14 @@ LoginResult Session::finishLogin(const PollResult &pollResult)
     if (result.success) {
         applyTickets(state_, tickets);
         if (result.message.empty()) result.message = "登录成功";
-    } else if (result.message.empty()) {
-        result.message = "QQ 登录失败，状态码 " + std::to_string(state);
+    } else {
+        if (state == 235) {
+            result.message = "客户端版本不被服务器接受（235）";
+        } else if (result.message.empty()) {
+            result.message = "QQ 登录失败，状态码 " + std::to_string(state);
+        } else {
+            result.message += "（状态码 " + std::to_string(state) + "）";
+        }
     }
     return result;
 }
