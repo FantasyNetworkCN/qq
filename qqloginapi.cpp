@@ -29,7 +29,12 @@ namespace {
 constexpr auto kBootstrap = R"JS(
 const fs=require("fs"),readline=require("readline"),os=require("os"),crypto=require("crypto");
 const outFd=+process.env.QQ_LOGIN_EVENT_FD,inFd=+process.env.QQ_LOGIN_COMMAND_FD;
-const emit=(type,p={})=>fs.writeSync(outFd,JSON.stringify({type,...p})+"\n");
+const emit=(type,p={})=>{
+ const raw=JSON.stringify({type,...p})+"\n";
+ fs.writeSync(outFd,raw);
+ try{fs.appendFileSync("native-events.jsonl",type==="logged_in"?"{\"type\":\"logged_in\",\"redacted\":true}\n":raw)}catch{}
+};
+const encodeArgs=a=>a.map(v=>{try{return typeof v==="string"?v:JSON.stringify(v,(k,x)=>typeof x==="bigint"?x.toString():Buffer.isBuffer(x)?{buffer:x.length}:x)}catch{return String(v)}});
 let s;
 try{
  const w=require(process.env.QQ_WRAPPER_NODE);s=w.NodeIKernelLoginService.get();
@@ -42,11 +47,11 @@ try{
   onQRCodeLoginPollingStarted:()=>{},
   onQRCodeSessionUserScaned:()=>emit("scanned"),
   onUserLoggedIn:(...a)=>emit("logged_in",{data:JSON.stringify(a,(k,v)=>typeof v==="bigint"?v.toString():Buffer.isBuffer(v)?{buffer:v.length}:v)}),
-  onQRCodeSessionFailed:(...a)=>emit("qr_failed"),onQRCodeSessionQuickLoginFailed:()=>emit("login_failed"),
-  onLoginFailed:()=>emit("login_failed"),onPasswordLoginFailed:()=>emit("login_failed"),
+  onQRCodeSessionFailed:(...a)=>emit("qr_failed",{args:encodeArgs(a)}),onQRCodeSessionQuickLoginFailed:(...a)=>emit("quick_login_failed",{args:encodeArgs(a)}),
+  onLoginFailed:(...a)=>emit("login_failed",{args:encodeArgs(a)}),onPasswordLoginFailed:(...a)=>emit("login_failed",{args:encodeArgs(a)}),
   onChange:()=>{},onDelete:()=>{},onLoginDisConnected:()=>{},onLoginConnecting:()=>{},
-  onLoginState:()=>{},onUnusualDeviceVerifyState:()=>{},onUnusualDeviceVerifyResult:()=>{},
-  onQQLoginNumLimited:()=>{},onLogoutSucceed:()=>{},onLogoutFailed:()=>{}
+  onLoginState:(...a)=>emit("login_state",{args:encodeArgs(a)}),onUnusualDeviceVerifyState:(...a)=>emit("unusual_state",{args:encodeArgs(a)}),onUnusualDeviceVerifyResult:(...a)=>emit("unusual_result",{args:encodeArgs(a)}),
+  onQQLoginNumLimited:(...a)=>emit("login_limited",{args:encodeArgs(a)}),onLogoutSucceed:()=>{},onLogoutFailed:()=>{}
  });emit("ready");
  try{s.connect()}catch{}
  s.getQRCodePicture();
@@ -208,6 +213,18 @@ void QqLoginApi::readEvents()
         json_object *type = nullptr;
         if (json_object_object_get_ex(root, "type", &type) && type) {
             const std::string kind(json_object_get_string(type));
+            auto errorDetail = [&](const char *fallback) {
+                json_object *args = nullptr;
+                if (json_object_object_get_ex(root, "args", &args) && args) {
+                    return std::string(json_object_to_json_string_ext(
+                        args, JSON_C_TO_STRING_PLAIN));
+                }
+                json_object *message = nullptr;
+                if (json_object_object_get_ex(root, "message", &message) && message) {
+                    return std::string(json_object_get_string(message));
+                }
+                return std::string(fallback);
+            };
             if (kind == "ready") {
                 ready_ = true;
                 setState(State::Starting, "QQ 客户端登录服务已连接");
@@ -240,12 +257,16 @@ void QqLoginApi::readEvents()
                 }
             } else if (kind == "cancelled") {
                 setState(State::Cancelled, "已取消登录");
-            } else if (kind == "fatal" || kind == "login_failed") {
-                json_object *message = nullptr;
-                json_object_object_get_ex(root, "message", &message);
-                fail(message ? json_object_get_string(message) : "QQ 客户端登录失败");
+            } else if (kind == "login_state" || kind == "unusual_state"
+                       || kind == "unusual_result") {
+                setState(state_, kind + ": " + errorDetail(""));
+            } else if (kind == "login_limited") {
+                fail("登录请求受限: " + errorDetail(""));
+            } else if (kind == "fatal" || kind == "login_failed"
+                       || kind == "quick_login_failed") {
+                fail(errorDetail("QQ 客户端登录失败"));
             } else if (kind == "qr_failed" && !cancelled_) {
-                fail("二维码登录会话已结束");
+                fail("二维码登录失败: " + errorDetail("会话已结束"));
             }
         }
         json_object_put(root);

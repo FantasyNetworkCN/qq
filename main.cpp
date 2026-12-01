@@ -1,6 +1,7 @@
 #include "qqloginapi.h"
 
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
@@ -151,7 +152,60 @@ bool initX11(App &app)
                                      0, 0, kWidth, kHeight, 0,
                                      BlackPixel(app.display, screen),
                                      rgb(kBackground));
-    XStoreName(app.display, app.window, "QQ 客户端登录");
+    XStoreName(app.display, app.window, "QQ Login");
+    const char *windowTitle = "QQ 客户端登录";
+    XChangeProperty(app.display, app.window,
+                    XInternAtom(app.display, "_NET_WM_NAME", False),
+                    XInternAtom(app.display, "UTF8_STRING", False),
+                    8, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(windowTitle),
+                    static_cast<int>(std::strlen(windowTitle)));
+
+    XClassHint classHint{};
+    classHint.res_name = const_cast<char *>("qq");
+    classHint.res_class = const_cast<char *>("QQ");
+    XSetClassHint(app.display, app.window, &classHint);
+
+    constexpr int iconSide = 64;
+    std::vector<unsigned long> icon(2 + iconSide * iconSide, 0);
+    icon[0] = iconSide;
+    icon[1] = iconSide;
+    for (int y = 4; y < 60; ++y) {
+        for (int x = 4; x < 60; ++x) {
+            const int cornerX = std::min(x - 4, 59 - x);
+            const int cornerY = std::min(y - 4, 59 - y);
+            if (cornerX < 12 && cornerY < 12
+                && (12 - cornerX) * (12 - cornerX) + (12 - cornerY) * (12 - cornerY) > 144) {
+                continue;
+            }
+            icon[2 + y * iconSide + x] = 0xff2aabeeUL;
+        }
+    }
+    auto strokeCircle = [&](int centerX, int centerY, int radius) {
+        for (int y = centerY - radius - 4; y <= centerY + radius + 4; ++y) {
+            for (int x = centerX - radius - 4; x <= centerX + radius + 4; ++x) {
+                const int dx = x - centerX;
+                const int dy = y - centerY;
+                const int distance = dx * dx + dy * dy;
+                if (x >= 0 && x < iconSide && y >= 0 && y < iconSide
+                    && distance >= (radius - 2) * (radius - 2)
+                    && distance <= (radius + 2) * (radius + 2)) {
+                    icon[2 + y * iconSide + x] = 0xffffffffUL;
+                }
+            }
+        }
+    };
+    strokeCircle(23, 26, 10);
+    strokeCircle(41, 37, 10);
+    for (int i = 0; i < 9; ++i) {
+        icon[2 + (49 + i) * iconSide + (49 + i)] = 0xffffffffUL;
+        icon[2 + (49 + i) * iconSide + (50 + i)] = 0xffffffffUL;
+    }
+    XChangeProperty(app.display, app.window,
+                    XInternAtom(app.display, "_NET_WM_ICON", False),
+                    XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<unsigned char *>(icon.data()),
+                    static_cast<int>(icon.size()));
     XSelectInput(app.display, app.window,
                  ExposureMask | ButtonPressMask | KeyPressMask | StructureNotifyMask);
     app.gc = XCreateGC(app.display, app.window, 0, nullptr);
