@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace qq::wtlogin {
@@ -103,6 +104,26 @@ struct ChatContact
     int nameRank = 0;
 };
 
+struct IncomingMessage
+{
+    int type = 0;
+    std::uint64_t chatUin = 0;
+    std::uint64_t fromUin = 0;
+    std::string text;
+    std::string chatName;
+    std::int64_t time = 0;
+    bool outgoing = false;
+};
+
+struct RecentChat
+{
+    std::uint64_t uin = 0;
+    int type = 0;
+    std::string name;
+    std::string lastText;
+    std::int64_t lastActivity = 0;
+};
+
 class Session
 {
 public:
@@ -120,12 +141,25 @@ public:
     std::vector<ChatContact> fetchChatContacts();
     std::vector<std::uint8_t> requestService(
         const std::string &command, const std::vector<std::uint8_t> &payload);
+    std::uint64_t sendTextMessage(std::uint64_t peerUin,
+                                  const std::string &peerUid,
+                                  const std::string &text);
+    std::uint64_t sendGroupTextMessage(std::uint64_t groupUin,
+                                       const std::string &text);
+    bool pollService(int timeoutMs, std::string &command,
+                     std::vector<std::uint8_t> &payload);
+    static IncomingMessage parseMessagePush(
+        const std::vector<std::uint8_t> &payload, std::uint64_t selfUin);
+    static std::vector<RecentChat> parseInfoSyncPush(
+        const std::vector<std::uint8_t> &payload);
 
     const SessionState &state() const;
     SessionState &state();
     const AppInfo &appInfo() const;
 
 private:
+    void queuePush(const std::string &command,
+                   const std::vector<std::uint8_t> &payload);
     std::vector<std::uint8_t> sendWtLogin(
         std::uint16_t command, const std::vector<std::uint8_t> &payload,
         std::uint8_t method = 0x87);
@@ -137,10 +171,15 @@ private:
     SessionState state_;
     TcpSocket socket_;
     int sequence_ = 0;
+    std::vector<std::pair<std::string, std::vector<std::uint8_t>>> pendingServices_;
 };
 
 std::vector<std::uint8_t> buildQrRequest(const AppInfo &appInfo,
                                          const SessionState &state);
+std::vector<std::uint8_t> buildSendTextRequest(
+    std::uint64_t peerUin, const std::string &peerUid,
+    const std::string &text, std::uint64_t clientSequence,
+    std::uint32_t random, bool group = false);
 std::vector<std::uint8_t> buildPollRequest(const AppInfo &appInfo,
                                            const SessionState &state);
 std::vector<std::uint8_t> buildLoginRequest(const AppInfo &appInfo,

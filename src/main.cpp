@@ -6,6 +6,7 @@
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <X11/Xft/Xft.h>
+#include <X11/Xlocale.h>
 #include <png.h>
 
 #include <poll.h>
@@ -13,9 +14,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <clocale>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -55,6 +58,17 @@ struct ChatItem
     std::string uid;
     std::string name;
     AvatarImage *avatar = nullptr;
+    int type = 166;
+    std::string preview;
+    struct Message
+    {
+        bool outgoing = false;
+        std::uint64_t fromUin = 0;
+        std::string text;
+        std::int64_t time = 0;
+    };
+    std::vector<Message> messages;
+    std::int64_t lastActivity = 0;
 };
 
 struct App
@@ -65,6 +79,8 @@ struct App
     Visual *visual = nullptr;
     Colormap colormap{};
     XftDraw *textDraw = nullptr;
+    XIM inputMethod = nullptr;
+    XIC inputContext = nullptr;
     XftFont *titleFont = nullptr;
     XftFont *bodyFont = nullptr;
     XftColor textColor{};
@@ -76,18 +92,57 @@ struct App
     std::vector<std::unique_ptr<AvatarImage>> avatarStorage;
     std::unordered_map<std::uint64_t, AvatarImage *> avatars;
     AvatarImage *selfAvatar = nullptr;
+    struct ContactInfo
+    {
+        std::string uid;
+        std::string name;
+    };
+    std::unordered_map<std::uint64_t, ContactInfo> contacts;
     std::vector<ChatItem> chats;
     int selectedChat = -1;
     int chatScroll = 0;
     bool contactsLoaded = false;
     std::string syncMessage = "正在同步会话…";
+    std::string composer;
     std::string title = "QQ 客户端扫码登录";
     std::string status = "正在加载客户端二维码…";
     std::string accountUin;
+    std::uint64_t selfUin = 0;
     std::string deviceName;
+    Atom wmDeleteWindow = None;
     Page page = Page::Login;
     QqLoginApi api;
 };
+
+std::vector<ChatItem>::iterator findChat(App &app, std::uint64_t uin, int type)
+{
+    return std::find_if(
+        app.chats.begin(), app.chats.end(),
+        [uin, type](const ChatItem &chat) {
+            return chat.uin == uin && chat.type == type;
+        });
+}
+
+void reorderChats(App &app)
+{
+    std::uint64_t selectedUin = 0;
+    if (app.selectedChat >= 0
+        && static_cast<std::size_t>(app.selectedChat) < app.chats.size()) {
+        selectedUin = app.chats[app.selectedChat].uin;
+    }
+    std::stable_sort(app.chats.begin(), app.chats.end(),
+                     [](const ChatItem &left, const ChatItem &right) {
+                         return left.lastActivity > right.lastActivity;
+                     });
+    if (selectedUin != 0) {
+        for (std::size_t i = 0; i < app.chats.size(); ++i) {
+            if (app.chats[i].uin == selectedUin) {
+                app.selectedChat = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+}
 
 unsigned long rgb(unsigned long value)
 {
@@ -321,7 +376,11 @@ void renderMain(App &app)
                      chat.name.size() > 20 ? chat.name.substr(0, 20) + "…"
                                            : chat.name);
             drawText(app, app.bodyFont, app.mutedColor, 92, y + 53,
-                     "QQ号 " + std::to_string(chat.uin));
+                     !chat.preview.empty()
+                         ? chat.preview.substr(
+                               0, std::min<std::size_t>(chat.preview.size(), 28))
+                         : (chat.type == 82 ? "群号 " : "QQ号 ")
+                               + std::to_string(chat.uin));
             XSetForeground(app.display, app.gc, rgb(kDivider));
             XDrawLine(app.display, app.window, app.gc,
                       92, y + rowHeight - 1, kSidebarWidth - 16,
@@ -349,27 +408,58 @@ void renderMain(App &app)
                                                 : app.accountUin));
 
     if (selected) {
-        const int centerX = kSidebarWidth + (kMainWidth - kSidebarWidth) / 2;
-        const int centerY = 280;
-        drawAvatar(app, selected->avatar, centerX, centerY, 52, selected->name);
-        XGlyphInfo extents{};
-        XftTextExtentsUtf8(app.display, app.titleFont,
-                           reinterpret_cast<const FcChar8 *>(selected->name.c_str()),
-                           static_cast<int>(selected->name.size()), &extents);
-        drawText(app, app.titleFont, app.textColor,
-                 centerX - extents.xOff / 2, centerY + 82, selected->name);
-        const std::string account = "QQ号 " + std::to_string(selected->uin);
-        XftTextExtentsUtf8(app.display, app.bodyFont,
-                           reinterpret_cast<const FcChar8 *>(account.c_str()),
-                           static_cast<int>(account.size()), &extents);
-        drawText(app, app.bodyFont, app.mutedColor,
-                 centerX - extents.xOff / 2, centerY + 108, account);
-        const std::string state = "会话已载入，消息记录同步待接入";
-        XftTextExtentsUtf8(app.display, app.bodyFont,
-                           reinterpret_cast<const FcChar8 *>(state.c_str()),
-                           static_cast<int>(state.size()), &extents);
-        drawText(app, app.bodyFont, app.mutedColor,
-                 centerX - extents.xOff / 2, centerY + 138, state);
+        if (selected->messages.empty()) {
+            const int centerX = kSidebarWidth + (kMainWidth - kSidebarWidth) / 2;
+            const int centerY = 280;
+            drawAvatar(app, selected->avatar, centerX, centerY, 52, selected->name);
+            XGlyphInfo extents{};
+            XftTextExtentsUtf8(app.display, app.titleFont,
+                               reinterpret_cast<const FcChar8 *>(selected->name.c_str()),
+                               static_cast<int>(selected->name.size()), &extents);
+            drawText(app, app.titleFont, app.textColor,
+                     centerX - extents.xOff / 2, centerY + 82, selected->name);
+            const std::string account =
+                (selected->type == 82 ? "群号 " : "QQ号 ")
+                + std::to_string(selected->uin);
+            XftTextExtentsUtf8(app.display, app.bodyFont,
+                               reinterpret_cast<const FcChar8 *>(account.c_str()),
+                               static_cast<int>(account.size()), &extents);
+            drawText(app, app.bodyFont, app.mutedColor,
+                     centerX - extents.xOff / 2, centerY + 108, account);
+            drawText(app, app.bodyFont, app.mutedColor,
+                     centerX - 76, centerY + 138, "暂无消息");
+        } else {
+            int y = 112;
+            const std::size_t begin =
+                selected->messages.size() > 5
+                    ? selected->messages.size() - 5 : 0;
+            for (std::size_t index = begin;
+                 index < selected->messages.size(); ++index) {
+                const auto &message = selected->messages[index];
+                const std::string display =
+                    message.text.size() > 48
+                        ? message.text.substr(0, 48) + "…" : message.text;
+                XGlyphInfo extents{};
+                XftTextExtentsUtf8(app.display, app.bodyFont,
+                                   reinterpret_cast<const FcChar8 *>(display.c_str()),
+                                   static_cast<int>(display.size()), &extents);
+                const int width = std::clamp(extents.xOff + 32, 100, 430);
+                const int x = message.outgoing
+                    ? kMainWidth - 32 - width : kSidebarWidth + 32;
+                fillRoundedRect(app, x, y, width, 54, 14,
+                                message.outgoing ? kAccent : kMainPanel);
+                drawText(app, app.bodyFont,
+                         message.outgoing ? app.buttonColor : app.textColor,
+                         x + 16, y + 33, display);
+                if (!message.outgoing && selected->type == 82
+                    && message.fromUin != 0) {
+                    drawText(app, app.bodyFont, app.mutedColor, x + 16, y + 15,
+                             std::to_string(message.fromUin));
+                }
+                y += 64;
+                if (y > kMainHeight - 160) break;
+            }
+        }
     } else {
         const std::string empty = app.contactsLoaded
             ? "暂无聊天会话"
@@ -387,9 +477,13 @@ void renderMain(App &app)
                    kSidebarWidth, kMainHeight - 74,
                    kMainWidth - kSidebarWidth, 1);
     fillRoundedRect(app, kSidebarWidth + 28, kMainHeight - 58,
-                    kMainWidth - kSidebarWidth - 56, 42, 21, kMainPanel);
+                    kMainWidth - kSidebarWidth - 154, 42, 21, kMainPanel);
     drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 48,
-             kMainHeight - 32, "输入消息（等待消息协议同步）");
+             kMainHeight - 32,
+             app.composer.empty() ? "输入消息" : app.composer);
+    fillRoundedRect(app, kMainWidth - 112, kMainHeight - 58, 84, 42, 21, kAccent);
+    drawText(app, app.bodyFont, app.buttonColor, kMainWidth - 92,
+             kMainHeight - 32, "发送");
     XFlush(app.display);
 }
 
@@ -419,6 +513,11 @@ void showMainPage(App &app, const std::string &loginPayload)
     if (loginPayload.rfind(prefix, 0) == 0) {
         const std::size_t end = loginPayload.find('\t', prefix.size());
         app.accountUin = loginPayload.substr(prefix.size(), end - prefix.size());
+        try {
+            app.selfUin = std::stoull(app.accountUin);
+        } catch (const std::exception &) {
+            app.selfUin = 0;
+        }
     }
     constexpr std::string_view devicePrefix = "\tdevice=";
     const std::size_t device = loginPayload.find(devicePrefix);
@@ -427,6 +526,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     }
     app.page = Page::Main;
     app.chats.clear();
+    app.contacts.clear();
     app.selectedChat = -1;
     app.chatScroll = 0;
     app.contactsLoaded = false;
@@ -446,6 +546,8 @@ void showMainPage(App &app, const std::string &loginPayload)
 
 bool initX11(App &app)
 {
+    std::setlocale(LC_ALL, "");
+    XSetLocaleModifiers("");
     app.display = XOpenDisplay(nullptr);
     if (!app.display) {
         return false;
@@ -506,6 +608,14 @@ bool initX11(App &app)
                     static_cast<int>(icon.size()));
     XSelectInput(app.display, app.window,
                  ExposureMask | ButtonPressMask | KeyPressMask | StructureNotifyMask);
+    app.inputMethod = XOpenIM(app.display, nullptr, nullptr, nullptr);
+    if (app.inputMethod) {
+        app.inputContext = XCreateIC(
+            app.inputMethod, XNInputStyle,
+            XIMPreeditNothing | XIMStatusNothing, XNClientWindow,
+            app.window, XNFocusWindow, app.window, nullptr);
+        if (app.inputContext) XSetICFocus(app.inputContext);
+    }
     app.gc = XCreateGC(app.display, app.window, 0, nullptr);
     app.textDraw = XftDrawCreate(app.display, app.window, app.visual, app.colormap);
     app.titleFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=18:weight=bold");
@@ -521,8 +631,9 @@ bool initX11(App &app)
     XftColorAllocName(app.display, app.visual, app.colormap, "#ffffff", &app.buttonColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#4dcd5e", &app.successColor);
 
-    Atom wmDelete = XInternAtom(app.display, "WM_DELETE_WINDOW", False);
-    XSetWMProtocols(app.display, app.window, &wmDelete, 1);
+    app.wmDeleteWindow =
+        XInternAtom(app.display, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(app.display, app.window, &app.wmDeleteWindow, 1);
     XMapWindow(app.display, app.window);
     return true;
 }
@@ -559,8 +670,16 @@ int main()
     };
     app.api.onContact = [&app](std::uint64_t uin, const std::string &name,
                                const std::string &uid) {
-        app.chats.push_back(ChatItem{uin, uid, name, nullptr});
-        if (app.selectedChat < 0) app.selectedChat = 0;
+        app.contacts[uin] = {uid, name};
+        for (auto &chat : app.chats) {
+            if (chat.uin != uin) continue;
+            if (chat.uid.empty()) chat.uid = uid;
+            if (chat.name.empty()
+                || chat.name == (chat.type == 82 ? "群聊 " + std::to_string(uin)
+                                                  : "QQ " + std::to_string(uin))) {
+                chat.name = name;
+            }
+        }
     };
     app.api.onAvatar = [&app](std::uint64_t uin,
                               std::vector<std::uint8_t> encoded) {
@@ -579,9 +698,8 @@ int main()
                                     const std::string &message) {
         app.contactsLoaded = true;
         app.syncMessage = message.empty()
-            ? "已同步 " + std::to_string(count) + " 个会话"
-            : message + "，" + std::to_string(count) + " 个会话";
-        if (app.selectedChat < 0 && !app.chats.empty()) app.selectedChat = 0;
+            ? "已同步 " + std::to_string(count) + " 个联系人"
+            : message + "，" + std::to_string(count) + " 个联系人";
         if (!app.chats.empty()) {
             constexpr int visibleRows = 6;
             if (app.selectedChat < app.chatScroll) {
@@ -591,6 +709,91 @@ int main()
                     std::max(0, app.selectedChat - visibleRows + 1);
             }
         }
+        if (app.page == Page::Main) render(app);
+    };
+    app.api.onMessage = [&app](std::uint64_t chatUin, int type,
+                               std::uint64_t fromUin, std::int64_t time,
+                               const std::string &chatName,
+                               const std::string &text, bool outgoing) {
+        if (chatUin == 0) return;
+        if (time <= 0) time = static_cast<std::int64_t>(std::time(nullptr));
+        auto iterator = findChat(app, chatUin, type);
+        if (iterator == app.chats.end()) {
+            std::string name = chatName;
+            std::string uid;
+            const auto contact = app.contacts.find(chatUin);
+            if (contact != app.contacts.end()) {
+                uid = contact->second.uid;
+                if (name.empty()) name = contact->second.name;
+            }
+            if (name.empty()) {
+                name = (type == 82 ? "群聊 " : "QQ ") + std::to_string(chatUin);
+            }
+            app.chats.push_back(
+                ChatItem{chatUin, uid, name, nullptr, type, "", {}, time});
+            iterator = std::prev(app.chats.end());
+        }
+        if (!chatName.empty()) iterator->name = chatName;
+        iterator->type = type;
+        if (iterator->uid.empty()) {
+            const auto contact = app.contacts.find(chatUin);
+            if (contact != app.contacts.end()) iterator->uid = contact->second.uid;
+        }
+        const bool duplicate = std::any_of(
+            iterator->messages.rbegin(), iterator->messages.rend(),
+            [&](const ChatItem::Message &message) {
+                if (message.outgoing != outgoing || message.text != text) {
+                    return false;
+                }
+                return std::llabs(message.time - time) <= 15;
+            });
+        if (!duplicate) {
+            iterator->messages.push_back({outgoing, fromUin, text, time});
+        }
+        iterator->preview = text;
+        iterator->lastActivity = std::max(iterator->lastActivity, time);
+        if (app.selectedChat < 0) {
+            app.selectedChat =
+                static_cast<int>(std::distance(app.chats.begin(), iterator));
+        }
+        reorderChats(app);
+        if (app.page == Page::Main) render(app);
+    };
+    app.api.onRecent = [&app](std::uint64_t uin, int type,
+                              const std::string &name,
+                              const std::string &lastText,
+                              std::int64_t time) {
+        if (uin == 0) return;
+        auto iterator = findChat(app, uin, type);
+        if (iterator == app.chats.end()) {
+            std::string display = name;
+            std::string uid;
+            const auto contact = app.contacts.find(uin);
+            if (contact != app.contacts.end()) {
+                uid = contact->second.uid;
+                if (display.empty()) display = contact->second.name;
+            }
+            if (display.empty()) {
+                display = (type == 82 ? "群聊 " : "QQ ")
+                    + std::to_string(uin);
+            }
+            app.chats.push_back(
+                ChatItem{uin, uid, display, nullptr, type, "", {}, time});
+            iterator = std::prev(app.chats.end());
+        }
+        if (iterator->uid.empty()) {
+            const auto contact = app.contacts.find(uin);
+            if (contact != app.contacts.end()) iterator->uid = contact->second.uid;
+        }
+        if (!name.empty()) iterator->name = name;
+        iterator->type = type;
+        iterator->lastActivity = std::max(iterator->lastActivity, time);
+        if (!lastText.empty()) iterator->preview = lastText;
+        if (app.selectedChat < 0) {
+            app.selectedChat =
+                static_cast<int>(std::distance(app.chats.begin(), iterator));
+        }
+        reorderChats(app);
         if (app.page == Page::Main) render(app);
     };
     app.api.start();
@@ -640,11 +843,67 @@ int main()
                             render(app);
                         }
                     }
+                } else if (event.xbutton.x >= kMainWidth - 112
+                           && event.xbutton.x <= kMainWidth - 28
+                           && event.xbutton.y >= kMainHeight - 58
+                           && event.xbutton.y <= kMainHeight - 16) {
+                    if (!app.composer.empty() && app.selectedChat >= 0
+                        && static_cast<std::size_t>(app.selectedChat)
+                               < app.chats.size()) {
+                        auto &chat = app.chats[app.selectedChat];
+                        if ((chat.type == 166 && !chat.uid.empty())
+                            || chat.type == 82) {
+                            app.api.sendMessage(chat.uin, chat.uid,
+                                                app.composer, chat.type);
+                            app.composer.clear();
+                        }
+                    }
+                    render(app);
                 }
-            } else if (event.type == KeyPress
-                       && XLookupKeysym(&event.xkey, 0) == XK_Escape) {
-                running = false;
-            } else if (event.type == ClientMessage) {
+            } else if (event.type == KeyPress) {
+                KeySym key = XLookupKeysym(&event.xkey, 0);
+                if (key == XK_Escape) {
+                    running = false;
+                } else if (app.page == Page::Main) {
+                    if (key == XK_Return || key == XK_KP_Enter) {
+                        if (!app.composer.empty() && app.selectedChat >= 0
+                            && static_cast<std::size_t>(app.selectedChat)
+                                   < app.chats.size()) {
+                            auto &chat = app.chats[app.selectedChat];
+                            if ((chat.type == 166 && !chat.uid.empty())
+                                || chat.type == 82) {
+                                app.api.sendMessage(chat.uin, chat.uid,
+                                                    app.composer, chat.type);
+                                app.composer.clear();
+                            }
+                        }
+                        render(app);
+                    } else if (key == XK_BackSpace) {
+                        if (!app.composer.empty()) app.composer.pop_back();
+                        render(app);
+                    } else {
+                        char text[64]{};
+                        KeySym ignored = NoSymbol;
+                        Status status = 0;
+                        const int length = app.inputContext
+                            ? Xutf8LookupString(app.inputContext, &event.xkey,
+                                                text, sizeof(text) - 1,
+                                                &ignored, &status)
+                            : XLookupString(&event.xkey, text,
+                                            sizeof(text) - 1, &ignored,
+                                            nullptr);
+                        if (length > 0 && status != XBufferOverflow) {
+                            app.composer.append(text, static_cast<std::size_t>(length));
+                            render(app);
+                        }
+                    }
+                }
+            } else if (event.type == ClientMessage
+                       && event.xclient.window == app.window
+                       && event.xclient.message_type
+                              == XInternAtom(app.display, "WM_PROTOCOLS", False)
+                       && static_cast<Atom>(event.xclient.data.l[0])
+                              == app.wmDeleteWindow) {
                 running = false;
             }
         }
@@ -661,6 +920,8 @@ int main()
             avatar->image = nullptr;
         }
     }
+    if (app.inputContext) XDestroyIC(app.inputContext);
+    if (app.inputMethod) XCloseIM(app.inputMethod);
     XftDrawDestroy(app.textDraw);
     XFreeGC(app.display, app.gc);
     XDestroyWindow(app.display, app.window);

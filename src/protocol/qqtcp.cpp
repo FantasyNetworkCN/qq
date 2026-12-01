@@ -78,6 +78,17 @@ int TcpSocket::nativeHandle() const
     return fd_;
 }
 
+bool TcpSocket::waitReadable(int timeoutMs)
+{
+    if (fd_ < 0) return false;
+    pollfd descriptor{fd_, POLLIN, 0};
+    int result;
+    do {
+        result = ::poll(&descriptor, 1, timeoutMs);
+    } while (result < 0 && errno == EINTR);
+    return result > 0 && (descriptor.revents & (POLLIN | POLLHUP | POLLERR));
+}
+
 bool TcpSocket::writeAll(const std::vector<std::uint8_t> &data)
 {
     std::size_t offset = 0;

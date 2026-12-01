@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -27,7 +28,8 @@ namespace {
 using Bytes = std::vector<std::uint8_t>;
 using qq::BinaryWriter;
 
-void writeAll(int fd, const std::string &text)
+bool writeAll(int fd, const std::string &text,
+              const std::atomic_bool &stop)
 {
     std::size_t offset = 0;
     while (offset < text.size()) {
@@ -35,10 +37,16 @@ void writeAll(int fd, const std::string &text)
             ::write(fd, text.data() + offset, text.size() - offset);
         if (count < 0) {
             if (errno == EINTR) continue;
-            return;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+            if (stop.load()) return false;
+            pollfd descriptor{fd, POLLOUT, 0};
+            const int ready = ::poll(&descriptor, 1, 100);
+            if (ready < 0 && errno != EINTR) return false;
+            continue;
         }
         offset += static_cast<std::size_t>(count);
     }
+    return true;
 }
 
 Bytes decodeBase64(const std::string &input)
@@ -273,6 +281,7 @@ bool QqLoginApi::start()
     eventReadFd_ = events[0];
     eventWriteFd_ = events[1];
     ::fcntl(eventReadFd_, F_SETFL, ::fcntl(eventReadFd_, F_GETFL, 0) | O_NONBLOCK);
+    ::fcntl(eventWriteFd_, F_SETFL, ::fcntl(eventWriteFd_, F_GETFL, 0) | O_NONBLOCK);
     stopRequested_ = false;
     restartRequested_ = false;
     cancelRequested_ = false;
@@ -292,6 +301,14 @@ void QqLoginApi::cancel()
 {
     cancelRequested_ = true;
     setState(State::Cancelled, "已取消登录");
+}
+
+void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
+                             const std::string &text, int type)
+{
+    if (uin == 0 || text.empty() || (type == 166 && uid.empty())) return;
+    const std::lock_guard lock(outgoingMutex_);
+    outgoing_.push_back({uin, uid, text, type});
 }
 
 void QqLoginApi::shutdown()
@@ -376,6 +393,47 @@ void QqLoginApi::readEvents()
                                    : 0,
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
+        } else if (kind == "message" && fields.size() >= 8) {
+            try {
+                const std::uint64_t chatUin =
+                    std::stoull(std::string(fields[1]));
+                const int type = std::stoi(std::string(fields[2]));
+                const std::uint64_t fromUin =
+                    std::stoull(std::string(fields[3]));
+                const std::int64_t time =
+                    std::stoll(std::string(fields[4]));
+                const bool outgoing = fields[5] == "1";
+                if (onMessage) {
+                    onMessage(chatUin, type, fromUin, time,
+                              std::string(fields[6]), std::string(fields[7]),
+                              outgoing);
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "message_failed" && fields.size() >= 3) {
+            if (onMessage) {
+                onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
+                          166, 0, 0, "", std::string(fields[2]), true);
+            }
+        } else if (kind == "message_send_error" && fields.size() >= 4) {
+            if (onMessage) {
+                onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
+                          static_cast<int>(
+                              std::strtol(std::string(fields[2]).c_str(),
+                                          nullptr, 10)),
+                          0, 0, "",
+                          "发送失败: " + std::string(fields[3]), true);
+            }
+        } else if (kind == "recent" && fields.size() >= 6) {
+            try {
+                const std::uint64_t uin = std::stoull(std::string(fields[1]));
+                const int type = std::stoi(std::string(fields[2]));
+                const std::string name(fields[3]);
+                const std::string lastText(fields[4]);
+                const std::int64_t time = std::stoll(std::string(fields[5]));
+                if (onRecent) onRecent(uin, type, name, lastText, time);
+            } catch (const std::exception &) {
+            }
         } else if (kind == "cancelled") {
             if (onQrCode) onQrCode({}, {});
             setState(State::Cancelled, "已取消登录");
@@ -423,16 +481,7 @@ void QqLoginApi::workerLoop()
                     if (!session_->connect()) {
                         throw std::runtime_error("无法连接 QQ 登录服务器");
                     }
-                    std::string onlineMessage;
-                    if (!session_->registerOnline(onlineMessage)) {
-                        throw std::runtime_error(
-                            onlineMessage.empty() ? "已保存会话无法在线注册"
-                                                  : onlineMessage);
-                    }
-                    saveSession();
-                    emitEvent("logged_in\tuin=" + std::to_string(saved->uin)
-                              + "\tdevice=" + cleanField(saved->deviceName));
-                    syncContacts(saved->uin);
+                    enterOnline(saved->uin);
                     requestNewCode = false;
                     continue;
                 } catch (const std::exception &) {
@@ -469,10 +518,7 @@ void QqLoginApi::workerLoop()
                     if (!result.success) {
                         throw std::runtime_error(result.message);
                     }
-                    saveSession();
-                    emitEvent("logged_in\tuin=" + std::to_string(poll.uin)
-                              + "\tdevice=" + cleanField(session_->state().deviceName));
-                    syncContacts(poll.uin);
+                    enterOnline(poll.uin);
                     requestNewCode = false;
                     break;
                 }
@@ -495,6 +541,20 @@ void QqLoginApi::workerLoop()
             scanReported = false;
         }
     }
+}
+
+void QqLoginApi::enterOnline(std::uint64_t uin)
+{
+    std::string onlineMessage;
+    if (!session_->registerOnline(onlineMessage)) {
+        throw std::runtime_error(
+            onlineMessage.empty() ? "QQ 会话无法在线注册" : onlineMessage);
+    }
+    saveSession();
+    emitEvent("logged_in\tuin=" + std::to_string(uin)
+              + "\tdevice=" + cleanField(session_->state().deviceName));
+    syncContacts(uin);
+    messageLoop();
 }
 
 void QqLoginApi::syncContacts(std::uint64_t uin)
@@ -528,9 +588,89 @@ void QqLoginApi::syncContacts(std::uint64_t uin)
     }
 }
 
+void QqLoginApi::messageLoop()
+{
+    while (!stopRequested_ && !restartRequested_ && !cancelRequested_) {
+        OutgoingMessage outgoing;
+        bool hasOutgoing = false;
+        {
+            const std::lock_guard lock(outgoingMutex_);
+            if (!outgoing_.empty()) {
+                outgoing = std::move(outgoing_.front());
+                outgoing_.pop_front();
+                hasOutgoing = true;
+            }
+        }
+        if (hasOutgoing) {
+            try {
+                if (outgoing.type == 82) {
+                    session_->sendGroupTextMessage(outgoing.uin, outgoing.text);
+                } else {
+                    session_->sendTextMessage(outgoing.uin, outgoing.uid,
+                                              outgoing.text);
+                }
+                emitEvent("message\t" + std::to_string(outgoing.uin)
+                          + "\t" + std::to_string(outgoing.type) + "\t"
+                          + std::to_string(session_->state().uin) + "\t"
+                          + std::to_string(std::time(nullptr))
+                          + "\t1\t\t" + cleanField(outgoing.text));
+            } catch (const std::exception &error) {
+                emitEvent("message_send_error\t"
+                          + std::to_string(outgoing.uin) + "\t"
+                          + std::to_string(outgoing.type) + "\t"
+                          + cleanField(error.what()));
+            }
+        }
+
+        std::string command;
+        Bytes payload;
+        try {
+            if (session_->pollService(400, command, payload)
+                && (command == "trpc.msg.olpush.OlPushService.MsgPush"
+                    || command ==
+                           "trpc.msg.register_proxy.RegisterProxy.InfoSyncPush")) {
+                if (command == "trpc.msg.olpush.OlPushService.MsgPush") {
+                    const auto message =
+                        qq::wtlogin::Session::parseMessagePush(
+                            payload, session_->state().uin);
+                    if (message.chatUin != 0 && !message.text.empty()) {
+                        const std::int64_t messageTime =
+                            message.time > 0
+                                ? message.time
+                                : static_cast<std::int64_t>(std::time(nullptr));
+                        emitEvent(
+                            "message\t" + std::to_string(message.chatUin) + "\t"
+                            + std::to_string(message.type) + "\t"
+                            + std::to_string(message.fromUin) + "\t"
+                            + std::to_string(messageTime) + "\t"
+                            + (message.outgoing ? "1" : "0") + "\t"
+                            + cleanField(message.chatName) + "\t"
+                            + cleanField(message.text));
+                    }
+                } else {
+                    const auto recent =
+                        qq::wtlogin::Session::parseInfoSyncPush(payload);
+                    for (const auto &chat : recent) {
+                        emitEvent(
+                            "recent\t" + std::to_string(chat.uin) + "\t"
+                            + std::to_string(chat.type) + "\t"
+                            + cleanField(chat.name) + "\t"
+                            + cleanField(chat.lastText) + "\t"
+                            + std::to_string(chat.lastActivity));
+                    }
+                }
+            }
+        } catch (const std::exception &error) {
+            emitEvent("service_error\t" + cleanField(error.what()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (!session_->isOpen()) return;
+        }
+    }
+}
+
 void QqLoginApi::emitEvent(const std::string &event)
 {
-    if (eventWriteFd_ >= 0) writeAll(eventWriteFd_, event + "\n");
+    if (eventWriteFd_ >= 0) writeAll(eventWriteFd_, event + "\n", stopRequested_);
 }
 
 void QqLoginApi::emitState(const std::string &message)

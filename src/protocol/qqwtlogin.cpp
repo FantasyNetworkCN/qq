@@ -1031,6 +1031,52 @@ FriendListPage parseFriendListPayload(const Bytes &payload)
     return page;
 }
 
+Bytes buildSendTextPayload(std::uint64_t peerUin, const std::string &peerUid,
+                           const std::string &text, std::uint64_t clientSequence,
+                           std::uint32_t random, bool group)
+{
+    if (peerUin == 0 || text.empty() || (!group && peerUid.empty())) {
+        throw std::invalid_argument("invalid QQ text message payload");
+    }
+    BinaryWriter textMessage;
+    writeProtoString(textMessage, 1, text);
+
+    BinaryWriter element;
+    writeProtoMessage(element, 1, textMessage.data());
+
+    BinaryWriter richText;
+    writeProtoMessage(richText, 2, element.data());
+
+    BinaryWriter body;
+    writeProtoMessage(body, 1, richText.data());
+
+    BinaryWriter routing;
+    if (group) {
+        BinaryWriter groupRoute;
+        writeProtoUInt(groupRoute, 1, peerUin);
+        writeProtoMessage(routing, 2, groupRoute.data());
+    } else {
+        BinaryWriter c2c;
+        writeProtoUInt(c2c, 1, peerUin);
+        writeProtoString(c2c, 2, peerUid);
+        writeProtoMessage(routing, 1, c2c.data());
+    }
+
+    BinaryWriter content;
+    writeProtoUInt(content, 1, 1);
+    writeProtoUInt(content, 2, 0);
+    writeProtoUInt(content, 3, 0);
+    writeProtoUInt(content, 4, 0);
+
+    BinaryWriter request;
+    writeProtoMessage(request, 1, routing.data());
+    writeProtoMessage(request, 2, content.data());
+    writeProtoMessage(request, 3, body.data());
+    writeProtoUInt(request, 4, clientSequence);
+    writeProtoUInt(request, 5, random);
+    return request.take();
+}
+
 Bytes parseServiceFrame(const Bytes &frame)
 {
     BinaryReader reader(frame);
@@ -1150,6 +1196,14 @@ void applyTickets(SessionState &state,
 }
 
 } // namespace
+
+Bytes buildSendTextRequest(std::uint64_t peerUin, const std::string &peerUid,
+                           const std::string &text, std::uint64_t clientSequence,
+                           std::uint32_t random, bool group)
+{
+    return buildSendTextPayload(peerUin, peerUid, text, clientSequence, random,
+                                group);
+}
 
 Session::Session(AppInfo appInfo)
     : appInfo_(std::move(appInfo))
@@ -1362,6 +1416,15 @@ LoginResult Session::finishLogin(const PollResult &pollResult)
     return result;
 }
 
+void Session::queuePush(const std::string &command, const Bytes &payload)
+{
+    if (command == "trpc.msg.olpush.OlPushService.MsgPush"
+        || command ==
+               "trpc.msg.register_proxy.RegisterProxy.InfoSyncPush") {
+        pendingServices_.emplace_back(command, payload);
+    }
+}
+
 bool Session::registerOnline(std::string &message)
 {
     if (!socket_.isOpen() && !connect()) {
@@ -1376,16 +1439,28 @@ bool Session::registerOnline(std::string &message)
     if (!socket_.writeAll(frame)) {
         throw std::runtime_error("failed to register QQ online session");
     }
-    ServiceMessage response;
     constexpr std::string_view target =
         "trpc.msg.register_proxy.RegisterProxy.SsoInfoSync";
+    ServiceMessage response;
+    bool matched = false;
     for (int attempt = 0; attempt < 32; ++attempt) {
         response = parseD2ServiceFrame(receiveServiceFrame(), state_);
-        if (response.sequence == static_cast<std::uint32_t>(sequence_)
-            || response.command == target) {
+        if (response.command == target) {
+            matched = true;
             break;
         }
+        queuePush(response.command, response.payload);
+        if (response.sequence == static_cast<std::uint32_t>(sequence_)) {
+            matched = true;
+            break;
+        }
+        if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+            std::fprintf(stderr, "online push %s seq=%u\n",
+                         response.command.c_str(), response.sequence);
+            debugDump("online-push-payload", response.payload);
+        }
     }
+    if (!matched) throw std::runtime_error("QQ online response timed out");
     debugDump("online-response", response.payload);
     const Bytes registerResponse = ascii(parseProtoString(response.payload, 7));
     message = parseProtoString(registerResponse, 2);
@@ -1412,8 +1487,12 @@ std::vector<ChatContact> Session::fetchChatContacts()
         bool matched = false;
         for (int attempt = 0; attempt < 32; ++attempt) {
             response = parseD2ServiceFrame(receiveServiceFrame(), state_);
-            if (response.sequence == static_cast<std::uint32_t>(sequence_)
-                || response.command == target) {
+            if (response.command == target) {
+                matched = true;
+                break;
+            }
+            queuePush(response.command, response.payload);
+            if (response.sequence == static_cast<std::uint32_t>(sequence_)) {
                 matched = true;
                 break;
             }
@@ -1453,8 +1532,281 @@ Bytes Session::requestService(const std::string &command,
             || response.command == command) {
             return response.payload;
         }
+        queuePush(response.command, response.payload);
     }
     throw std::runtime_error("QQ service response timed out");
+}
+
+std::uint64_t Session::sendTextMessage(std::uint64_t peerUin,
+                                       const std::string &peerUid,
+                                       const std::string &text)
+{
+    if (peerUin == 0 || peerUid.empty() || text.empty()) {
+        throw std::invalid_argument("invalid QQ text message");
+    }
+    const Bytes randomBytes = crypto::randomBytes(4);
+    const std::uint32_t random =
+        (static_cast<std::uint32_t>(randomBytes[0]) << 24)
+        | (static_cast<std::uint32_t>(randomBytes[1]) << 16)
+        | (static_cast<std::uint32_t>(randomBytes[2]) << 8) | randomBytes[3];
+    const std::uint64_t clientSequence =
+        (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
+    const Bytes payload =
+        buildSendTextPayload(peerUin, peerUid, text, clientSequence, random,
+                             false);
+    const Bytes response =
+        requestService("MessageSvc.PbSendMsg", payload);
+    const auto fields = parseProtoFields(response);
+    std::int32_t result = 0;
+    std::string error;
+    std::uint64_t sequence = clientSequence;
+    for (const auto &field : fields) {
+        if (field.number == 1 && field.wire == 0) {
+            result = static_cast<std::int32_t>(field.value);
+        } else if (field.number == 2 && field.wire == 2) {
+            error.assign(field.data.begin(), field.data.end());
+        } else if (field.number == 11 && field.wire == 0) {
+            sequence = field.value;
+        } else if (field.number == 14 && field.wire == 0 && field.value != 0) {
+            sequence = field.value;
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error(error.empty()
+                                     ? "QQ message send failed: "
+                                           + std::to_string(result)
+                                     : error);
+    }
+    return sequence;
+}
+
+std::uint64_t Session::sendGroupTextMessage(std::uint64_t groupUin,
+                                            const std::string &text)
+{
+    if (groupUin == 0 || text.empty()) {
+        throw std::invalid_argument("invalid QQ group text message");
+    }
+    const Bytes randomBytes = crypto::randomBytes(4);
+    const std::uint32_t random =
+        (static_cast<std::uint32_t>(randomBytes[0]) << 24)
+        | (static_cast<std::uint32_t>(randomBytes[1]) << 16)
+        | (static_cast<std::uint32_t>(randomBytes[2]) << 8) | randomBytes[3];
+    const std::uint64_t clientSequence =
+        (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
+    const Bytes payload =
+        buildSendTextPayload(groupUin, "", text, clientSequence, random, true);
+    const Bytes response = requestService("MessageSvc.PbSendMsg", payload);
+    const auto fields = parseProtoFields(response);
+    std::int32_t result = 0;
+    std::string error;
+    std::uint64_t sequence = clientSequence;
+    for (const auto &field : fields) {
+        if (field.number == 1 && field.wire == 0) {
+            result = static_cast<std::int32_t>(field.value);
+        } else if (field.number == 2 && field.wire == 2) {
+            error.assign(field.data.begin(), field.data.end());
+        } else if (field.number == 11 && field.wire == 0) {
+            sequence = field.value;
+        } else if (field.number == 14 && field.wire == 0 && field.value != 0) {
+            sequence = field.value;
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error(error.empty()
+                                     ? "QQ group message send failed: "
+                                           + std::to_string(result)
+                                     : error);
+    }
+    return sequence;
+}
+
+bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload)
+{
+    if (!pendingServices_.empty()) {
+        command = std::move(pendingServices_.front().first);
+        payload = std::move(pendingServices_.front().second);
+        pendingServices_.erase(pendingServices_.begin());
+        return true;
+    }
+    if (!socket_.waitReadable(timeoutMs)) return false;
+    ServiceMessage response =
+        parseD2ServiceFrame(receiveServiceFrame(), state_);
+    command = std::move(response.command);
+    payload = std::move(response.payload);
+    return true;
+}
+
+IncomingMessage Session::parseMessagePush(const Bytes &payload,
+                                          std::uint64_t selfUin)
+{
+    IncomingMessage result;
+    Bytes common;
+    for (const auto &field : parseProtoFields(payload)) {
+        if (field.number == 1 && field.wire == 2) common = field.data;
+    }
+    if (common.empty()) return result;
+
+    Bytes routing;
+    Bytes content;
+    Bytes body;
+    for (const auto &field : parseProtoFields(common)) {
+        if (field.number == 1 && field.wire == 2) routing = field.data;
+        if (field.number == 2 && field.wire == 2) content = field.data;
+        if (field.number == 3 && field.wire == 2) body = field.data;
+    }
+
+    std::uint64_t fromUin = 0;
+    std::uint64_t toUin = 0;
+    std::uint64_t groupUin = 0;
+    std::string groupName;
+    for (const auto &field : parseProtoFields(routing)) {
+        if (field.number == 1 && field.wire == 0) fromUin = field.value;
+        if (field.number == 5 && field.wire == 0) toUin = field.value;
+        if (field.number == 8 && field.wire == 2) {
+            for (const auto &group : parseProtoFields(field.data)) {
+                if (group.number == 1 && group.wire == 0) groupUin = group.value;
+                if (group.number == 7 && group.wire == 2) {
+                    groupName.assign(group.data.begin(), group.data.end());
+                }
+            }
+        }
+    }
+    for (const auto &field : parseProtoFields(content)) {
+        if (field.number == 1 && field.wire == 0) {
+            result.type = static_cast<int>(field.value);
+        } else if (field.number == 6 && field.wire == 0) {
+            result.time = static_cast<std::int64_t>(field.value);
+        }
+    }
+
+    Bytes richText;
+    for (const auto &field : parseProtoFields(body)) {
+        if (field.number == 1 && field.wire == 2) richText = field.data;
+    }
+    if (!richText.empty()) {
+        for (const auto &field : parseProtoFields(richText)) {
+            if (field.number != 2 || field.wire != 2) continue;
+            Bytes textMessage;
+            for (const auto &element : parseProtoFields(field.data)) {
+                if (element.number == 1 && element.wire == 2) {
+                    textMessage = element.data;
+                    break;
+                }
+            }
+            if (textMessage.empty()) continue;
+            for (const auto &text : parseProtoFields(textMessage)) {
+                if (text.number == 1 && text.wire == 2) {
+                    result.text.assign(text.data.begin(), text.data.end());
+                    break;
+                }
+            }
+            if (!result.text.empty()) break;
+        }
+    }
+
+    result.fromUin = fromUin;
+    result.outgoing = result.type == 166 && fromUin == selfUin;
+    if (result.type == 82 && groupUin != 0) {
+        result.chatUin = groupUin;
+        result.chatName = groupName;
+    } else if (result.type == 166) {
+        result.chatUin = fromUin == selfUin ? toUin : fromUin;
+    }
+    return result;
+}
+
+std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
+{
+    std::map<std::pair<int, std::uint64_t>, RecentChat> merged;
+    auto merge = [&](RecentChat chat) {
+        if (chat.uin == 0) return;
+        auto &current = merged[{chat.type, chat.uin}];
+        if (current.uin == 0) current = chat;
+        if (chat.lastActivity >= current.lastActivity) {
+            current.lastActivity = chat.lastActivity;
+            if (!chat.lastText.empty()) current.lastText = chat.lastText;
+        }
+        if (current.name.empty() && !chat.name.empty()) current.name = chat.name;
+    };
+
+    for (const auto &field : parseProtoFields(payload)) {
+        if (field.number == 6 && field.wire == 2) {
+            RecentChat chat;
+            chat.type = 82;
+            for (const auto &entry : parseProtoFields(field.data)) {
+                if (entry.number == 1 && entry.wire == 0) chat.uin = entry.value;
+                if (entry.number == 5 && entry.wire == 0) {
+                    chat.lastActivity = static_cast<std::int64_t>(entry.value);
+                }
+                if (entry.number == 8 && entry.wire == 0) {
+                    chat.lastActivity = static_cast<std::int64_t>(entry.value);
+                }
+                if (entry.number == 9 && entry.wire == 2) {
+                    chat.name.assign(entry.data.begin(), entry.data.end());
+                }
+            }
+            merge(std::move(chat));
+        } else if (field.number == 7 && field.wire == 2) {
+            for (const auto &notification : parseProtoFields(field.data)) {
+                if (notification.number != 3 || notification.wire != 2) continue;
+                RecentChat chat;
+                chat.type = 82;
+                for (const auto &entry : parseProtoFields(notification.data)) {
+                    if (entry.number == 3 && entry.wire == 0) chat.uin = entry.value;
+                    if (entry.number == 8 && entry.wire == 0) {
+                        chat.lastActivity = static_cast<std::int64_t>(entry.value);
+                    }
+                    if (entry.number == 6 && entry.wire == 2) {
+                        BinaryWriter wrapper;
+                        writeProtoMessage(wrapper, 1, entry.data);
+                        const IncomingMessage message =
+                            parseMessagePush(wrapper.data(), 0);
+                        if (!message.text.empty()) chat.lastText = message.text;
+                        if (!message.chatName.empty()) chat.name = message.chatName;
+                        if (message.time > chat.lastActivity) {
+                            chat.lastActivity = message.time;
+                        }
+                    }
+                }
+                merge(std::move(chat));
+            }
+        } else if (field.number == 8 && field.wire == 2) {
+            for (const auto &notification : parseProtoFields(field.data)) {
+                if (notification.number != 4 || notification.wire != 2) continue;
+                RecentChat chat;
+                chat.type = 166;
+                for (const auto &entry : parseProtoFields(notification.data)) {
+                    if (entry.number == 1 && entry.wire == 0) chat.uin = entry.value;
+                    if (entry.number == 5 && entry.wire == 0) {
+                        chat.lastActivity = static_cast<std::int64_t>(entry.value);
+                    }
+                    if (entry.number == 8 && entry.wire == 2) {
+                        BinaryWriter wrapper;
+                        writeProtoMessage(wrapper, 1, entry.data);
+                        const IncomingMessage message =
+                            parseMessagePush(wrapper.data(), 0);
+                        if (!message.text.empty()) chat.lastText = message.text;
+                        if (message.time > chat.lastActivity) {
+                            chat.lastActivity = message.time;
+                        }
+                    }
+                }
+                merge(std::move(chat));
+            }
+        }
+    }
+
+    std::vector<RecentChat> result;
+    result.reserve(merged.size());
+    for (auto &[key, chat] : merged) {
+        (void)key;
+        if (chat.uin != 0) result.push_back(std::move(chat));
+    }
+    std::stable_sort(result.begin(), result.end(),
+                     [](const RecentChat &left, const RecentChat &right) {
+                         return left.lastActivity > right.lastActivity;
+                     });
+    return result;
 }
 
 LoginResult parseLoginResponse(const Bytes &plain, SessionState &session)

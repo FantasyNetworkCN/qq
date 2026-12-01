@@ -57,6 +57,139 @@ Bytes writeTlvs(const TlvMap &tlvs)
     return writer.take();
 }
 
+void writeVarint(qq::BinaryWriter &writer, std::uint64_t value)
+{
+    while (value >= 0x80) {
+        writer.writeU8(static_cast<std::uint8_t>(value | 0x80));
+        value >>= 7;
+    }
+    writer.writeU8(static_cast<std::uint8_t>(value));
+}
+
+void writeProtoUInt(qq::BinaryWriter &writer, int field, std::uint64_t value)
+{
+    writeVarint(writer, static_cast<std::uint64_t>(field << 3));
+    writeVarint(writer, value);
+}
+
+void writeProtoString(qq::BinaryWriter &writer, int field,
+                      const std::string &value)
+{
+    writeVarint(writer, static_cast<std::uint64_t>((field << 3) | 2));
+    writeVarint(writer, value.size());
+    writer.writeString(value);
+}
+
+void writeProtoMessage(qq::BinaryWriter &writer, int field, const Bytes &value)
+{
+    writeVarint(writer, static_cast<std::uint64_t>((field << 3) | 2));
+    writeVarint(writer, value.size());
+    writer.writeBytes(value);
+}
+
+struct TestProtoField
+{
+    int number = 0;
+    int wire = 0;
+    std::uint64_t value = 0;
+    Bytes data;
+};
+
+std::vector<TestProtoField> parseProto(const Bytes &data)
+{
+    std::vector<TestProtoField> result;
+    std::size_t offset = 0;
+    auto readVarint = [&]() {
+        std::uint64_t value = 0;
+        unsigned shift = 0;
+        while (offset < data.size() && shift < 64) {
+            const std::uint8_t byte = data[offset++];
+            value |= static_cast<std::uint64_t>(byte & 0x7f) << shift;
+            if ((byte & 0x80) == 0) return value;
+            shift += 7;
+        }
+        throw std::runtime_error("truncated test protobuf");
+    };
+    while (offset < data.size()) {
+        const std::uint64_t key = readVarint();
+        TestProtoField field;
+        field.number = static_cast<int>(key >> 3);
+        field.wire = static_cast<int>(key & 7);
+        if (field.wire == 0) {
+            field.value = readVarint();
+        } else if (field.wire == 2) {
+            const std::uint64_t length = readVarint();
+            require(length <= data.size() - offset,
+                    "invalid test protobuf length");
+            field.data.assign(data.begin() + offset,
+                              data.begin() + offset + length);
+            offset += static_cast<std::size_t>(length);
+        } else {
+            throw std::runtime_error(
+                "unsupported test protobuf wire type " +
+                std::to_string(field.wire) + " for field " +
+                std::to_string(field.number));
+        }
+        result.push_back(std::move(field));
+    }
+    return result;
+}
+
+const TestProtoField &protoField(const std::vector<TestProtoField> &fields,
+                                 int number, int wire)
+{
+    const auto iterator = std::find_if(
+        fields.begin(), fields.end(), [number, wire](const TestProtoField &field) {
+            return field.number == number && field.wire == wire;
+        });
+    if (iterator == fields.end()) {
+        throw std::runtime_error("missing test protobuf field");
+    }
+    return *iterator;
+}
+
+Bytes messageCommon(std::uint64_t fromUin, std::uint64_t toUin,
+                    std::uint64_t groupUin, int type,
+                    const std::string &text, std::uint64_t time)
+{
+    qq::BinaryWriter routing;
+    writeProtoUInt(routing, 1, fromUin);
+    if (groupUin != 0) {
+        qq::BinaryWriter group;
+        writeProtoUInt(group, 1, groupUin);
+        writeProtoString(group, 7, "protocol group");
+        writeProtoMessage(routing, 8, group.data());
+    } else {
+        writeProtoUInt(routing, 5, toUin);
+    }
+
+    qq::BinaryWriter content;
+    writeProtoUInt(content, 1, static_cast<std::uint64_t>(type));
+    writeProtoUInt(content, 6, time);
+
+    qq::BinaryWriter textMessage;
+    writeProtoString(textMessage, 1, text);
+    qq::BinaryWriter element;
+    writeProtoMessage(element, 1, textMessage.data());
+    qq::BinaryWriter richText;
+    writeProtoMessage(richText, 2, element.data());
+    qq::BinaryWriter body;
+    writeProtoMessage(body, 1, richText.data());
+
+    qq::BinaryWriter common;
+    writeProtoMessage(common, 1, routing.data());
+    writeProtoMessage(common, 2, content.data());
+    writeProtoMessage(common, 3, body.data());
+    return common.take();
+}
+
+Bytes messagePush(const Bytes &common)
+{
+    qq::BinaryWriter push;
+    writeProtoMessage(push, 1, common);
+    return push.take();
+}
+
 Bytes decryptRequest(const Bytes &request, const qq::wtlogin::SessionState &state,
                      std::uint16_t command)
 {
@@ -371,6 +504,130 @@ void testServiceRequest()
     }
 }
 
+void testSendMessagePayload()
+{
+    const auto direct = qq::wtlogin::buildSendTextRequest(
+        123456789, "u_peer", "hello QQ", 9876543210ULL, 0x12345678U);
+    const auto directFields = parseProto(direct);
+    const auto &directRouting = protoField(directFields, 1, 2);
+    const auto directRoutingFields = parseProto(directRouting.data);
+    const auto &c2c = protoField(directRoutingFields, 1, 2);
+    const auto c2cFields = parseProto(c2c.data);
+    require(protoField(c2cFields, 1, 0).value == 123456789,
+            "direct message peer UIN mismatch");
+    require(protoField(c2cFields, 2, 2).data
+                == Bytes({'u', '_', 'p', 'e', 'e', 'r'}),
+            "direct message peer UID mismatch");
+    require(protoField(directFields, 4, 0).value == 9876543210ULL,
+            "direct message client sequence mismatch");
+    require(protoField(directFields, 5, 0).value == 0x12345678U,
+            "direct message random mismatch");
+
+    const auto &body = protoField(directFields, 3, 2);
+    const auto bodyFields = parseProto(body.data);
+    const auto &richText = protoField(bodyFields, 1, 2);
+    const auto richTextFields = parseProto(richText.data);
+    const auto &element = protoField(richTextFields, 2, 2);
+    const auto elementFields = parseProto(element.data);
+    const auto &textMessage = protoField(elementFields, 1, 2);
+    const auto textMessageFields = parseProto(textMessage.data);
+    require(protoField(textMessageFields, 1, 2).data
+                == Bytes({'h', 'e', 'l', 'l', 'o', ' ', 'Q', 'Q'}),
+            "direct message text mismatch");
+
+    const auto group = qq::wtlogin::buildSendTextRequest(
+        987654321, "", "group text", 111, 222, true);
+    const auto groupFields = parseProto(group);
+    const auto &groupRouting = protoField(groupFields, 1, 2);
+    const auto groupRoutingFields = parseProto(groupRouting.data);
+    const auto &groupRoute = protoField(groupRoutingFields, 2, 2);
+    const auto groupRouteFields = parseProto(groupRoute.data);
+    require(protoField(groupRouteFields, 1, 0).value == 987654321,
+            "group message UIN mismatch");
+    requireThrows(
+        [] {
+            qq::wtlogin::buildSendTextRequest(0, "u_peer", "x", 1, 2);
+        },
+        "empty direct message peer was accepted");
+}
+
+void testMessagePushParsing()
+{
+    constexpr std::uint64_t selfUin = 1178878128;
+    constexpr std::uint64_t friendUin = 876115377;
+    constexpr std::uint64_t groupUin = 710443830;
+    constexpr std::uint64_t time = 1796114200;
+
+    const auto incoming = qq::wtlogin::Session::parseMessagePush(
+        messagePush(messageCommon(friendUin, selfUin, 0, 166,
+                                  "incoming text", time)),
+        selfUin);
+    require(incoming.type == 166 && incoming.chatUin == friendUin
+                && incoming.fromUin == friendUin && incoming.time == time
+                && incoming.text == "incoming text" && !incoming.outgoing,
+            "incoming direct message push was parsed incorrectly");
+
+    const auto outgoing = qq::wtlogin::Session::parseMessagePush(
+        messagePush(messageCommon(selfUin, friendUin, 0, 166,
+                                  "outgoing text", time)),
+        selfUin);
+    require(outgoing.chatUin == friendUin && outgoing.outgoing,
+            "outgoing direct message push was parsed incorrectly");
+
+    const auto group = qq::wtlogin::Session::parseMessagePush(
+        messagePush(messageCommon(friendUin, 0, groupUin, 82,
+                                  "group text", time)),
+        selfUin);
+    require(group.type == 82 && group.chatUin == groupUin
+                && group.chatName == "protocol group"
+                && group.text == "group text" && !group.outgoing,
+            "group message push was parsed incorrectly");
+}
+
+void testInfoSyncParsing()
+{
+    qq::BinaryWriter groupNode;
+    writeProtoUInt(groupNode, 1, 710443830);
+    writeProtoUInt(groupNode, 5, 300);
+    writeProtoString(groupNode, 9, "recent group");
+
+    const Bytes groupCommon = messageCommon(
+        403845268, 0, 710443830, 82, "group last", 320);
+    qq::BinaryWriter groupNotification;
+    writeProtoUInt(groupNotification, 3, 710443830);
+    writeProtoUInt(groupNotification, 8, 320);
+    writeProtoMessage(groupNotification, 6, groupCommon);
+    qq::BinaryWriter groupNotifications;
+    writeProtoMessage(groupNotifications, 3, groupNotification.data());
+
+    const Bytes friendCommon = messageCommon(
+        876115377, 1178878128, 0, 166, "friend last", 280);
+    qq::BinaryWriter friendNotification;
+    writeProtoUInt(friendNotification, 1, 876115377);
+    writeProtoUInt(friendNotification, 5, 280);
+    writeProtoMessage(friendNotification, 8, friendCommon);
+    qq::BinaryWriter friendNotifications;
+    writeProtoMessage(friendNotifications, 4, friendNotification.data());
+
+    qq::BinaryWriter push;
+    writeProtoMessage(push, 6, groupNode.data());
+    writeProtoMessage(push, 7, groupNotifications.data());
+    writeProtoMessage(push, 8, friendNotifications.data());
+
+    const auto recent =
+        qq::wtlogin::Session::parseInfoSyncPush(push.take());
+    require(recent.size() == 2, "recent chat merge count mismatch");
+    require(recent[0].type == 82 && recent[0].uin == 710443830
+                && recent[0].lastActivity == 320
+                && recent[0].name == "recent group"
+                && recent[0].lastText == "group last",
+            "recent group data mismatch");
+    require(recent[1].type == 166 && recent[1].uin == 876115377
+                && recent[1].lastActivity == 280
+                && recent[1].lastText == "friend last",
+            "recent direct chat data mismatch");
+}
+
 void testSecuritySignature()
 {
     const std::string machineId(32, '1');
@@ -547,6 +804,9 @@ int main(int argc, char **argv)
         testWtLoginShape();
         testLoginRequest();
         testServiceRequest();
+        testSendMessagePayload();
+        testMessagePushParsing();
+        testInfoSyncParsing();
         testCode2dResponse();
         testLoginResponse();
         testQrPng();

@@ -20,6 +20,7 @@ public:
     void close();
     bool isOpen() const;
     int nativeHandle() const;
+    bool waitReadable(int timeoutMs);
     bool writeAll(const std::vector<std::uint8_t> &data);
     bool readExact(std::vector<std::uint8_t> &data, std::size_t size);
 

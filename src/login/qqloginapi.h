@@ -2,8 +2,10 @@
 
 #include <cstdint>
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,6 +36,12 @@ public:
         std::function<void(std::uint64_t, std::vector<std::uint8_t>)>;
     using ContactsDoneCallback =
         std::function<void(std::size_t, const std::string &)>;
+    using MessageCallback = std::function<void(
+        std::uint64_t, int, std::uint64_t, std::int64_t,
+        const std::string &, const std::string &, bool)>;
+    using RecentCallback = std::function<void(
+        std::uint64_t, int, const std::string &, const std::string &,
+        std::int64_t)>;
 
     QqLoginApi();
     ~QqLoginApi();
@@ -41,6 +49,8 @@ public:
     bool start();
     void refresh();
     void cancel();
+    void sendMessage(std::uint64_t uin, const std::string &uid,
+                     const std::string &text, int type = 166);
     void shutdown();
     void readEvents();
     int eventFd() const;
@@ -51,13 +61,17 @@ public:
     ContactCallback onContact;
     AvatarCallback onAvatar;
     ContactsDoneCallback onContactsDone;
+    MessageCallback onMessage;
+    RecentCallback onRecent;
 
 private:
     void workerLoop();
     void emitEvent(const std::string &event);
     void emitState(const std::string &message);
     void emitFatal(const std::string &message);
+    void enterOnline(std::uint64_t uin);
     void syncContacts(std::uint64_t uin);
+    void messageLoop();
     void saveSession();
     void setState(State state, const std::string &message);
     void fail(const std::string &message);
@@ -71,4 +85,13 @@ private:
     std::atomic_bool restartRequested_{false};
     std::atomic_bool cancelRequested_{false};
     std::unique_ptr<qq::wtlogin::Session> session_;
+    struct OutgoingMessage
+    {
+        std::uint64_t uin = 0;
+        std::string uid;
+        std::string text;
+        int type = 166;
+    };
+    std::mutex outgoingMutex_;
+    std::deque<OutgoingMessage> outgoing_;
 };
