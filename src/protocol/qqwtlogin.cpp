@@ -14,6 +14,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <poll.h>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -1652,6 +1653,259 @@ Bytes buildSendTextPayload(std::uint64_t peerUin, const std::string &peerUid,
     return request.take();
 }
 
+Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
+                       const std::string &path, const Bytes &body)
+{
+    qq::TcpSocket socket;
+    if (!socket.connect(host, port, 15000)) return {};
+    const std::string request =
+        "POST " + path + " HTTP/1.1\r\n"
+        "Host: " + host + ":" + std::to_string(port) + "\r\n"
+        "User-Agent: Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.2)\r\n"
+        "Accept: */*\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "Connection: close\r\n\r\n";
+    Bytes payload(request.begin(), request.end());
+    payload.insert(payload.end(), body.begin(), body.end());
+    if (!socket.writeAll(payload)) return {};
+    Bytes response;
+    for (;;) {
+        pollfd descriptor{socket.nativeHandle(), POLLIN, 0};
+        if (::poll(&descriptor, 1, 15000) <= 0) break;
+        std::array<std::uint8_t, 16384> buffer{};
+        const ssize_t count = ::read(socket.nativeHandle(), buffer.data(),
+                                     buffer.size());
+        if (count <= 0) break;
+        response.insert(response.end(), buffer.begin(), buffer.begin() + count);
+        if (response.size() > 16 * 1024 * 1024) break;
+    }
+    const std::string marker = "\r\n\r\n";
+    const auto headerEnd = std::search(
+        response.begin(), response.end(), marker.begin(), marker.end());
+    if (headerEnd == response.end()) return {};
+    std::string headers(response.begin(), headerEnd);
+    std::transform(headers.begin(), headers.end(), headers.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
+    if (headers.find(" 200 ") == std::string::npos) return {};
+    const std::size_t bodyOffset =
+        static_cast<std::size_t>(headerEnd - response.begin()) + marker.size();
+    Bytes result(response.begin() + bodyOffset, response.end());
+    if (headers.find("transfer-encoding: chunked") != std::string::npos) {
+        result = decodeChunkedBody(result);
+    }
+    return result;
+}
+
+struct HighwayEndpoint
+{
+    std::string host;
+    std::uint16_t port = 0;
+    Bytes ticket;
+};
+
+HighwayEndpoint fetchHighwayEndpoint(Session &session)
+{
+    BinaryWriter body;
+    writeProtoUInt(body, 1, 0);
+    writeProtoUInt(body, 2, 0);
+    writeProtoUInt(body, 3, 16);
+    writeProtoUInt(body, 4, 0);
+    writeProtoString(
+        body, 5,
+        std::string(session.state().a2.begin(), session.state().a2.end()));
+    writeProtoUInt(body, 6, 3);
+    for (const std::uint64_t service : {1, 5, 10, 21}) {
+        writeProtoUInt(body, 7, service);
+    }
+    writeProtoUInt(body, 9, 2);
+    writeProtoUInt(body, 10, 9);
+    writeProtoUInt(body, 11, 8);
+    writeProtoString(body, 15, "1.0.1");
+    BinaryWriter request;
+    writeProtoMessage(request, 1281, body.data());
+    const Bytes response =
+        session.requestService("HttpConn.0x6ff_501", request.take());
+    const auto responseBody = readProtoStringAt(response, std::array{1281});
+    if (responseBody.empty()) {
+        throw std::runtime_error("QQ highway session returned no data");
+    }
+    const Bytes bytes(responseBody.begin(), responseBody.end());
+    HighwayEndpoint endpoint;
+    const auto ticket = readProtoStringAt(bytes, std::array{1});
+    endpoint.ticket.assign(ticket.begin(), ticket.end());
+    for (const auto &server : readProtoMessages(bytes, 3)) {
+        const auto service = readProtoUIntAt(server, std::array{1});
+        if (!service || *service != 1) continue;
+        for (const auto &address : readProtoMessages(server, 2)) {
+            std::uint32_t ip = 0;
+            bool haveIp = false;
+            for (const auto &field : parseProtoFields(address)) {
+                if (field.number == 2 && field.wire == 5
+                    && field.data.size() == 4) {
+                    ip = static_cast<std::uint32_t>(field.data[0])
+                        | (static_cast<std::uint32_t>(field.data[1]) << 8)
+                        | (static_cast<std::uint32_t>(field.data[2]) << 16)
+                        | (static_cast<std::uint32_t>(field.data[3]) << 24);
+                    haveIp = true;
+                } else if (field.number == 2 && field.wire == 0) {
+                    ip = static_cast<std::uint32_t>(field.value);
+                    haveIp = true;
+                } else if (field.number == 3 && field.wire == 0) {
+                    endpoint.port = static_cast<std::uint16_t>(field.value);
+                }
+            }
+            if (haveIp && endpoint.port != 0) {
+                endpoint.host =
+                    std::to_string(ip & 0xff) + "."
+                    + std::to_string((ip >> 8) & 0xff) + "."
+                    + std::to_string((ip >> 16) & 0xff) + "."
+                    + std::to_string((ip >> 24) & 0xff);
+                break;
+            }
+        }
+        if (!endpoint.host.empty()) break;
+    }
+    if (endpoint.host.empty() || endpoint.port == 0
+        || endpoint.ticket.empty()) {
+        throw std::runtime_error("QQ highway endpoint is unavailable");
+    }
+    return endpoint;
+}
+
+Bytes buildHighwayExtend(const std::string &ukey, const Bytes &msgInfo,
+                         const std::string &fileUuid, const Bytes &sha1,
+                         const Bytes &uploadInfo)
+{
+    BinaryWriter extend;
+    writeProtoString(extend, 1, fileUuid);
+    writeProtoString(extend, 2, ukey);
+    BinaryWriter network;
+    for (const auto &field : parseProtoFields(uploadInfo)) {
+        if (field.number != 3 || field.wire != 2) continue;
+        std::uint32_t ip = 0;
+        std::uint16_t port = 0;
+        for (const auto &entry : parseProtoFields(field.data)) {
+            if (entry.number == 1 && entry.wire == 0) {
+                ip = static_cast<std::uint32_t>(entry.value);
+            } else if (entry.number == 2 && entry.wire == 0) {
+                port = static_cast<std::uint16_t>(entry.value);
+            }
+        }
+        if (port == 0) continue;
+        BinaryWriter domain;
+        writeProtoUInt(domain, 1, 1);
+        writeProtoString(domain, 2,
+                         std::to_string(ip & 0xff) + "."
+                             + std::to_string((ip >> 8) & 0xff) + "."
+                             + std::to_string((ip >> 16) & 0xff) + "."
+                             + std::to_string((ip >> 24) & 0xff));
+        BinaryWriter ipv4;
+        writeProtoMessage(ipv4, 1, domain.data());
+        writeProtoUInt(ipv4, 2, port);
+        writeProtoMessage(network, 1, ipv4.data());
+    }
+    writeProtoMessage(extend, 5, network.data());
+    const Bytes msgInfoBytes(msgInfo.begin(), msgInfo.end());
+    for (const auto &body : readProtoMessages(msgInfoBytes, 1)) {
+        writeProtoMessage(extend, 6, body);
+    }
+    writeProtoUInt(extend, 10, 1024 * 1024);
+    BinaryWriter hash;
+    writeProtoString(hash, 1, std::string(sha1.begin(), sha1.end()));
+    writeProtoMessage(extend, 11, hash.data());
+    return extend.take();
+}
+
+bool uploadHighway(Session &session, const std::string &ukey,
+                   const Bytes &msgInfo, const std::string &fileUuid,
+                   const Bytes &uploadInfo, const Bytes &data, bool group)
+{
+    const HighwayEndpoint endpoint = fetchHighwayEndpoint(session);
+    const Bytes fileMd5 = digest(data, EVP_md5());
+    const Bytes fileSha1 = digest(data, EVP_sha1());
+    const Bytes extend = buildHighwayExtend(
+        ukey, msgInfo, fileUuid, fileSha1, uploadInfo);
+    constexpr std::size_t chunkSize = 1024 * 1024;
+    std::uint32_t sequence = 0;
+    for (std::size_t offset = 0; offset < data.size(); offset += chunkSize) {
+        const std::size_t length = std::min(chunkSize, data.size() - offset);
+        const Bytes chunk(data.begin() + offset, data.begin() + offset + length);
+        const Bytes chunkMd5 = digest(chunk, EVP_md5());
+        BinaryWriter base;
+        writeProtoUInt(base, 1, 1);
+        writeProtoString(base, 2, std::to_string(session.state().uin));
+        writeProtoString(base, 3, "PicUp.DataUp");
+        writeProtoUInt(base, 4, ++sequence);
+        writeProtoUInt(base, 6, session.appInfo().appId);
+        writeProtoUInt(base, 7, 16);
+        writeProtoUInt(base, 8, group ? 1004 : 1003);
+        BinaryWriter segment;
+        writeProtoUInt(segment, 2, data.size());
+        writeProtoUInt(segment, 3, offset);
+        writeProtoUInt(segment, 4, length);
+        writeProtoString(
+            segment, 6,
+            std::string(endpoint.ticket.begin(), endpoint.ticket.end()));
+        writeProtoString(
+            segment, 8,
+            std::string(chunkMd5.begin(), chunkMd5.end()));
+        writeProtoString(
+            segment, 9,
+            std::string(fileMd5.begin(), fileMd5.end()));
+        BinaryWriter signature;
+        writeProtoUInt(signature, 1, 8);
+        writeProtoString(
+            signature, 2,
+            std::string(session.state().a2.begin(), session.state().a2.end()));
+        writeProtoUInt(signature, 3, session.appInfo().appId);
+        BinaryWriter head;
+        writeProtoMessage(head, 1, base.data());
+        writeProtoMessage(head, 2, segment.data());
+        if (!extend.empty()) writeProtoMessage(head, 3, extend);
+        writeProtoUInt(head, 4, 0);
+        writeProtoMessage(head, 5, signature.data());
+        const Bytes headBytes = head.take();
+        Bytes request(1 + 4 + 4 + headBytes.size() + chunk.size() + 1);
+        std::size_t cursor = 0;
+        request[cursor++] = 0x28;
+        request[cursor++] = static_cast<std::uint8_t>((headBytes.size() >> 24) & 0xff);
+        request[cursor++] = static_cast<std::uint8_t>((headBytes.size() >> 16) & 0xff);
+        request[cursor++] = static_cast<std::uint8_t>((headBytes.size() >> 8) & 0xff);
+        request[cursor++] = static_cast<std::uint8_t>(headBytes.size() & 0xff);
+        request[cursor++] = static_cast<std::uint8_t>((chunk.size() >> 24) & 0xff);
+        request[cursor++] = static_cast<std::uint8_t>((chunk.size() >> 16) & 0xff);
+        request[cursor++] = static_cast<std::uint8_t>((chunk.size() >> 8) & 0xff);
+        request[cursor++] = static_cast<std::uint8_t>(chunk.size() & 0xff);
+        std::copy(headBytes.begin(), headBytes.end(), request.begin() + cursor);
+        cursor += headBytes.size();
+        std::copy(chunk.begin(), chunk.end(), request.begin() + cursor);
+        cursor += chunk.size();
+        request[cursor] = 0x29;
+        const std::string path =
+            "/cgi-bin/httpconn?htcmd=0x6FF0087&uin="
+            + std::to_string(session.state().uin);
+        const Bytes response = httpPostInsecure(
+            endpoint.host, endpoint.port, path, request);
+        if (response.size() < 10 || response.front() != 0x28
+            || response.back() != 0x29) {
+            return false;
+        }
+        const std::size_t headLength =
+            (static_cast<std::size_t>(response[1]) << 24)
+            | (static_cast<std::size_t>(response[2]) << 16)
+            | (static_cast<std::size_t>(response[3]) << 8) | response[4];
+        if (headLength == 0 || headLength + 10 > response.size()) return false;
+        const Bytes responseHead(response.begin() + 9,
+                                 response.begin() + 9 + headLength);
+        const auto errorCode = readProtoUIntAt(responseHead, std::array{3});
+        if (errorCode && *errorCode != 0) return false;
+    }
+    return true;
+}
+
 struct UploadedImage
 {
     Bytes messageInfo;
@@ -1821,48 +2075,13 @@ UploadedImage uploadImage(Session &session, std::uint64_t peerUin,
     uploaded.compat.assign(compat.begin(), compat.end());
 
     if (!ukey.empty()) {
-        constexpr std::size_t chunkSize = 1024 * 1024;
-        const std::size_t chunkCount =
-            std::max<std::size_t>(1, (image.size() + chunkSize - 1) / chunkSize);
-        BinaryWriter states;
-        for (std::size_t index = 0; index < chunkCount; ++index) {
-            const std::size_t length =
-                std::min(image.size(), (index + 1) * chunkSize);
-            const Bytes prefix(image.begin(), image.begin() + length);
-            const Bytes hash = digest(prefix, EVP_sha1());
-            writeProtoString(
-                states, 1, std::string(hash.begin(), hash.end()));
-        }
-        const std::uint32_t appId = group ? 1407U : 1406U;
-        for (std::size_t index = 0; index < chunkCount; ++index) {
-            const std::size_t start = index * chunkSize;
-            const std::size_t length = std::min(chunkSize, image.size() - start);
-            const Bytes chunk(image.begin() + start,
-                              image.begin() + start + length);
-            const Bytes chunkHash = digest(chunk, EVP_sha1());
-            BinaryWriter body;
-            writeProtoString(body, 1, "");
-            writeProtoString(body, 2, ukey);
-            writeProtoUInt(body, 3, start);
-            writeProtoUInt(body, 4, start + length - 1);
-            writeProtoString(
-                body, 5,
-                std::string(chunkHash.begin(), chunkHash.end()));
-            writeProtoMessage(body, 6, states.data());
-            writeProtoString(
-                body, 7,
-                std::string(reinterpret_cast<const char *>(chunk.data()),
-                            chunk.size()));
-            BinaryWriter request;
-            writeProtoUInt(request, 1, 0);
-            writeProtoUInt(request, 2, appId);
-            writeProtoUInt(request, 3, 2);
-            writeProtoMessage(request, 107, body.data());
-            const Bytes uploadResponse = httpsPost(
-                "multimedia.qfile.qq.com", "/sliceupload", request.take());
-            if (readProtoStringAt(uploadResponse, std::array{5}) != "success") {
-                throw std::runtime_error("QQ image transfer failed");
-            }
+        const Bytes messageInfo(uploadInfoBytes.begin(), uploadInfoBytes.end());
+        const std::string fileUuid = readProtoStringAt(
+            messageInfo, std::array{1, 1, 2});
+        if (fileUuid.empty()
+            || !uploadHighway(session, ukey, messageInfo, fileUuid, upload,
+                              image, group)) {
+            throw std::runtime_error("QQ image highway upload failed");
         }
     }
     if (uploaded.messageInfo.empty()) {
