@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -82,39 +83,48 @@ void nativeSet(const char *key, const char *value) noexcept
     }
 }
 
-void verifyModule(const std::filesystem::path &path)
+bool verifyModule(const std::filesystem::path &path)
 {
     std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        throw std::runtime_error("缺少原生签名模块。请用 scripts/import_qq_signing.py "
-                                 "导入 QQ 3.2.36-55123 amd64 的 deb 并重新构建。");
-    }
+    if (!file) return false;
     const std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>
         digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-    if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) {
-        throw std::runtime_error("无法初始化签名模块校验");
-    }
+    if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1) return false;
     std::array<char, 65536> buffer{};
     while (file.read(buffer.data(), buffer.size()) || file.gcount() > 0) {
-        if (EVP_DigestUpdate(digest.get(), buffer.data(), file.gcount()) != 1) {
-            throw std::runtime_error("签名模块校验失败");
-        }
+        if (EVP_DigestUpdate(digest.get(), buffer.data(), file.gcount()) != 1) return false;
     }
-    if (!file.eof()) throw std::runtime_error("读取签名模块失败");
+    if (!file.eof()) return false;
     std::array<unsigned char, EVP_MAX_MD_SIZE> hash{};
     unsigned length = 0;
-    if (EVP_DigestFinal_ex(digest.get(), hash.data(), &length) != 1) {
-        throw std::runtime_error("签名模块校验失败");
-    }
+    if (EVP_DigestFinal_ex(digest.get(), hash.data(), &length) != 1) return false;
     constexpr char digits[] = "0123456789abcdef";
     std::string hex;
     for (unsigned i = 0; i < length; ++i) {
         hex.push_back(digits[hash[i] >> 4]);
         hex.push_back(digits[hash[i] & 15]);
     }
-    if (hex != kModuleSha256) {
-        throw std::runtime_error("原生签名模块版本校验失败，需要 QQ 3.2.36-55123 amd64");
+    return hex == kModuleSha256;
+}
+
+std::filesystem::path resolveModule()
+{
+    if (const char *disabled = std::getenv("QQ_SIGNING_DISABLE"); disabled && *disabled) {
+        return {};
     }
+    std::vector<std::filesystem::path> candidates;
+    if (const char *override = std::getenv("QQ_SIGNING_MODULE")) {
+        if (*override) candidates.emplace_back(override);
+    }
+    std::error_code error;
+    const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+    if (!error) candidates.push_back(executable.parent_path() / "qq-signing" / "wrapper.node");
+    candidates.emplace_back("/opt/QQ/resources/app/wrapper.node");
+    candidates.emplace_back("/usr/lib/qq/resources/app/wrapper.node");
+    for (const auto &candidate : candidates) {
+        if (verifyModule(candidate)) return candidate;
+    }
+    return {};
 }
 
 void preventChildProcesses()
@@ -205,9 +215,10 @@ class NativeSigner
 public:
     NativeSigner()
     {
-        const auto executable = std::filesystem::read_symlink("/proc/self/exe");
-        const auto path = executable.parent_path() / "qq-signing" / "wrapper.node";
-        verifyModule(path);
+        const auto path = resolveModule();
+        if (path.empty()) {
+            throw std::runtime_error("未找到匹配的原生签名模块（QQ 3.2.36-55123 amd64）");
+        }
         preventChildProcesses();
         for (const char *library : {"libgnutls.so.30", "libglib-2.0.so.0",
                                    "libgobject-2.0.so.0", "libgio-2.0.so.0",
@@ -295,6 +306,42 @@ Signature signRequest(const std::string &machineId, std::uint64_t uin,
 {
     static NativeSigner signer;
     return signer.sign(machineId, uin, command, sequence, payload);
+}
+
+namespace {
+
+std::mutex availabilityMutex;
+int availabilityState = -1;
+std::string availabilityError;
+
+bool probeAvailability()
+{
+    const std::lock_guard lock(availabilityMutex);
+    if (availabilityState >= 0) return availabilityState == 1;
+    try {
+        signRequest(std::string(32, '0'), 0, "wtlogin.trans_emp", 1,
+                    std::vector<std::uint8_t>(32, 0));
+        availabilityState = 1;
+    } catch (const std::exception &error) {
+        availabilityState = 0;
+        availabilityError = error.what();
+    }
+    return availabilityState == 1;
+}
+
+} // namespace
+
+bool signingAvailable()
+{
+    return probeAvailability();
+}
+
+std::optional<Signature> trySignRequest(const std::string &machineId, std::uint64_t uin,
+                                        const std::string &command, std::uint32_t sequence,
+                                        const std::vector<std::uint8_t> &payload)
+{
+    if (!probeAvailability()) return std::nullopt;
+    return signRequest(machineId, uin, command, sequence, payload);
 }
 
 } // namespace qq::security

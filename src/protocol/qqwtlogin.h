@@ -2,6 +2,7 @@
 
 #include "qqcrypto.h"
 #include "qqtcp.h"
+#include "qqsign.h"
 
 #include <cstdint>
 #include <map>
@@ -132,7 +133,8 @@ std::vector<std::uint8_t> buildLoginRequest(const AppInfo &appInfo,
                                           const PollResult &pollResult);
 std::vector<std::uint8_t> buildServiceRequest(
     const AppInfo &appInfo, const SessionState &state, const std::string &command,
-    const std::vector<std::uint8_t> &payload, int sequence);
+    const std::vector<std::uint8_t> &payload, int sequence,
+    const security::Signature *signature = nullptr, bool includeSignature = true);
 std::vector<std::uint8_t> parseCode2dResponse(
     const std::vector<std::uint8_t> &plain, std::uint16_t expectedCommand,
     const SessionState &state);
