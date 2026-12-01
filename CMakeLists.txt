@@ -13,6 +13,8 @@ add_executable(qq
         main.cpp
         qqcrypto.cpp
         qqcrypto.h
+        qqpacket.cpp
+        qqpacket.h
         qqloginapi.cpp
         qqloginapi.h
 )
