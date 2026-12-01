@@ -26,6 +26,7 @@
 #include <cerrno>
 #include <chrono>
 #include <clocale>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -253,6 +254,14 @@ struct App
         std::unique_ptr<qq::ui::VideoPlayer> videoPlayer;
         bool volumeDragging = false;
         int videoVolume = 100;
+        double zoom = 1.0;
+        double panX = 0.0;
+        double panY = 0.0;
+        bool panning = false;
+        int panStartX = 0;
+        int panStartY = 0;
+        double panOriginX = 0.0;
+        double panOriginY = 0.0;
     };
     std::optional<PhotoViewer> photoViewer;
     std::unordered_map<std::uint32_t, std::unique_ptr<AvatarImage>> faces;
@@ -2168,6 +2177,90 @@ void closePhotoViewer(App &app, bool destroyWindow = true)
     app.photoViewer.reset();
 }
 
+void drawPhotoViewer(App &app);
+
+qq::ui::PhotoSize photoDisplaySize(const App::PhotoViewer &viewer,
+                                   const MediaImage &image,
+                                   const qq::ui::ComposerBox &bounds)
+{
+    const auto fitted =
+        qq::ui::fitPhoto(image.width, image.height, bounds.width, bounds.height);
+    return {
+        std::max(1, static_cast<int>(std::lround(fitted.width * viewer.zoom))),
+        std::max(1, static_cast<int>(std::lround(fitted.height * viewer.zoom))),
+    };
+}
+
+void clampPhotoPan(App::PhotoViewer &viewer, const MediaImage &image,
+                   const qq::ui::ComposerBox &bounds)
+{
+    if (viewer.zoom <= 1.0) {
+        viewer.zoom = 1.0;
+        viewer.panX = 0.0;
+        viewer.panY = 0.0;
+        return;
+    }
+    const auto display = photoDisplaySize(viewer, image, bounds);
+    const double maximumX = std::max(0, display.width - bounds.width) / 2.0;
+    const double maximumY = std::max(0, display.height - bounds.height) / 2.0;
+    viewer.panX = std::clamp(viewer.panX, -maximumX, maximumX);
+    viewer.panY = std::clamp(viewer.panY, -maximumY, maximumY);
+}
+
+void drawZoomedPhoto(App &app, MediaImage &image,
+                     const qq::ui::ComposerBox &bounds,
+                     double zoom, double panX, double panY)
+{
+    const auto fitted =
+        qq::ui::fitPhoto(image.width, image.height, bounds.width, bounds.height);
+    const int width =
+        std::max(1, static_cast<int>(std::lround(fitted.width * zoom)));
+    const int height =
+        std::max(1, static_cast<int>(std::lround(fitted.height * zoom)));
+    const int x = bounds.x + (bounds.width - width) / 2
+        + static_cast<int>(std::lround(panX));
+    const int y = bounds.y + (bounds.height - height) / 2
+        + static_cast<int>(std::lround(panY));
+    XRectangle clip{
+        static_cast<short>(bounds.x),
+        static_cast<short>(bounds.y),
+        static_cast<unsigned short>(bounds.width),
+        static_cast<unsigned short>(bounds.height),
+    };
+    XSetClipRectangles(app.display, app.gc, 0, 0, &clip, 1, Unsorted);
+    drawFittedPhoto(app, image, {x, y, width, height});
+    XSetClipMask(app.display, app.gc, None);
+}
+
+void zoomPhotoAt(App &app, int mouseX, int mouseY, double factor)
+{
+    auto &viewer = *app.photoViewer;
+    auto *image = viewer.image ? viewer.image.get()
+                               : app.thumbnails.get(viewer.id);
+    if (!image || viewer.kind == MediaKind::Video) return;
+    const auto bounds = photoMediaBox(viewer);
+    const double oldZoom = viewer.zoom;
+    const double newZoom = std::clamp(oldZoom * factor, 1.0, 8.0);
+    if (std::abs(newZoom - oldZoom) < 0.001) return;
+    if (newZoom <= 1.0) {
+        viewer.zoom = 1.0;
+        viewer.panX = 0.0;
+        viewer.panY = 0.0;
+    } else {
+        const double centerX = bounds.x + bounds.width / 2.0;
+        const double centerY = bounds.y + bounds.height / 2.0;
+        const double relativeX =
+            (mouseX - centerX - viewer.panX) / oldZoom;
+        const double relativeY =
+            (mouseY - centerY - viewer.panY) / oldZoom;
+        viewer.zoom = newZoom;
+        viewer.panX = mouseX - centerX - relativeX * newZoom;
+        viewer.panY = mouseY - centerY - relativeY * newZoom;
+        clampPhotoPan(viewer, *image, bounds);
+    }
+    drawPhotoViewer(app);
+}
+
 void drawPhotoViewer(App &app)
 {
     if (!app.photoViewer) return;
@@ -2201,7 +2294,9 @@ void drawPhotoViewer(App &app)
         advanceMediaFrame(*image, Clock::now());
         fillRoundedRect(app, bounds.x, bounds.y, bounds.width, bounds.height,
                         20, kSurfaceContainerLowest);
-        drawFittedPhoto(app, *image, bounds);
+        clampPhotoPan(viewer, *image, bounds);
+        drawZoomedPhoto(app, *image, bounds, viewer.zoom,
+                        viewer.panX, viewer.panY);
         if (!viewer.image) {
             const std::string label = "原图不可用 · 当前显示缩略图";
             drawText(app, app.bodyFont, app.mutedColor,
@@ -2236,6 +2331,17 @@ void drawPhotoViewer(App &app)
     if (video && viewer.videoPlayer) {
         drawVideoControls(app);
     } else if (!video) {
+        if (viewer.zoom > 1.01) {
+            const std::string zoom =
+                std::to_string(static_cast<int>(std::lround(viewer.zoom * 100)))
+                + "%";
+            const int zoomWidth = textWidth(app, app.bodyFont, zoom) + 24;
+            fillRoundedRect(app, viewer.width - zoomWidth - 16,
+                            viewer.height - 40, zoomWidth, 24, 12,
+                            kSurfaceContainer);
+            drawText(app, app.bodyFont, app.mutedColor,
+                     viewer.width - zoomWidth - 4, viewer.height - 23, zoom);
+        }
         const std::string hint = "Esc 关闭";
         fillRoundedRect(app, centerX - 48, viewer.height - 34, 96, 24, 12,
                         kSurfaceContainer);
@@ -2286,6 +2392,10 @@ void showPhoto(App &app, const App::PhotoCard &photo)
     viewer.videoSurface = None;
     viewer.image.reset();
     viewer.volumeDragging = false;
+    viewer.zoom = 1.0;
+    viewer.panX = 0.0;
+    viewer.panY = 0.0;
+    viewer.panning = false;
     viewer.id = photo.id;
     viewer.url = photo.url;
     viewer.playbackUrl = photo.playbackUrl;
@@ -2412,12 +2522,26 @@ bool handlePhotoWindowEvent(App &app, const XEvent &event)
         }
         return true;
     }
-    if (event.type == MotionNotify && viewer.volumeDragging) {
+    if (event.type == MotionNotify && viewer.panning
+        && (event.xmotion.state & Button1Mask) != 0) {
+        auto *image = viewer.image ? viewer.image.get()
+                                   : app.thumbnails.get(viewer.id);
+        if (image) {
+            viewer.panX =
+                viewer.panOriginX + event.xmotion.x - viewer.panStartX;
+            viewer.panY =
+                viewer.panOriginY + event.xmotion.y - viewer.panStartY;
+            clampPhotoPan(viewer, *image, photoMediaBox(viewer));
+            drawPhotoViewer(app);
+        }
+    } else if (event.type == MotionNotify && viewer.volumeDragging) {
         if (setVideoVolumeAt(viewer, event.xmotion.x)) drawPhotoViewer(app);
     } else if (event.type == ButtonRelease && event.xbutton.button == Button1) {
         if (viewer.volumeDragging) {
             viewer.volumeDragging = false;
             if (setVideoVolumeAt(viewer, event.xbutton.x)) drawPhotoViewer(app);
+        } else if (viewer.panning) {
+            viewer.panning = false;
         }
     } else if (event.type == Expose && event.xexpose.count == 0) {
         drawPhotoViewer(app);
@@ -2428,6 +2552,12 @@ bool handlePhotoWindowEvent(App &app, const XEvent &event)
         if (viewer.buffer) XFreePixmap(app.display, viewer.buffer);
         viewer.buffer = None;
         drawPhotoViewer(app);
+    } else if (event.type == ButtonPress
+               && (event.xbutton.button == Button4
+                   || event.xbutton.button == Button5)
+               && viewer.kind != MediaKind::Video) {
+        zoomPhotoAt(app, event.xbutton.x, event.xbutton.y,
+                    event.xbutton.button == Button4 ? 1.15 : 1.0 / 1.15);
     } else if (event.type == ButtonPress && event.xbutton.button == Button1) {
         const auto &mouse = event.xbutton;
         if (photoArrowBox(viewer, -1).contains(mouse.x, mouse.y)) {
@@ -2444,6 +2574,13 @@ bool handlePhotoWindowEvent(App &app, const XEvent &event)
                    && photoRetryBox(viewer).contains(mouse.x, mouse.y)) {
             loadPhoto(app);
             drawPhotoViewer(app);
+        } else if (viewer.kind != MediaKind::Video && viewer.zoom > 1.01
+                   && photoMediaBox(viewer).contains(mouse.x, mouse.y)) {
+            viewer.panning = true;
+            viewer.panStartX = mouse.x;
+            viewer.panStartY = mouse.y;
+            viewer.panOriginX = viewer.panX;
+            viewer.panOriginY = viewer.panY;
         }
     } else if (event.type == ClientMessage
                && event.xclient.message_type == XInternAtom(app.display, "WM_PROTOCOLS", False)
