@@ -54,7 +54,7 @@ public:
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using RecentCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &,
-        std::int64_t, std::uint64_t)>;
+        std::int64_t, std::uint64_t, int, bool)>;
     using PinnedCallback = std::function<void(
         int, std::uint64_t, int, const std::string &)>;
 

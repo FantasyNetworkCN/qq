@@ -2454,6 +2454,10 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
         auto &current = merged[{chat.type, chat.uin}];
         if (current.uin == 0) current = chat;
         current.lastSequence = std::max(current.lastSequence, chat.lastSequence);
+        if (chat.unreadCount >= current.unreadCount) {
+            current.unreadCount = chat.unreadCount;
+            current.muted = chat.muted;
+        }
         if (chat.lastActivity >= current.lastActivity) {
             current.lastActivity = chat.lastActivity;
             if (!chat.lastText.empty()) current.lastText = chat.lastText;
@@ -2465,13 +2469,14 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
         if (field.number == 6 && field.wire == 2) {
             RecentChat chat;
             chat.type = 82;
+            std::uint64_t groupSequence = 0;
+            std::uint64_t readSequence = 0;
+            std::uint64_t messageMask = 0;
             for (const auto &entry : parseProtoFields(field.data)) {
                 if (entry.number == 1 && entry.wire == 0) chat.uin = entry.value;
-                if ((entry.number == 2 || entry.number == 3)
-                    && entry.wire == 0) {
-                    chat.lastSequence =
-                        std::max(chat.lastSequence, entry.value);
-                }
+                if (entry.number == 2 && entry.wire == 0) groupSequence = entry.value;
+                if (entry.number == 3 && entry.wire == 0) readSequence = entry.value;
+                if (entry.number == 4 && entry.wire == 0) messageMask = entry.value;
                 if (entry.number == 5 && entry.wire == 0) {
                     chat.lastActivity = static_cast<std::int64_t>(entry.value);
                 }
@@ -2482,6 +2487,13 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
                     chat.name.assign(entry.data.begin(), entry.data.end());
                 }
             }
+            chat.lastSequence = std::max(groupSequence, readSequence);
+            chat.unreadCount = groupSequence > readSequence
+                ? static_cast<int>(std::min<std::uint64_t>(
+                      groupSequence - readSequence,
+                      std::numeric_limits<int>::max()))
+                : 0;
+            chat.muted = (messageMask & 4U) != 0;
             merge(std::move(chat));
         } else if (field.number == 7 && field.wire == 2) {
             for (const auto &notification : parseProtoFields(field.data)) {

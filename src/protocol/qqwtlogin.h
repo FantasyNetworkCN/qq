@@ -143,6 +143,8 @@ struct RecentChat
     std::string lastText;
     std::int64_t lastActivity = 0;
     std::uint64_t lastSequence = 0;
+    int unreadCount = 0;
+    bool muted = false;
 };
 
 struct ChatGroup

@@ -2,6 +2,7 @@
 #include "qqavatar.h"
 #include "qqsign.h"
 #include "ui/chat_history.h"
+#include "ui/desktop_notify.h"
 #include "ui/gif_image.h"
 #include "ui/image_loader.h"
 #include "ui/photo_viewer.h"
@@ -177,6 +178,8 @@ struct ChatItem
     std::int64_t lastActivity = 0;
     bool pinned = false;
     int pinnedRank = 0;
+    int unreadCount = 0;
+    bool muted = false;
     std::string draft;
     std::uint64_t lastSequence = 0;
     ChatHistory history;
@@ -258,6 +261,7 @@ struct App
     bool contactsLoaded = false;
     std::string syncMessage = "正在同步会话…";
     qq::ui::X11Composer composer;
+    qq::ui::DesktopNotifier notifier;
     std::string title = "QQ 客户端扫码登录";
     std::string status = "正在加载客户端二维码…";
     std::string accountUin;
@@ -266,6 +270,7 @@ struct App
     Atom wmDeleteWindow = None;
     Page page = Page::Login;
     bool mainDirty = false;
+    bool windowFocused = false;
     int windowWidth = kLoginWidth;
     int windowHeight = kLoginHeight;
     int bufferWidth = 0;
@@ -770,6 +775,52 @@ std::string topBarChatName(const ChatItem &chat)
         }
     }
     return chat.name;
+}
+
+std::string notificationPreview(std::string text)
+{
+    for (char &character : text) {
+        if (character == '\n' || character == '\r' || character == '\t') {
+            character = ' ';
+        }
+    }
+    text.erase(std::unique(text.begin(), text.end(),
+                           [](char left, char right) {
+                               return left == ' ' && right == ' ';
+                           }),
+               text.end());
+    constexpr std::size_t limit = 180;
+    if (text.size() > limit) {
+        std::size_t end = limit;
+        while (end > 0
+               && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80) {
+            --end;
+        }
+        text.resize(end);
+        text += "…";
+    }
+    return text;
+}
+
+std::uint32_t notificationId(std::uint64_t uin, int type)
+{
+    return 0x40000000U
+        | ((static_cast<std::uint32_t>(uin)
+            ^ static_cast<std::uint32_t>(uin >> 32)
+            ^ static_cast<std::uint32_t>(type)) & 0x0fffffffU);
+}
+
+void notifyIncomingMessage(App &app, const ChatItem &chat,
+                           const std::string &sender,
+                           const std::string &text)
+{
+    if (chat.muted) return;
+    const std::string body = notificationPreview(text);
+    if (body.empty()) return;
+    const std::string title = chat.name.empty() ? "QQ 消息" : chat.name;
+    const std::string contents = chat.type == 82 && !sender.empty()
+        ? sender + "：" + body : body;
+    app.notifier.notify(title, contents, notificationId(chat.uin, chat.type));
 }
 
 void drawSearchIcon(App &app, int centerX, int centerY, unsigned long color)
@@ -1341,6 +1392,10 @@ void renderMain(App &app)
             if (!time.empty()) {
                 drawText(app, app.bodyFont, app.mutedColor,
                          kSidebarWidth - 22 - timeWidth, y + 31, time);
+            }
+            if (chat.unreadCount > 0) {
+                fillCircle(app, kSidebarWidth - 13, y + 24, 4,
+                           chat.muted ? kOutline : kPrimary);
             }
             int previewWidth = kSidebarWidth - 88 - 24;
             if (chat.pinned) {
@@ -1955,6 +2010,7 @@ void selectChat(App &app, int index)
         app.composer.setText(app.chats[index].draft);
         app.chats[index].draft.clear();
     }
+    app.chats[index].unreadCount = 0;
     app.composer.setFocused(true);
     ensureHistoryLoaded(app, static_cast<std::size_t>(index), ChatHistory::Trigger::Reselect);
 }
@@ -2218,6 +2274,11 @@ int main()
                                std::uint64_t sequence, std::vector<qq::FaceSpan> faces,
                                std::optional<qq::ReplyQuote> reply) {
         if (chatUin == 0) return;
+        const bool viewingThisChat = app.windowFocused
+            && app.selectedChat >= 0
+            && static_cast<std::size_t>(app.selectedChat) < app.chats.size()
+            && app.chats[app.selectedChat].uin == chatUin
+            && app.chats[app.selectedChat].type == type;
         if (time <= 0) time = static_cast<std::int64_t>(std::time(nullptr));
         auto iterator = findChat(app, chatUin, type);
         if (iterator == app.chats.end()) {
@@ -2309,6 +2370,12 @@ int main()
                                        position - iterator->messages.begin());
             const auto inserted = iterator->messages.insert(position, std::move(message));
             app.messageBytes += inserted->storageSize();
+            if (!history && !outgoing && !viewingThisChat) {
+                iterator->unreadCount =
+                    std::min(9999, iterator->unreadCount + 1);
+                notifyIncomingMessage(app, *iterator, inserted->senderName,
+                                      inserted->text);
+            }
         }
         if (time >= iterator->lastActivity) {
             iterator->preview = text.empty() ? "[回复消息]" : text;
@@ -2339,7 +2406,8 @@ int main()
                               const std::string &name,
                               const std::string &lastText,
                               std::int64_t time,
-                              std::uint64_t lastSequence) {
+                              std::uint64_t lastSequence,
+                              int unreadCount, bool muted) {
         if (uin == 0) return;
         auto iterator = findChat(app, uin, type);
         if (iterator == app.chats.end()) {
@@ -2367,6 +2435,9 @@ int main()
         iterator->lastActivity = std::max(iterator->lastActivity, time);
         iterator->lastSequence =
             std::max(iterator->lastSequence, lastSequence);
+        iterator->unreadCount = std::max(
+            iterator->unreadCount, std::min(unreadCount, 9999));
+        iterator->muted = muted;
         if (!lastText.empty()) iterator->preview = lastText;
         if (app.selectedChat < 0) {
             app.selectedChat =
@@ -2376,6 +2447,12 @@ int main()
         if (app.selectedChat >= 0) {
             ensureHistoryLoaded(
                 app, static_cast<std::size_t>(app.selectedChat));
+            const auto active = findChat(app, uin, type);
+            if (active != app.chats.end()
+                && active == app.chats.begin() + app.selectedChat
+                && app.windowFocused) {
+                active->unreadCount = 0;
+            }
         }
         app.mainDirty = true;
     };
@@ -2508,6 +2585,7 @@ int main()
                        && event.xexpose.count == 0) {
                 render(app);
             } else if (event.type == MapNotify && event.xmap.window == app.window) {
+                app.windowFocused = true;
                 XSetInputFocus(app.display, app.window, RevertToParent,
                                CurrentTime);
             } else if (event.type == ButtonPress && event.xbutton.window == app.window) {
@@ -2584,7 +2662,13 @@ int main()
             } else if ((event.type == FocusIn || event.type == FocusOut)
                        && event.xfocus.window == app.window && event.xfocus.detail != NotifyInferior
                        && event.xfocus.mode != NotifyGrab && event.xfocus.mode != NotifyUngrab) {
+                app.windowFocused = event.type == FocusIn;
                 app.composer.setWindowFocused(event.type == FocusIn);
+                if (app.windowFocused && app.selectedChat >= 0
+                    && static_cast<std::size_t>(app.selectedChat)
+                           < app.chats.size()) {
+                    app.chats[app.selectedChat].unreadCount = 0;
+                }
                 if (app.page == Page::Main) render(app);
             } else if (event.type == KeyPress && event.xkey.window == app.window) {
                 if (app.page == Page::Login) {
@@ -2625,6 +2709,7 @@ int main()
     }
     if (app.emojiTitleFont) XftFontClose(app.display, app.emojiTitleFont);
     if (app.emojiBodyFont) XftFontClose(app.display, app.emojiBodyFont);
+    app.notifier.shutdown();
     app.composer.shutdown();
     XftDrawDestroy(app.textDraw);
     XFreePixmap(app.display, app.mainBuffer);

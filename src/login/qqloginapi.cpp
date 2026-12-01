@@ -519,8 +519,12 @@ void QqLoginApi::readEvents()
                 const std::uint64_t lastSequence =
                     fields.size() >= 7
                         ? std::stoull(std::string(fields[6])) : 0;
+                const int unreadCount = fields.size() >= 8
+                    ? std::stoi(std::string(fields[7])) : 0;
+                const bool muted = fields.size() >= 9 && fields[8] == "1";
                 if (onRecent) {
-                    onRecent(uin, type, name, lastText, time, lastSequence);
+                    onRecent(uin, type, name, lastText, time, lastSequence,
+                             unreadCount, muted);
                 }
             } catch (const std::exception &) {
             }
@@ -844,7 +848,9 @@ void QqLoginApi::messageLoop()
                             + cleanField(chat.name) + "\t"
                             + cleanField(chat.lastText) + "\t"
                             + std::to_string(chat.lastActivity) + "\t"
-                            + std::to_string(chat.lastSequence));
+                            + std::to_string(chat.lastSequence) + "\t"
+                            + std::to_string(chat.unreadCount) + "\t"
+                            + (chat.muted ? "1" : "0"));
                     }
                 }
             }

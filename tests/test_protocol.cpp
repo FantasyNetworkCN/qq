@@ -948,6 +948,8 @@ void testInfoSyncParsing()
     qq::BinaryWriter groupNode;
     writeProtoUInt(groupNode, 1, 710443830);
     writeProtoUInt(groupNode, 2, 319);
+    writeProtoUInt(groupNode, 3, 317);
+    writeProtoUInt(groupNode, 4, 4);
     writeProtoUInt(groupNode, 5, 300);
     writeProtoString(groupNode, 9, "recent group");
 
@@ -981,11 +983,15 @@ void testInfoSyncParsing()
     require(recent[0].type == 82 && recent[0].uin == 710443830
                 && recent[0].lastActivity == 320
                 && recent[0].lastSequence == 320
+                && recent[0].unreadCount == 2
+                && recent[0].muted
                 && recent[0].name == "recent group"
                 && recent[0].lastText == "group last",
             "recent group data mismatch");
     require(recent[1].type == 166 && recent[1].uin == 876115377
                 && recent[1].lastActivity == 280
+                && recent[1].unreadCount == 0
+                && !recent[1].muted
                 && recent[1].lastText == "friend last",
             "recent direct chat data mismatch");
 }
