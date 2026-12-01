@@ -235,12 +235,14 @@ struct App
         int height;
         std::uint64_t id;
         std::string url;
+        std::string playbackUrl;
+        MediaKind kind = MediaKind::Image;
         State state;
         std::unique_ptr<MediaImage> image;
+        Window videoSurface = None;
+        std::unique_ptr<qq::ui::VideoPlayer> videoPlayer;
     };
     std::optional<PhotoViewer> photoViewer;
-    Window videoWindow = None;
-    std::optional<qq::ui::VideoPlayer> videoPlayer;
     std::unordered_map<std::uint32_t, std::unique_ptr<AvatarImage>> faces;
     std::uint64_t nextMediaId = 0;
     std::size_t messageBytes = 0;
@@ -1501,7 +1503,6 @@ void renderMain(App &app)
                  ellipsizeText(app, app.bodyFont, app.syncMessage,
                                width - kSidebarWidth - 80));
     }
-
     if (selected) {
         if (selected->messages.empty()) {
             const int centerX = kSidebarWidth + (width - kSidebarWidth) / 2;
@@ -1844,75 +1845,6 @@ void renderMain(App &app)
     XFlush(app.display);
 }
 
-void closeVideoViewer(App &app, bool destroyWindow = true)
-{
-    if (app.videoPlayer) app.videoPlayer.reset();
-    if (app.videoWindow != None && destroyWindow) {
-        XDestroyWindow(app.display, app.videoWindow);
-    }
-    app.videoWindow = None;
-}
-
-void openVideoViewer(App &app, const std::string &url)
-{
-    if (app.videoWindow != None) {
-        XMapRaised(app.display, app.videoWindow);
-        return;
-    }
-    closeVideoViewer(app);
-    const int screen = DefaultScreen(app.display);
-    const int screenWidth = DisplayWidth(app.display, screen);
-    const int screenHeight = DisplayHeight(app.display, screen);
-    const int width = std::clamp(screenWidth - 160, 640, 1100);
-    const int height = std::clamp(screenHeight - 160, 420, 720);
-    const Window window = XCreateSimpleWindow(
-        app.display, RootWindow(app.display, screen), (screenWidth - width) / 2,
-        (screenHeight - height) / 2, width, height, 0, 0, BlackPixel(app.display, screen));
-    if (!window) return;
-    XStoreName(app.display, window, "QQ 视频播放");
-    XClassHint windowClass{};
-    windowClass.res_name = const_cast<char *>("qq-video");
-    windowClass.res_class = const_cast<char *>("QQ");
-    XSetClassHint(app.display, window, &windowClass);
-    constexpr char title[] = "QQ 视频播放";
-    XChangeProperty(app.display, window, XInternAtom(app.display, "_NET_WM_NAME", False),
-                    XInternAtom(app.display, "UTF8_STRING", False), 8, PropModeReplace,
-                    reinterpret_cast<const unsigned char *>(title), sizeof(title) - 1);
-    XSizeHints hints{};
-    hints.flags = PMinSize;
-    hints.min_width = 480;
-    hints.min_height = 320;
-    XSetWMNormalHints(app.display, window, &hints);
-    XSetWMProtocols(app.display, window, &app.wmDeleteWindow, 1);
-    XSelectInput(app.display, window,
-                 StructureNotifyMask | KeyPressMask | ButtonPressMask);
-    app.videoWindow = window;
-    app.videoPlayer.emplace();
-    XMapRaised(app.display, window);
-    if (!app.videoPlayer->open(window, url)) {
-        XStoreName(app.display, window, "QQ 视频播放 - 无法加载");
-    }
-}
-
-bool handleVideoWindowEvent(App &app, const XEvent &event)
-{
-    if (app.videoWindow == None || event.xany.window != app.videoWindow) return false;
-    if (event.type == KeyPress) {
-        auto keyEvent = event.xkey;
-        if (XLookupKeysym(&keyEvent, 0) == XK_Escape) {
-            closeVideoViewer(app);
-        }
-    } else if (event.type == ClientMessage
-               && event.xclient.message_type
-                      == XInternAtom(app.display, "WM_PROTOCOLS", False)
-               && static_cast<Atom>(event.xclient.data.l[0]) == app.wmDeleteWindow) {
-        closeVideoViewer(app);
-    } else if (event.type == DestroyNotify) {
-        closeVideoViewer(app, false);
-    }
-    return true;
-}
-
 qq::ui::ComposerBox photoCloseBox(const App::PhotoViewer &viewer)
 {
     return {viewer.width - 60, 12, 44, 44};
@@ -1923,10 +1855,21 @@ qq::ui::ComposerBox photoRetryBox(const App::PhotoViewer &viewer)
     return {viewer.width / 2 - 56, viewer.height / 2 + 30, 112, 36};
 }
 
+qq::ui::ComposerBox photoVideoBox(const App::PhotoViewer &viewer)
+{
+    return {16, 80, std::max(1, viewer.width - 32),
+            std::max(1, viewer.height - 120)};
+}
+
 void closePhotoViewer(App &app, bool destroyWindow = true)
 {
     if (!app.photoViewer) return;
     auto &viewer = *app.photoViewer;
+    if (viewer.videoPlayer) viewer.videoPlayer.reset();
+    if (destroyWindow && viewer.videoSurface != None) {
+        XDestroyWindow(app.display, viewer.videoSurface);
+    }
+    viewer.videoSurface = None;
     if (viewer.buffer) XFreePixmap(app.display, viewer.buffer);
     if (destroyWindow) XDestroyWindow(app.display, viewer.window);
     app.photoViewer.reset();
@@ -1949,7 +1892,9 @@ void drawPhotoViewer(App &app)
     XFillRectangle(app.display, app.canvas, app.gc, 0, 0, viewer.width, 72);
     XSetForeground(app.display, app.gc, rgb(kOutlineVariant));
     XFillRectangle(app.display, app.canvas, app.gc, 0, 71, viewer.width, 1);
-    drawText(app, app.titleFont, app.textColor, 24, 44, "图片预览");
+    const bool video = viewer.kind == MediaKind::Video;
+    drawText(app, app.titleFont, app.textColor, 24, 44,
+             video ? "视频播放" : "图片预览");
     const auto close = photoCloseBox(viewer);
     const int x = close.x + 22;
     const int y = close.y + 22;
@@ -1962,7 +1907,19 @@ void drawPhotoViewer(App &app)
     const int centerX = viewer.width / 2;
     const int centerY = viewer.height / 2;
     auto *image = viewer.image ? viewer.image.get() : app.thumbnails.get(viewer.id);
-    if (image && viewer.state != App::PhotoViewer::State::Loading) {
+    if (video) {
+        if (viewer.videoSurface != None) {
+            const auto bounds = photoVideoBox(viewer);
+            XMoveResizeWindow(app.display, viewer.videoSurface,
+                              bounds.x, bounds.y, bounds.width, bounds.height);
+            XMapRaised(app.display, viewer.videoSurface);
+        } else {
+            const std::string label = "视频无法播放或链接已失效";
+            drawText(app, app.bodyFont, app.errorColor,
+                     centerX - textWidth(app, app.bodyFont, label) / 2,
+                     centerY, label);
+        }
+    } else if (image && viewer.state != App::PhotoViewer::State::Loading) {
         advanceMediaFrame(*image, Clock::now());
         fillRoundedRect(app, 16, 80, viewer.width - 32, viewer.height - 120,
                         20, kSurfaceContainerLowest);
@@ -2049,15 +2006,17 @@ void openPhotoViewer(App &app, const App::PhotoCard &photo)
         app.display, RootWindow(app.display, screen), (screenWidth - width) / 2,
         (screenHeight - height) / 2, width, height, 0, 0, rgb(kPhotoBackdrop));
     if (!window) return;
-    XStoreName(app.display, window, "QQ 图片预览");
+    const bool video = photo.kind == MediaKind::Video;
+    const std::string title = video ? "QQ 视频播放" : "QQ 图片预览";
+    XStoreName(app.display, window, title.c_str());
     XClassHint windowClass{};
     windowClass.res_name = const_cast<char *>("qq-photo");
     windowClass.res_class = const_cast<char *>("QQ");
     XSetClassHint(app.display, window, &windowClass);
-    constexpr char title[] = "QQ 图片预览";
     XChangeProperty(app.display, window, XInternAtom(app.display, "_NET_WM_NAME", False),
                     XInternAtom(app.display, "UTF8_STRING", False), 8, PropModeReplace,
-                    reinterpret_cast<const unsigned char *>(title), sizeof(title) - 1);
+                    reinterpret_cast<const unsigned char *>(title.c_str()),
+                    static_cast<int>(title.size()));
     XSizeHints hints{};
     hints.flags = PMinSize;
     hints.min_width = 360;
@@ -2065,17 +2024,61 @@ void openPhotoViewer(App &app, const App::PhotoCard &photo)
     XSetWMNormalHints(app.display, window, &hints);
     XSetWMProtocols(app.display, window, &app.wmDeleteWindow, 1);
     XSelectInput(app.display, window, ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask);
-    app.photoViewer.emplace(App::PhotoViewer{window, None, width, height, photo.id,
-        photo.url, App::PhotoViewer::State::Loading, nullptr});
+    App::PhotoViewer viewer;
+    viewer.window = window;
+    viewer.width = width;
+    viewer.height = height;
+    viewer.id = photo.id;
+    viewer.url = photo.url;
+    viewer.playbackUrl = photo.playbackUrl;
+    viewer.kind = photo.kind;
+    viewer.state = video ? App::PhotoViewer::State::Ready
+                         : App::PhotoViewer::State::Loading;
+    app.photoViewer.emplace(std::move(viewer));
     XMapRaised(app.display, window);
-    loadPhoto(app);
+    if (video) {
+        auto &viewer = *app.photoViewer;
+        const auto bounds = photoVideoBox(viewer);
+        viewer.videoSurface = XCreateSimpleWindow(
+            app.display, window, bounds.x, bounds.y, bounds.width, bounds.height,
+            0, 0, BlackPixel(app.display, screen));
+        XSelectInput(app.display, viewer.videoSurface,
+                     StructureNotifyMask | KeyPressMask | ButtonPressMask);
+        viewer.videoPlayer = std::make_unique<qq::ui::VideoPlayer>();
+        XMapRaised(app.display, viewer.videoSurface);
+        const bool opened = viewer.videoPlayer->open(
+            viewer.videoSurface, viewer.playbackUrl);
+        if (!opened) {
+            viewer.videoPlayer.reset();
+            XDestroyWindow(app.display, viewer.videoSurface);
+            viewer.videoSurface = None;
+            viewer.state = App::PhotoViewer::State::Failed;
+        } else {
+            XSetInputFocus(app.display, viewer.videoSurface, RevertToParent,
+                           CurrentTime);
+        }
+    } else {
+        loadPhoto(app);
+    }
     drawPhotoViewer(app);
 }
 
 bool handlePhotoWindowEvent(App &app, const XEvent &event)
 {
-    if (!app.photoViewer || event.xany.window != app.photoViewer->window) return false;
+    if (!app.photoViewer) return false;
     auto &viewer = *app.photoViewer;
+    if (viewer.videoSurface != None && event.xany.window == viewer.videoSurface) {
+        if (event.type == KeyPress) {
+            auto keyEvent = event.xkey;
+            if (XLookupKeysym(&keyEvent, 0) == XK_Escape) {
+                closePhotoViewer(app);
+            }
+        } else if (event.type == DestroyNotify) {
+            viewer.videoSurface = None;
+        }
+        return true;
+    }
+    if (event.xany.window != viewer.window) return false;
     if (event.type == Expose && event.xexpose.count == 0) {
         drawPhotoViewer(app);
     } else if (event.type == ConfigureNotify
@@ -2123,11 +2126,7 @@ bool handlePhotoClick(App &app, const XButtonEvent &mouse)
     for (const auto &photo : app.photoCards) {
         if (!photo.bounds.contains(mouse.x, mouse.y)) continue;
         if (app.photoClick.press(photo.id, mouse.time, mouse.x, mouse.y)) {
-            if (photo.kind == MediaKind::Video) {
-                openVideoViewer(app, photo.playbackUrl);
-            } else {
-                openPhotoViewer(app, photo);
-            }
+            openPhotoViewer(app, photo);
         }
         return true;
     }
@@ -2737,7 +2736,6 @@ int main()
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
-            if (handleVideoWindowEvent(app, event)) continue;
             if (handlePhotoWindowEvent(app, event)) continue;
             // XIM also receives protocol events on its own window.
             if (XFilterEvent(&event, None)) continue;
@@ -2866,7 +2864,6 @@ int main()
     }
     app.api.shutdown();
     app.assetLoader.shutdown();
-    closeVideoViewer(app);
     closePhotoViewer(app);
     if (app.qrImage) {
         app.qrImage->data = nullptr;
