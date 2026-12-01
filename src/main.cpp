@@ -436,6 +436,27 @@ struct App
         std::uint64_t uiId = 0;
     };
     std::vector<MessageHit> messageHits;
+    struct TextRunHit
+    {
+        qq::ui::ComposerBox bounds;
+        std::size_t start = 0;
+        std::size_t end = 0;
+    };
+    struct MessageTextLayout
+    {
+        std::uint64_t uiId = 0;
+        std::string text;
+        std::vector<TextRunHit> runs;
+    };
+    std::vector<MessageTextLayout> messageTextLayouts;
+    struct TextPosition
+    {
+        std::uint64_t uiId = 0;
+        std::size_t offset = 0;
+    };
+    std::optional<TextPosition> textAnchor;
+    std::optional<TextPosition> textFocus;
+    bool textSelecting = false;
     struct ReplyHit
     {
         qq::ui::ComposerBox bounds;
@@ -874,6 +895,8 @@ struct MessageRun
     std::string text;
     AvatarImage *face = nullptr;
     int width = 0;
+    std::size_t sourceStart = 0;
+    std::size_t sourceEnd = 0;
 };
 
 using MessageLine = std::vector<MessageRun>;
@@ -899,7 +922,9 @@ std::vector<MessageLine> wrapMessageText(App &app, const ChatItem::Message &mess
                     lines.emplace_back();
                     lineWidth = 0;
                 }
-                lines.back().push_back({{}, face, kFaceSide});
+                lines.back().push_back({
+                    {}, face, kFaceSide, start,
+                    offset + qq::facePlaceholder.size()});
                 lineWidth += kFaceSide;
                 offset += qq::facePlaceholder.size();
                 ++nextFace;
@@ -920,7 +945,9 @@ std::vector<MessageLine> wrapMessageText(App &app, const ChatItem::Message &mess
             const auto width = textWidth(app, app.bodyFont, combined);
             if (lineWidth - line.back().width + width <= maximumWidth) {
                 lineWidth += width - line.back().width;
-                line.back() = {combined, nullptr, width};
+                line.back().text = combined;
+                line.back().width = width;
+                line.back().sourceEnd = offset;
                 continue;
             }
             lines.emplace_back();
@@ -931,7 +958,8 @@ std::vector<MessageLine> wrapMessageText(App &app, const ChatItem::Message &mess
             lines.emplace_back();
             lineWidth = 0;
         }
-        lines.back().push_back({std::move(piece), nullptr, width});
+        lines.back().push_back({
+            std::move(piece), nullptr, width, start, offset});
         lineWidth += width;
     }
     return lines;
@@ -2083,7 +2111,7 @@ messageMenuEntries(const ChatItem::Message &message, bool selected,
         entries.push_back({"撤回", MessageMenuAction::Recall});
     }
     if (!message.recalled) {
-        entries.push_back({"复制文字", MessageMenuAction::Copy});
+        entries.push_back({"复制", MessageMenuAction::Copy});
     }
     if (message.reply && !message.recalled) {
         entries.push_back({"跳转到原消息", MessageMenuAction::JumpQuote});
@@ -2092,6 +2120,133 @@ messageMenuEntries(const ChatItem::Message &message, bool selected,
         selected ? "取消选择" : "选择消息",
         MessageMenuAction::ToggleSelect});
     return entries;
+}
+
+std::optional<std::size_t> textLayoutOrder(
+    const App &app, std::uint64_t uiId)
+{
+    for (std::size_t index = 0; index < app.messageTextLayouts.size(); ++index) {
+        if (app.messageTextLayouts[index].uiId == uiId) return index;
+    }
+    return std::nullopt;
+}
+
+bool hasTextSelection(const App &app)
+{
+    return app.textAnchor && app.textFocus
+        && (app.textAnchor->uiId != app.textFocus->uiId
+            || app.textAnchor->offset != app.textFocus->offset);
+}
+
+std::optional<App::TextPosition> textPositionAt(
+    App &app, int x, int y)
+{
+    for (const auto &layout : app.messageTextLayouts) {
+        for (const auto &run : layout.runs) {
+            if (y < run.bounds.y - 3 || y >= run.bounds.y + run.bounds.height + 3) {
+                continue;
+            }
+            if (x <= run.bounds.x) return App::TextPosition{layout.uiId, run.start};
+            if (x >= run.bounds.x + run.bounds.width) {
+                return App::TextPosition{layout.uiId, run.end};
+            }
+            const std::string local = layout.text.substr(
+                run.start, run.end - run.start);
+            std::size_t offset = 0;
+            std::size_t previous = 0;
+            int previousWidth = 0;
+            while (offset < local.size()) {
+                const std::size_t start = offset;
+                decodeUtf8(local, offset);
+                const int width = textWidth(app, app.bodyFont,
+                                            local.substr(0, offset));
+                if (x < run.bounds.x + (previousWidth + width) / 2) {
+                    return App::TextPosition{
+                        layout.uiId, run.start + previous};
+                }
+                previous = offset;
+                previousWidth = width;
+            }
+            return App::TextPosition{layout.uiId, run.end};
+        }
+    }
+    for (const auto &hit : app.messageHits) {
+        if (!hit.bounds.contains(x, y)) continue;
+        const auto order = textLayoutOrder(app, hit.uiId);
+        if (!order) continue;
+        const auto &layout = app.messageTextLayouts[*order];
+        if (layout.runs.empty()) {
+            return App::TextPosition{hit.uiId, 0};
+        }
+        if (x < layout.runs.front().bounds.x) {
+            return App::TextPosition{hit.uiId, layout.runs.front().start};
+        }
+        return App::TextPosition{hit.uiId, layout.runs.back().end};
+    }
+    return std::nullopt;
+}
+
+std::optional<std::pair<std::size_t, std::size_t>> selectedRunRange(
+    const App &app, std::size_t layoutIndex,
+    const App::TextRunHit &run)
+{
+    if (!app.textAnchor || !app.textFocus) return std::nullopt;
+    const auto anchorOrder = textLayoutOrder(app, app.textAnchor->uiId);
+    const auto focusOrder = textLayoutOrder(app, app.textFocus->uiId);
+    if (!anchorOrder || !focusOrder) return std::nullopt;
+    App::TextPosition first = *app.textAnchor;
+    App::TextPosition last = *app.textFocus;
+    std::size_t firstOrder = *anchorOrder;
+    std::size_t lastOrder = *focusOrder;
+    if (firstOrder > lastOrder
+        || (firstOrder == lastOrder && first.offset > last.offset)) {
+        std::swap(first, last);
+        std::swap(firstOrder, lastOrder);
+    }
+    if (layoutIndex < firstOrder || layoutIndex > lastOrder) {
+        return std::nullopt;
+    }
+    const auto &layout = app.messageTextLayouts[layoutIndex];
+    const std::size_t messageStart =
+        layoutIndex == firstOrder ? first.offset : 0;
+    const std::size_t messageEnd =
+        layoutIndex == lastOrder ? last.offset : layout.text.size();
+    if (messageEnd <= messageStart) return std::nullopt;
+    const std::size_t start = std::max(run.start, messageStart);
+    const std::size_t end = std::min(run.end, messageEnd);
+    if (end <= start) return std::nullopt;
+    return std::pair{start, end};
+}
+
+std::string selectedMessageText(const App &app)
+{
+    if (!hasTextSelection(app)) return {};
+    const auto anchorOrder = textLayoutOrder(app, app.textAnchor->uiId);
+    const auto focusOrder = textLayoutOrder(app, app.textFocus->uiId);
+    if (!anchorOrder || !focusOrder) return {};
+    App::TextPosition first = *app.textAnchor;
+    App::TextPosition last = *app.textFocus;
+    std::size_t firstOrder = *anchorOrder;
+    std::size_t lastOrder = *focusOrder;
+    if (firstOrder > lastOrder
+        || (firstOrder == lastOrder && first.offset > last.offset)) {
+        std::swap(first, last);
+        std::swap(firstOrder, lastOrder);
+    }
+    std::string result;
+    for (std::size_t index = firstOrder; index <= lastOrder; ++index) {
+        const auto &layout = app.messageTextLayouts[index];
+        const std::size_t start =
+            index == firstOrder ? std::min(first.offset, layout.text.size()) : 0;
+        const std::size_t end =
+            index == lastOrder ? std::min(last.offset, layout.text.size())
+                               : layout.text.size();
+        if (end > start) {
+            if (!result.empty()) result.push_back('\n');
+            result.append(layout.text.substr(start, end - start));
+        }
+    }
+    return result;
 }
 
 qq::ui::ComposerBox messageMenuItemBox(const App &app, int index)
@@ -2141,6 +2296,7 @@ void renderMain(App &app)
     app.forwardCards.clear();
     app.messageHits.clear();
     app.replyHits.clear();
+    app.messageTextLayouts.clear();
     app.animatedMedia.clear();
     app.nextAvatarRetry = Clock::time_point::max();
     const int width = app.windowWidth;
@@ -2848,9 +3004,52 @@ void renderMain(App &app)
                                        : bubble.file ? kFileCardHeight + 38
                                        : bubble.forward ? kForwardCardHeight + 38
                                        : 25);
+                std::size_t layoutIndex =
+                    app.messageTextLayouts.size();
+                if (!bubble.lines.empty() && message.uiId != 0) {
+                    const auto existing =
+                        textLayoutOrder(app, message.uiId);
+                    if (existing) {
+                        layoutIndex = *existing;
+                    } else {
+                        app.messageTextLayouts.push_back(
+                            {message.uiId, message.text, {}});
+                    }
+                }
                 for (const auto &line : bubble.lines) {
                     int textX = bubbleX + 18;
                     for (const auto &run : line) {
+                        const qq::ui::ComposerBox runBounds{
+                            textX, textY - 15, run.width, 21};
+                        if (!bubble.lines.empty() && message.uiId != 0) {
+                            app.messageTextLayouts[layoutIndex].runs.push_back({
+                                runBounds, run.sourceStart, run.sourceEnd});
+                        }
+                        if (const auto selected =
+                                selectedRunRange(app, layoutIndex,
+                                    {runBounds, run.sourceStart, run.sourceEnd})) {
+                            if (run.face) {
+                                XSetForeground(app.display, app.gc, 0x264f78);
+                                XFillRectangle(
+                                    app.display, app.canvas, app.gc,
+                                    textX, textY - 16, run.width, 20);
+                            } else {
+                                const std::size_t localStart =
+                                    selected->first - run.sourceStart;
+                                const std::size_t localEnd =
+                                    selected->second - run.sourceStart;
+                                const int startX = textX + textWidth(
+                                    app, app.bodyFont,
+                                    run.text.substr(0, localStart));
+                                const int endX = textX + textWidth(
+                                    app, app.bodyFont,
+                                    run.text.substr(0, localEnd));
+                                XSetForeground(app.display, app.gc, 0x264f78);
+                                XFillRectangle(app.display, app.canvas, app.gc,
+                                               startX, textY - 16,
+                                               std::max(1, endX - startX), 20);
+                            }
+                        }
                         if (run.face) drawFace(app, *run.face, textX, textY - 15, bubbleColor);
                         else drawText(app, app.bodyFont,
                                       incoming ? app.textColor : app.onPrimaryContainerColor,
@@ -2880,12 +3079,6 @@ void renderMain(App &app)
                     app.messageHits.push_back({
                         {bubbleX, bubbleY, bubble.width, bodyHeight},
                         message.uiId});
-                    if (app.selectedMessageId == message.uiId) {
-                        strokeRoundedRect(
-                            app, bubbleX - 2, bubbleY - 2,
-                            bubble.width + 4, bodyHeight + 4,
-                            incoming ? 20 : 8, kPrimary, 2);
-                    }
                 }
                 y += bubble.height + 10;
             }
@@ -3821,7 +4014,8 @@ bool handleMessageMenuClick(App &app, const XButtonEvent &mouse)
                     message->time, message->clientSequence);
             }
         } else if (action == MessageMenuAction::Copy) {
-            std::string text = message->text;
+            std::string text = hasTextSelection(app)
+                ? selectedMessageText(app) : message->text;
             if (text.empty()) {
                 text = message->mediaKind == MediaKind::Image ? "[图片]"
                     : message->mediaKind == MediaKind::Video ? "[视频]"
@@ -3853,6 +4047,7 @@ bool handleMessageClick(App &app, const XButtonEvent &mouse)
             return true;
         }
         if (mouse.button != Button1) return true;
+        const auto position = textPositionAt(app, mouse.x, mouse.y);
         const std::uint32_t elapsed =
             static_cast<std::uint32_t>(mouse.time - app.lastMessageClickTime);
         const bool doubleClick =
@@ -3860,6 +4055,11 @@ bool handleMessageClick(App &app, const XButtonEvent &mouse)
         app.selectedMessageId = hit.uiId;
         app.lastClickedMessage = hit.uiId;
         app.lastMessageClickTime = mouse.time;
+        if (position) {
+            app.textAnchor = position;
+            app.textFocus = position;
+            app.textSelecting = true;
+        }
         auto *message = messageByUiId(app, hit.uiId);
         if (doubleClick && message) startReply(app, *message);
         app.messageMenu.open = false;
@@ -3929,6 +4129,9 @@ void selectChat(App &app, int index)
         app.pendingReply = {};
         app.pendingJump.reset();
         app.selectedMessageId = 0;
+        app.textAnchor.reset();
+        app.textFocus.reset();
+        app.textSelecting = false;
         app.messageMenu.open = false;
     }
     if (app.selectedChat != index) {
@@ -4215,7 +4418,11 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.fileStates.clear();
     app.messageHits.clear();
     app.replyHits.clear();
+    app.messageTextLayouts.clear();
     app.selectedMessageId = 0;
+    app.textAnchor.reset();
+    app.textFocus.reset();
+    app.textSelecting = false;
     app.messageMenu.open = false;
     app.pendingReply = {};
     app.pendingJump.reset();
@@ -5026,6 +5233,14 @@ int main()
                 && app.page == Page::Main
                 && (event.xkey.state & ControlMask) != 0) {
                 const KeySym key = XLookupKeysym(&event.xkey, 0);
+                if ((key == XK_c || key == XK_C) && hasTextSelection(app)) {
+                    const std::string selected = selectedMessageText(app);
+                    if (!selected.empty()) {
+                        app.composer.copyTextToClipboard(
+                            selected, event.xkey.time);
+                    }
+                    continue;
+                }
                 if (key == XK_v || key == XK_V) {
                     if (auto image = qq::ui::clipboardImage()) {
                         std::vector<qq::ui::PickedImage> images;
@@ -5150,15 +5365,30 @@ int main()
                     }
                 } else if (mouse.button == Button1) {
                     app.selectedMessageId = 0;
+                    app.textAnchor.reset();
+                    app.textFocus.reset();
+                    app.textSelecting = false;
                     app.messageMenu.open = false;
                     app.composer.setFocused(false);
                 }
                 render(app);
             } else if (event.type == ButtonRelease && event.xbutton.window == app.window
                        && app.page == Page::Main) {
+                if (app.textSelecting && event.xbutton.button == Button1) {
+                    app.textSelecting = false;
+                }
                 if (app.composer.buttonRelease(event.xbutton)) render(app);
             } else if (event.type == MotionNotify && event.xmotion.window == app.window
                        && app.page == Page::Main) {
+                if (app.textSelecting
+                    && (event.xmotion.state & Button1Mask) != 0) {
+                    if (const auto position = textPositionAt(
+                            app, event.xmotion.x, event.xmotion.y)) {
+                        app.textFocus = position;
+                        render(app);
+                    }
+                    continue;
+                }
                 const int hover = attachmentAt(
                     app, event.xmotion.x, event.xmotion.y);
                 const bool hoverChanged = hover != app.attachmentHover;
