@@ -8,6 +8,8 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace qq::wtlogin {
@@ -32,6 +34,8 @@ public:
     using LoginCallback = std::function<void(const std::string &)>;
     using ContactCallback =
         std::function<void(std::uint64_t, const std::string &, const std::string &)>;
+    using GroupCallback =
+        std::function<void(std::uint64_t, const std::string &)>;
     using AvatarCallback =
         std::function<void(std::uint64_t, std::vector<std::uint8_t>)>;
     using ContactsDoneCallback =
@@ -42,6 +46,8 @@ public:
     using RecentCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &,
         std::int64_t)>;
+    using PinnedCallback = std::function<void(
+        int, std::uint64_t, int, const std::string &)>;
 
     QqLoginApi();
     ~QqLoginApi();
@@ -59,10 +65,12 @@ public:
     StateCallback onState;
     LoginCallback onLogin;
     ContactCallback onContact;
+    GroupCallback onGroup;
     AvatarCallback onAvatar;
     ContactsDoneCallback onContactsDone;
     MessageCallback onMessage;
     RecentCallback onRecent;
+    PinnedCallback onPinned;
 
 private:
     void workerLoop();
@@ -72,6 +80,7 @@ private:
     void enterOnline(std::uint64_t uin);
     void syncContacts(std::uint64_t uin);
     void messageLoop();
+    void requestAvatar(std::uint64_t uin, int type);
     void saveSession();
     void setState(State state, const std::string &message);
     void fail(const std::string &message);
@@ -94,4 +103,8 @@ private:
     };
     std::mutex outgoingMutex_;
     std::deque<OutgoingMessage> outgoing_;
+    std::unordered_map<std::string, std::uint64_t> uinByUid_;
+    std::unordered_set<std::uint64_t> requestedUserAvatars_;
+    std::unordered_set<std::uint64_t> requestedGroupAvatars_;
+    std::unordered_set<std::string> emittedPinned_;
 };

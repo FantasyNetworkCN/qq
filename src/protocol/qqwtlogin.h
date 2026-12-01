@@ -124,6 +124,20 @@ struct RecentChat
     std::int64_t lastActivity = 0;
 };
 
+struct ChatGroup
+{
+    std::uint64_t uin = 0;
+    std::string name;
+};
+
+struct PinnedChat
+{
+    int type = 0;
+    std::uint64_t uin = 0;
+    std::string uid;
+    std::int64_t timestamp = 0;
+};
+
 class Session
 {
 public:
@@ -139,6 +153,7 @@ public:
     LoginResult finishLogin(const PollResult &pollResult);
     bool registerOnline(std::string &message);
     std::vector<ChatContact> fetchChatContacts();
+    std::vector<ChatGroup> fetchChatGroups();
     std::vector<std::uint8_t> requestService(
         const std::string &command, const std::vector<std::uint8_t> &payload);
     std::uint64_t sendTextMessage(std::uint64_t peerUin,
@@ -151,6 +166,8 @@ public:
     static IncomingMessage parseMessagePush(
         const std::vector<std::uint8_t> &payload, std::uint64_t selfUin);
     static std::vector<RecentChat> parseInfoSyncPush(
+        const std::vector<std::uint8_t> &payload);
+    static std::vector<PinnedChat> parseInfoSyncPinned(
         const std::vector<std::uint8_t> &payload);
 
     const SessionState &state() const;

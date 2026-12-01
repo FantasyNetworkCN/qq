@@ -69,6 +69,8 @@ struct ChatItem
     };
     std::vector<Message> messages;
     std::int64_t lastActivity = 0;
+    bool pinned = false;
+    int pinnedRank = 0;
 };
 
 struct App
@@ -98,6 +100,7 @@ struct App
         std::string name;
     };
     std::unordered_map<std::uint64_t, ContactInfo> contacts;
+    std::unordered_map<std::string, std::uint64_t> uidToUin;
     std::vector<ChatItem> chats;
     int selectedChat = -1;
     int chatScroll = 0;
@@ -126,17 +129,26 @@ std::vector<ChatItem>::iterator findChat(App &app, std::uint64_t uin, int type)
 void reorderChats(App &app)
 {
     std::uint64_t selectedUin = 0;
+    int selectedType = 0;
     if (app.selectedChat >= 0
         && static_cast<std::size_t>(app.selectedChat) < app.chats.size()) {
         selectedUin = app.chats[app.selectedChat].uin;
+        selectedType = app.chats[app.selectedChat].type;
     }
     std::stable_sort(app.chats.begin(), app.chats.end(),
                      [](const ChatItem &left, const ChatItem &right) {
+                         if (left.pinned != right.pinned) {
+                             return left.pinned;
+                         }
+                         if (left.pinned && left.pinnedRank != right.pinnedRank) {
+                             return left.pinnedRank < right.pinnedRank;
+                         }
                          return left.lastActivity > right.lastActivity;
                      });
     if (selectedUin != 0) {
         for (std::size_t i = 0; i < app.chats.size(); ++i) {
-            if (app.chats[i].uin == selectedUin) {
+            if (app.chats[i].uin == selectedUin
+                && app.chats[i].type == selectedType) {
                 app.selectedChat = static_cast<int>(i);
                 break;
             }
@@ -345,8 +357,6 @@ void renderMain(App &app)
 
     drawAvatar(app, app.selfAvatar, 34, 31, 20, "Q");
     drawText(app, app.titleFont, app.textColor, 64, 36, "消息");
-    drawText(app, app.bodyFont, app.mutedColor, 64, 56,
-             app.accountUin.empty() ? "QQ" : "QQ号  " + app.accountUin);
 
     fillRoundedRect(app, 16, 76, kSidebarWidth - 32, 40, 20, kPanel);
     drawText(app, app.bodyFont, app.mutedColor, 36, 102, "搜索");
@@ -375,6 +385,10 @@ void renderMain(App &app)
             drawText(app, app.titleFont, app.textColor, 92, y + 30,
                      chat.name.size() > 20 ? chat.name.substr(0, 20) + "…"
                                            : chat.name);
+            if (chat.pinned) {
+                drawText(app, app.bodyFont, app.mutedColor,
+                         kSidebarWidth - 54, y + 30, "置顶");
+            }
             drawText(app, app.bodyFont, app.mutedColor, 92, y + 53,
                      !chat.preview.empty()
                          ? chat.preview.substr(
@@ -403,9 +417,6 @@ void renderMain(App &app)
              selected ? selected->name : "会话");
     drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 28, 56,
              selected ? "QQ号 " + std::to_string(selected->uin) : app.syncMessage);
-    drawText(app, app.bodyFont, app.mutedColor, kMainWidth - 238, 39,
-             "QQ号  " + (app.accountUin.empty() ? std::string("未知")
-                                                : app.accountUin));
 
     if (selected) {
         if (selected->messages.empty()) {
@@ -527,6 +538,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.page = Page::Main;
     app.chats.clear();
     app.contacts.clear();
+    app.uidToUin.clear();
     app.selectedChat = -1;
     app.chatScroll = 0;
     app.contactsLoaded = false;
@@ -671,6 +683,7 @@ int main()
     app.api.onContact = [&app](std::uint64_t uin, const std::string &name,
                                const std::string &uid) {
         app.contacts[uin] = {uid, name};
+        if (!uid.empty()) app.uidToUin[uid] = uin;
         for (auto &chat : app.chats) {
             if (chat.uin != uin) continue;
             if (chat.uid.empty()) chat.uid = uid;
@@ -679,6 +692,12 @@ int main()
                                                   : "QQ " + std::to_string(uin))) {
                 chat.name = name;
             }
+        }
+    };
+    app.api.onGroup = [&app](std::uint64_t uin, const std::string &name) {
+        app.contacts[uin] = {"", name};
+        for (auto &chat : app.chats) {
+            if (chat.type == 82 && chat.uin == uin) chat.name = name;
         }
     };
     app.api.onAvatar = [&app](std::uint64_t uin,
@@ -698,8 +717,8 @@ int main()
                                     const std::string &message) {
         app.contactsLoaded = true;
         app.syncMessage = message.empty()
-            ? "已同步 " + std::to_string(count) + " 个联系人"
-            : message + "，" + std::to_string(count) + " 个联系人";
+            ? "已同步 " + std::to_string(count) + " 项资料"
+            : message + "，" + std::to_string(count) + " 项资料";
         if (!app.chats.empty()) {
             constexpr int visibleRows = 6;
             if (app.selectedChat < app.chatScroll) {
@@ -789,6 +808,42 @@ int main()
         iterator->type = type;
         iterator->lastActivity = std::max(iterator->lastActivity, time);
         if (!lastText.empty()) iterator->preview = lastText;
+        if (app.selectedChat < 0) {
+            app.selectedChat =
+                static_cast<int>(std::distance(app.chats.begin(), iterator));
+        }
+        reorderChats(app);
+        if (app.page == Page::Main) render(app);
+    };
+    app.api.onPinned = [&app](int order, int type, std::uint64_t uin,
+                              const std::string &uid) {
+        std::string resolvedUid = uid;
+        if (uin == 0 && !resolvedUid.empty()) {
+            const auto resolved = app.uidToUin.find(resolvedUid);
+            if (resolved == app.uidToUin.end()) return;
+            uin = resolved->second;
+        }
+        if (uin == 0) return;
+
+        auto iterator = findChat(app, uin, type);
+        if (iterator == app.chats.end()) {
+            std::string name;
+            const auto contact = app.contacts.find(uin);
+            if (contact != app.contacts.end()) {
+                name = contact->second.name;
+                if (resolvedUid.empty()) resolvedUid = contact->second.uid;
+            }
+            if (name.empty()) {
+                name = (type == 82 ? "群聊 " : "QQ ") + std::to_string(uin);
+            }
+            app.chats.push_back(ChatItem{
+                uin, resolvedUid, name, nullptr, type, "", {}, 0, true, order});
+            iterator = std::prev(app.chats.end());
+        } else {
+            iterator->pinned = true;
+            iterator->pinnedRank = order;
+            if (iterator->uid.empty()) iterator->uid = resolvedUid;
+        }
         if (app.selectedChat < 0) {
             app.selectedChat =
                 static_cast<int>(std::distance(app.chats.begin(), iterator));

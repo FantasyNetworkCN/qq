@@ -849,6 +849,41 @@ Bytes buildFriendListRequest(const Bytes &cookie = {})
     return oidb.take();
 }
 
+Bytes buildGroupListRequest()
+{
+    BinaryWriter fields1;
+    for (const int field :
+         {1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+          19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 5001,
+          5002, 5003}) {
+        writeProtoUInt(fields1, field, 1);
+    }
+    BinaryWriter fields2;
+    for (int field = 1; field <= 8; ++field) {
+        writeProtoUInt(fields2, field, 1);
+    }
+    BinaryWriter fields3;
+    writeProtoUInt(fields3, 5, 1);
+    writeProtoUInt(fields3, 6, 1);
+
+    BinaryWriter config;
+    writeProtoMessage(config, 1, fields1.data());
+    writeProtoMessage(config, 2, fields2.data());
+    writeProtoMessage(config, 3, fields3.data());
+
+    BinaryWriter request;
+    writeProtoMessage(request, 1, config.data());
+
+    BinaryWriter oidb;
+    writeProtoUInt(oidb, 1, 0x0fe5);
+    writeProtoUInt(oidb, 2, 2);
+    writeProtoUInt(oidb, 3, 0);
+    writeProtoMessage(oidb, 4, request.data());
+    writeProtoString(oidb, 5, "");
+    writeProtoUInt(oidb, 12, 0);
+    return oidb.take();
+}
+
 struct FriendListPage
 {
     std::vector<ChatContact> contacts;
@@ -1029,6 +1064,53 @@ FriendListPage parseFriendListPayload(const Bytes &payload)
                          return order == UCOL_LESS;
                      });
     return page;
+}
+
+std::vector<ChatGroup> parseGroupListPayload(const Bytes &payload)
+{
+    std::uint64_t result = 0;
+    std::string message;
+    Bytes body;
+    for (const auto &field : parseProtoFields(payload)) {
+        if (field.number == 3 && field.wire == 0) result = field.value;
+        if (field.number == 4 && field.wire == 2) body = field.data;
+        if (field.number == 5 && field.wire == 2) {
+            message.assign(field.data.begin(), field.data.end());
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error("QQ group list error " + std::to_string(result)
+                                 + (message.empty() ? "" : ": " + message));
+    }
+
+    std::vector<ChatGroup> groups;
+    for (const auto &field : parseProtoFields(body)) {
+        if (field.number != 2 || field.wire != 2) continue;
+        ChatGroup group;
+        std::string remark;
+        for (const auto &entry : parseProtoFields(field.data)) {
+            if (entry.number == 3 && entry.wire == 0) {
+                group.uin = entry.value;
+            } else if (entry.number == 4 && entry.wire == 2) {
+                for (const auto &info : parseProtoFields(entry.data)) {
+                    if (info.number == 5 && info.wire == 2) {
+                        group.name.assign(info.data.begin(), info.data.end());
+                    }
+                }
+            } else if (entry.number == 5 && entry.wire == 2) {
+                for (const auto &custom : parseProtoFields(entry.data)) {
+                    if (custom.number == 3 && custom.wire == 2) {
+                        remark.assign(custom.data.begin(), custom.data.end());
+                    }
+                }
+            }
+        }
+        if (group.uin == 0) continue;
+        if (!remark.empty()) group.name = std::move(remark);
+        if (group.name.empty()) group.name = std::to_string(group.uin);
+        groups.push_back(std::move(group));
+    }
+    return groups;
 }
 
 Bytes buildSendTextPayload(std::uint64_t peerUin, const std::string &peerUid,
@@ -1513,6 +1595,37 @@ std::vector<ChatContact> Session::fetchChatContacts()
     return contacts;
 }
 
+std::vector<ChatGroup> Session::fetchChatGroups()
+{
+    if (!socket_.isOpen() && !connect()) {
+        throw std::runtime_error("QQ transport is not connected");
+    }
+    sequence_ += 1;
+    constexpr std::string_view target = "OidbSvcTrpcTcp.0xfe5_2";
+    const Bytes frame = buildD2ServiceRequest(
+        appInfo_, state_, std::string(target), buildGroupListRequest(),
+        sequence_);
+    if (!socket_.writeAll(frame)) {
+        throw std::runtime_error("failed to request QQ group list");
+    }
+    ServiceMessage response;
+    bool matched = false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        response = parseD2ServiceFrame(receiveServiceFrame(), state_);
+        if (response.command == target) {
+            matched = true;
+            break;
+        }
+        queuePush(response.command, response.payload);
+        if (response.sequence == static_cast<std::uint32_t>(sequence_)) {
+            matched = true;
+            break;
+        }
+    }
+    if (!matched) throw std::runtime_error("QQ group response timed out");
+    return parseGroupListPayload(response.payload);
+}
+
 Bytes Session::requestService(const std::string &command,
                               const Bytes &payload)
 {
@@ -1806,6 +1919,43 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
                      [](const RecentChat &left, const RecentChat &right) {
                          return left.lastActivity > right.lastActivity;
                      });
+    return result;
+}
+
+std::vector<PinnedChat> Session::parseInfoSyncPinned(const Bytes &payload)
+{
+    std::vector<PinnedChat> result;
+    for (const auto &field : parseProtoFields(payload)) {
+        if (field.number != 12 || field.wire != 2) continue;
+        for (const auto &entry : parseProtoFields(field.data)) {
+            PinnedChat chat;
+            if ((entry.number == 1 || entry.number == 2)
+                && entry.wire == 2) {
+                chat.type = 166;
+                for (const auto &value : parseProtoFields(entry.data)) {
+                    if (value.number == 1 && value.wire == 2) {
+                        chat.uid.assign(value.data.begin(), value.data.end());
+                    } else if (value.number == 2 && value.wire == 0) {
+                        chat.timestamp =
+                            static_cast<std::int64_t>(value.value);
+                    }
+                }
+            } else if (entry.number == 3 && entry.wire == 2) {
+                chat.type = 82;
+                for (const auto &value : parseProtoFields(entry.data)) {
+                    if (value.number == 1 && value.wire == 0) {
+                        chat.uin = value.value;
+                    } else if (value.number == 2 && value.wire == 0) {
+                        chat.timestamp =
+                            static_cast<std::int64_t>(value.value);
+                    }
+                }
+            }
+            if ((chat.uin != 0 || !chat.uid.empty()) && chat.type != 0) {
+                result.push_back(std::move(chat));
+            }
+        }
+    }
     return result;
 }
 

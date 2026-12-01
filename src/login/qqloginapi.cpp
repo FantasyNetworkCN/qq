@@ -375,6 +375,13 @@ void QqLoginApi::readEvents()
                 }
             } catch (const std::exception &) {
             }
+        } else if (kind == "group" && fields.size() >= 3) {
+            try {
+                const std::uint64_t uin =
+                    std::stoull(std::string(fields[1]));
+                if (onGroup) onGroup(uin, std::string(fields[2]));
+            } catch (const std::exception &) {
+            }
         } else if (kind == "avatar" && fields.size() >= 3) {
             try {
                 const std::uint64_t uin =
@@ -432,6 +439,17 @@ void QqLoginApi::readEvents()
                 const std::string lastText(fields[4]);
                 const std::int64_t time = std::stoll(std::string(fields[5]));
                 if (onRecent) onRecent(uin, type, name, lastText, time);
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "pinned" && fields.size() >= 5) {
+            try {
+                const int order = std::stoi(std::string(fields[1]));
+                const int type = std::stoi(std::string(fields[2]));
+                const std::uint64_t uin =
+                    std::stoull(std::string(fields[3]));
+                if (onPinned) {
+                    onPinned(order, type, uin, std::string(fields[4]));
+                }
             } catch (const std::exception &) {
             }
         } else if (kind == "cancelled") {
@@ -545,6 +563,9 @@ void QqLoginApi::workerLoop()
 
 void QqLoginApi::enterOnline(std::uint64_t uin)
 {
+    emittedPinned_.clear();
+    requestedUserAvatars_.clear();
+    requestedGroupAvatars_.clear();
     std::string onlineMessage;
     if (!session_->registerOnline(onlineMessage)) {
         throw std::runtime_error(
@@ -561,28 +582,28 @@ void QqLoginApi::syncContacts(std::uint64_t uin)
 {
     try {
         const auto contacts = session_->fetchChatContacts();
-        emitEvent("contacts_begin\t" + std::to_string(contacts.size()));
+        const auto groups = session_->fetchChatGroups();
+        uinByUid_.clear();
+        emitEvent("contacts_begin\t"
+                  + std::to_string(contacts.size() + groups.size()));
         const auto selfAvatar = qq::avatar::fetchPng(uin);
         if (!selfAvatar.empty()) {
             emitEvent("avatar\t" + std::to_string(uin) + "\t"
                       + encodeBase64(selfAvatar));
         }
         for (const auto &contact : contacts) {
+            if (!contact.uid.empty()) uinByUid_[contact.uid] = contact.uin;
             emitEvent("contact\t" + std::to_string(contact.uin) + "\t"
                       + cleanField(contact.nickname) + "\t"
                       + cleanField(contact.uid));
         }
-        const std::size_t avatarCount =
-            std::min<std::size_t>(contacts.size(), 32);
-        for (std::size_t i = 0; i < avatarCount; ++i) {
-            const auto image = qq::avatar::fetchPng(contacts[i].uin);
-            if (!image.empty()) {
-                emitEvent("avatar\t" + std::to_string(contacts[i].uin) + "\t"
-                          + encodeBase64(image));
-            }
+        for (const auto &group : groups) {
+            emitEvent("group\t" + std::to_string(group.uin) + "\t"
+                      + cleanField(group.name));
         }
-        emitEvent("contacts_done\t" + std::to_string(contacts.size())
-                  + "\t同步完成");
+        emitEvent("contacts_done\t"
+                  + std::to_string(contacts.size() + groups.size())
+                  + "\t好友与群列表同步完成");
     } catch (const std::exception &error) {
         emitEvent("contacts_done\t0\t" + cleanField(error.what()));
     }
@@ -648,6 +669,26 @@ void QqLoginApi::messageLoop()
                             + cleanField(message.text));
                     }
                 } else {
+                    int pinnedOrder = 0;
+                    const auto pinned =
+                        qq::wtlogin::Session::parseInfoSyncPinned(payload);
+                    for (const auto &chat : pinned) {
+                        std::uint64_t uin = chat.uin;
+                        if (uin == 0) {
+                            const auto resolved = uinByUid_.find(chat.uid);
+                            if (resolved == uinByUid_.end()) continue;
+                            uin = resolved->second;
+                        }
+                        const std::string key = std::to_string(chat.type)
+                            + ":" + std::to_string(uin);
+                        if (!emittedPinned_.insert(key).second) continue;
+                        emitEvent(
+                            "pinned\t" + std::to_string(pinnedOrder++) + "\t"
+                            + std::to_string(chat.type) + "\t"
+                            + std::to_string(uin) + "\t"
+                            + cleanField(chat.uid));
+                        requestAvatar(uin, chat.type);
+                    }
                     const auto recent =
                         qq::wtlogin::Session::parseInfoSyncPush(payload);
                     for (const auto &chat : recent) {
@@ -657,6 +698,7 @@ void QqLoginApi::messageLoop()
                             + cleanField(chat.name) + "\t"
                             + cleanField(chat.lastText) + "\t"
                             + std::to_string(chat.lastActivity));
+                        requestAvatar(chat.uin, chat.type);
                     }
                 }
             }
@@ -666,6 +708,23 @@ void QqLoginApi::messageLoop()
             if (!session_->isOpen()) return;
         }
     }
+}
+
+void QqLoginApi::requestAvatar(std::uint64_t uin, int type)
+{
+    if (uin == 0) return;
+    auto &requested =
+        type == 82 ? requestedGroupAvatars_ : requestedUserAvatars_;
+    if (!requested.insert(uin).second) return;
+    const auto image =
+        type == 82 ? qq::avatar::fetchGroupPng(uin)
+                   : qq::avatar::fetchPng(uin);
+    if (image.empty()) {
+        requested.erase(uin);
+        return;
+    }
+    emitEvent("avatar\t" + std::to_string(uin) + "\t"
+              + encodeBase64(image));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)

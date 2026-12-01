@@ -628,6 +628,34 @@ void testInfoSyncParsing()
             "recent direct chat data mismatch");
 }
 
+void testPinnedChatParsing()
+{
+    qq::BinaryWriter user;
+    writeProtoString(user, 1, "u_pinned_friend");
+    writeProtoUInt(user, 2, 1785701377);
+    qq::BinaryWriter group;
+    writeProtoUInt(group, 1, 710443830);
+    writeProtoUInt(group, 2, 1772826667);
+
+    qq::BinaryWriter pinned;
+    writeProtoMessage(pinned, 1, user.data());
+    writeProtoMessage(pinned, 3, group.data());
+    qq::BinaryWriter push;
+    writeProtoMessage(push, 12, pinned.data());
+
+    const auto chats =
+        qq::wtlogin::Session::parseInfoSyncPinned(push.take());
+    require(chats.size() == 2, "pinned chat count mismatch");
+    require(chats[0].type == 166 && chats[0].uin == 0
+                && chats[0].uid == "u_pinned_friend"
+                && chats[0].timestamp == 1785701377,
+            "pinned friend data mismatch");
+    require(chats[1].type == 82 && chats[1].uin == 710443830
+                && chats[1].uid.empty()
+                && chats[1].timestamp == 1772826667,
+            "pinned group data mismatch");
+}
+
 void testSecuritySignature()
 {
     const std::string machineId(32, '1');
@@ -807,6 +835,7 @@ int main(int argc, char **argv)
         testSendMessagePayload();
         testMessagePushParsing();
         testInfoSyncParsing();
+        testPinnedChatParsing();
         testCode2dResponse();
         testLoginResponse();
         testQrPng();

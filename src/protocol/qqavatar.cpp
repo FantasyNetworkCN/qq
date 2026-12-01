@@ -210,4 +210,29 @@ std::vector<std::uint8_t> fetchPng(std::uint64_t uin, int size)
     return {};
 }
 
+std::vector<std::uint8_t> fetchGroupPng(std::uint64_t groupUin, int size)
+{
+    if (groupUin == 0 || size <= 0 || size > 640) return {};
+    const std::string id = std::to_string(groupUin);
+    const std::string path = "/gh/" + id + "/" + id + "/"
+        + std::to_string(size);
+    const std::vector<std::uint8_t> response =
+        httpsGet("p.qlogo.cn", path);
+    if (response.empty()) return {};
+
+    try {
+        if (response.size() >= 3 && response[0] == 0xff
+            && response[1] == 0xd8 && response[2] == 0xff) {
+            return decodeJpeg(response);
+        }
+        if (response.size() >= 8 && response[0] == 0x89
+            && response[1] == 'P' && response[2] == 'N'
+            && response[3] == 'G') {
+            return response;
+        }
+    } catch (const std::exception &) {
+    }
+    return {};
+}
+
 } // namespace qq::avatar
