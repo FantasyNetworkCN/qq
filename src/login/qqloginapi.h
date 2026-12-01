@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -47,7 +48,7 @@ public:
         std::uint64_t, int, std::uint64_t, std::int64_t,
         const std::string &, const std::string &, const std::string &,
         bool, bool, qq::MediaKind, const std::string &, bool, std::uint64_t,
-        std::vector<qq::FaceSpan>)>;
+        std::vector<qq::FaceSpan>, std::optional<qq::ReplyQuote>)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using RecentCallback = std::function<void(

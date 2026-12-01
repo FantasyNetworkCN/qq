@@ -128,6 +128,10 @@ if(BUILD_TESTING)
     target_include_directories(qq_chat_history_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
     add_test(NAME qq_chat_history_tests COMMAND qq_chat_history_tests)
 
+    add_executable(qq_photo_viewer_tests tests/test_photo_viewer.cpp)
+    target_include_directories(qq_photo_viewer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME qq_photo_viewer_tests COMMAND qq_photo_viewer_tests)
+
     add_executable(qq_protocol_tests
             tests/test_protocol.cpp
             src/protocol/qqcrypto.cpp

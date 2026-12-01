@@ -10,7 +10,7 @@
 
 namespace qq::ui {
 namespace {
-constexpr std::array<std::size_t, 2> maxRequests{48, 16};
+constexpr std::array<std::size_t, 3> maxRequests{48, 16, 1};
 constexpr std::size_t maxResults = 4;
 }
 
@@ -36,7 +36,8 @@ bool ImageLoader::start()
 void ImageLoader::request(Key key, const std::string &url, Priority priority)
 {
     if (key.id == 0 || eventFd_ < 0) return;
-    const std::size_t lane = key.kind == Kind::Thumbnail ? 1 : 0;
+    const std::size_t lane = key.kind == Kind::Preview ? 2
+        : key.kind == Kind::Thumbnail ? 1 : 0;
     {
         const std::lock_guard lock(mutex_);
         const auto matches = [key](const auto &item) { return item.key == key; };
@@ -52,8 +53,9 @@ void ImageLoader::request(Key key, const std::string &url, Priority priority)
             return;
         }
         if (pending.size() >= maxRequests[lane]) {
-            if (priority != Priority::VisibleSender
-                || pending.back().priority == Priority::VisibleSender) return;
+            // Only the most recently opened preview is still useful.
+            if (key.kind != Kind::Preview && (priority != Priority::VisibleSender
+                || pending.back().priority == Priority::VisibleSender)) return;
             pending.pop_back();
         }
         if (priority == Priority::VisibleSender) pending.push_front({key, {}, priority});

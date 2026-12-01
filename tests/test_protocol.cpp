@@ -660,6 +660,85 @@ void testMixedRichText()
             "classic and NT face IDs must remain attached to their text positions");
 }
 
+void testReplyQuote()
+{
+    constexpr std::uint64_t author = 1234;
+    constexpr std::uint64_t quoteSequence = 99;
+    auto appendText = [](qq::BinaryWriter &rich, const std::string &text) {
+        qq::BinaryWriter elem;
+        writeProtoString(elem, 1, text);
+        addRichElement(rich, 1, elem.data());
+    };
+    auto appendMention = [](qq::BinaryWriter &rich, const std::string &text,
+                            std::uint32_t legacy, std::uint32_t target) {
+        qq::BinaryWriter wire;
+        writeProtoUInt(wire, 3, 2);
+        if (target) writeProtoUInt(wire, 4, target);
+        Bytes attr(13);
+        for (int i = 0; i != 4; ++i) attr[7 + i] = (legacy >> (24 - 8 * i)) & 255;
+        qq::BinaryWriter elem;
+        writeProtoString(elem, 1, text);
+        writeProtoMessage(elem, 3, attr);
+        writeProtoMessage(elem, 12, wire.data());
+        addRichElement(rich, 1, elem.data());
+    };
+    auto appendQuote = [&](qq::BinaryWriter &rich, bool includeContent) {
+        qq::BinaryWriter quote;
+        writeProtoUInt(quote, 1, quoteSequence);
+        writeProtoUInt(quote, 2, author);
+        if (includeContent) {
+            qq::BinaryWriter text;
+            writeProtoString(text, 1, "原消息\n第二行");
+            qq::BinaryWriter elem;
+            writeProtoMessage(elem, 1, text.data());
+            writeProtoMessage(quote, 5, elem.data());
+        }
+        addRichElement(rich, 45, quote.data());
+    };
+    auto parse = [](const qq::BinaryWriter &rich) {
+        return qq::wtlogin::Session::parseMessagePush(
+            messagePush(richGroupMessage(200, 300, 100, rich.data())), 0);
+    };
+    for (const auto duplicateTarget : {std::uint32_t{0}, std::uint32_t{author}}) {
+        qq::BinaryWriter rich;
+        appendQuote(rich, true);
+        addRichElement(rich, 37, {});
+        addRichElement(rich, 9, {});
+        appendMention(rich, "@被回复人", author, 0);
+        appendText(rich, " ");
+        appendMention(rich, "@被回复人", author, duplicateTarget);
+        appendText(rich, " ");
+        appendMention(rich, "@另一个人", 5678, 5678);
+        appendText(rich, " 回复正文");
+        const auto reply = parse(rich);
+        require(reply.reply == qq::ReplyQuote{quoteSequence, author, "原消息 第二行"},
+                "quoted sender, sequence or preview was lost");
+        require(reply.text == "@另一个人 回复正文",
+                "reply compatibility mentions leaked, or an explicit mention was discarded");
+    }
+
+    qq::BinaryWriter onlyQuote;
+    appendQuote(onlyQuote, false);
+    appendMention(onlyQuote, "@被回复人", author, 0);
+    appendText(onlyQuote, " \t");
+    require(parse(onlyQuote).reply == qq::ReplyQuote{quoteSequence, author, ""}
+                && parse(onlyQuote).text.empty(),
+            "reply without a body should keep a quote instead of a phantom mention");
+    appendMention(onlyQuote, "@被回复人", author, author);
+    appendText(onlyQuote, " ");
+    appendMention(onlyQuote, "@被回复人", author, author);
+    appendText(onlyQuote, " 我另外提到你");
+    require(parse(onlyQuote).text == "@被回复人 我另外提到你",
+            "only the first repeated addressee belongs to the reply prefix");
+
+    qq::BinaryWriter explicitOnly;
+    appendQuote(explicitOnly, true);
+    appendMention(explicitOnly, "@被回复人", author, author);
+    appendText(explicitOnly, " 看这里");
+    require(parse(explicitOnly).text == "@被回复人 看这里",
+            "an ordinary mention must not be discarded without the auto-mention prefix");
+}
+
 void testGroupHistory()
 {
     using qq::wtlogin::buildGroupHistoryRequest;
@@ -1070,6 +1149,7 @@ int main(int argc, char **argv)
         testSendMessagePayload();
         testMessagePushParsing();
         testMixedRichText();
+        testReplyQuote();
         testGroupHistory();
         testDirectHistory();
         testInfoSyncParsing();

@@ -18,7 +18,7 @@ namespace qq::ui {
 class ImageLoader
 {
 public:
-    enum class Kind { UserAvatar, GroupAvatar, Thumbnail };
+    enum class Kind { UserAvatar, GroupAvatar, Thumbnail, Preview };
     enum class Priority { Normal, VisibleSender };
     struct Key
     {
@@ -45,12 +45,12 @@ private:
 
     Fetch fetch_;
     int eventFd_ = -1;
-    std::array<std::thread, 2> workers_;
+    std::array<std::thread, 3> workers_;
     std::mutex mutex_;
     std::condition_variable changed_;
     bool stopping_ = false;
-    std::array<std::deque<Request>, 2> requests_;
-    std::array<std::optional<Key>, 2> active_;
+    std::array<std::deque<Request>, 3> requests_;
+    std::array<std::optional<Key>, 3> active_;
     std::deque<Result> results_;
 };
 

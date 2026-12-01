@@ -754,11 +754,14 @@ std::string readProtoStringAt(const Bytes &data, std::span<const int> path)
     return {};
 }
 
-void parseRichText(const Bytes &richText, IncomingMessage &message)
+void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowReply = true)
 {
     std::string fallback;
     MediaKind fallbackKind = MediaKind::NoMedia;
     bool modernMedia = false;
+    enum class ReplyPrefix { Outside, Leading, Automatic, Duplicate };
+    auto replyPrefix = ReplyPrefix::Outside;
+    std::string automaticMention;
     auto remember = [&](std::string label, MediaKind kind = MediaKind::NoMedia) {
         if (fallback.empty() || (fallbackKind == MediaKind::NoMedia && kind != MediaKind::NoMedia)) {
             fallback = std::move(label);
@@ -795,10 +798,63 @@ void parseRichText(const Bytes &richText, IncomingMessage &message)
         try {
             for (const auto &element : parseProtoFields(field.data)) {
                 if (element.wire != 2) continue;
+                // Flags and extra sender metadata can occur between SrcMsg
+                // and the first text element; they are not user content.
+                if (element.number != 1 && element.number != 45
+                    && element.number != 9 && element.number != 16 && element.number != 37) {
+                    replyPrefix = ReplyPrefix::Outside;
+                }
                 switch (element.number) {
-                case 1: // The mention display and its following text are separate runs.
-                    message.text += readProtoStringAt(element.data, std::array{1});
+                case 1: {
+                    std::string text;
+                    std::uint64_t mentionType = 0, target = 0, legacyTarget = 0;
+                    const bool afterQuote = replyPrefix != ReplyPrefix::Outside;
+                    for (const auto &entry : parseProtoFields(element.data)) {
+                        if (entry.number == 1 && entry.wire == 2) {
+                            text.assign(entry.data.begin(), entry.data.end());
+                        } else if (afterQuote && entry.number == 3 && entry.wire == 2
+                                   && entry.data.size() >= 11) {
+                            for (std::size_t i = 7; i < 11; ++i) {
+                                legacyTarget = (legacyTarget << 8) | entry.data[i];
+                            }
+                        } else if (afterQuote && entry.number == 12 && entry.wire == 2) {
+                            try {
+                                for (const auto &extra : parseProtoFields(entry.data)) {
+                                    if (extra.number == 3 && extra.wire == 0) mentionType = extra.value;
+                                    if (extra.number == 4 && extra.wire == 0) target = extra.value;
+                                }
+                            } catch (const std::out_of_range &) {
+                            } catch (const std::runtime_error &) {
+                            }
+                        }
+                    }
+                    if (afterQuote) {
+                        const auto sender = message.reply->sender;
+                        const bool matchesSender = !sender
+                            || ((!target || target == sender)
+                                && (!legacyTarget || legacyTarget == sender));
+                        if (mentionType == 2 && matchesSender && text.starts_with('@')) {
+                            if (replyPrefix == ReplyPrefix::Leading && target == 0
+                                && (sender == 0 || legacyTarget == sender)) {
+                                automaticMention = text;
+                                replyPrefix = ReplyPrefix::Automatic;
+                                break;
+                            }
+                            // Some replies repeat the leading addressee in a second
+                            // text element, with either the legacy or NT UIN set.
+                            if (replyPrefix == ReplyPrefix::Automatic && text == automaticMention
+                                && (target || legacyTarget)) {
+                                replyPrefix = ReplyPrefix::Duplicate;
+                                break;
+                            }
+                        }
+                        const bool blank = text.find_first_not_of(" \t\r\n") == std::string::npos;
+                        if (blank && mentionType == 0 && legacyTarget == 0) break;
+                        replyPrefix = ReplyPrefix::Outside;
+                    }
+                    message.text += text;
                     break;
+                }
                 case 2: {
                     std::uint64_t id = 0; // Face 0 is the protobuf default.
                     for (const auto &face : parseProtoFields(element.data)) {
@@ -824,7 +880,43 @@ void parseRichText(const Bytes &richText, IncomingMessage &message)
                 }
                 case 12: remember("[卡片消息]"); break;
                 case 19: remember("[视频]", MediaKind::Video); break;
-                case 45: remember("[回复消息]"); break;
+                case 45: {
+                    if (!allowReply || message.reply) break;
+                    ReplyQuote reply;
+                    BinaryWriter quotedRichText;
+                    for (const auto &entry : parseProtoFields(element.data)) {
+                        if (entry.number == 1 && entry.wire == 0 && !reply.sequence) {
+                            reply.sequence = entry.value;
+                        } else if (entry.number == 2 && entry.wire == 0) {
+                            reply.sender = entry.value;
+                        } else if (entry.number == 5 && entry.wire == 2) {
+                            writeProtoMessage(quotedRichText, 2, entry.data);
+                        }
+                    }
+                    IncomingMessage quoted;
+                    try {
+                        parseRichText(quotedRichText.data(), quoted, false);
+                    } catch (const std::out_of_range &) {
+                    } catch (const std::runtime_error &) {
+                    }
+                    reply.text = std::move(quoted.text);
+                    for (auto &character : reply.text) {
+                        if (character == '\n' || character == '\r' || character == '\t') {
+                            character = ' ';
+                        }
+                    }
+                    if (reply.text.find_first_not_of(' ') == std::string::npos) reply.text.clear();
+                    constexpr std::size_t limit = 240;
+                    if (reply.text.size() > limit) {
+                        auto end = limit;
+                        while ((static_cast<unsigned char>(reply.text[end]) & 0xc0) == 0x80) --end;
+                        reply.text.resize(end);
+                        reply.text += "…";
+                    }
+                    message.reply = std::move(reply);
+                    replyPrefix = ReplyPrefix::Leading;
+                    break;
+                }
                 case 51: remember("[链接]"); break;
                 case 53: {
                     std::uint64_t service = 0, business = 0;
@@ -2185,6 +2277,7 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
                         const IncomingMessage message =
                             parseMessagePush(wrapper.data(), 0);
                         if (!message.text.empty()) chat.lastText = message.text;
+                        else if (message.reply) chat.lastText = "[回复消息]";
                         if (!message.chatName.empty()) chat.name = message.chatName;
                         chat.lastSequence =
                             std::max(chat.lastSequence, message.sequence);
@@ -2211,6 +2304,7 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload)
                         const IncomingMessage message =
                             parseMessagePush(wrapper.data(), 0);
                         if (!message.text.empty()) chat.lastText = message.text;
+                        else if (message.reply) chat.lastText = "[回复消息]";
                         chat.lastSequence =
                             std::max(chat.lastSequence, message.sequence);
                         if (message.time > chat.lastActivity) {

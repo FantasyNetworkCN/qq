@@ -9,6 +9,6 @@ namespace qq::avatar {
 std::vector<std::uint8_t> fetchPng(std::uint64_t uin, int size = 100);
 std::vector<std::uint8_t> fetchGroupPng(std::uint64_t groupUin,
                                         int size = 100);
-std::vector<std::uint8_t> fetchMediaPng(const std::string &url);
+std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview = false);
 
 } // namespace qq::avatar

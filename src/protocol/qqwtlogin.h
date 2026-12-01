@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -118,6 +119,7 @@ struct IncomingMessage
     std::string mediaUrl;
     bool mediaOnly = false;
     std::vector<FaceSpan> faces;
+    std::optional<ReplyQuote> reply;
     std::string chatName;
     std::int64_t time = 0;
     bool outgoing = false;

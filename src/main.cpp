@@ -3,6 +3,7 @@
 #include "qqsign.h"
 #include "ui/chat_history.h"
 #include "ui/image_loader.h"
+#include "ui/photo_viewer.h"
 #include "ui/x11composer.h"
 
 #include <X11/Xlib.h>
@@ -46,6 +47,11 @@ constexpr int kSidebarWidth = 360;
 constexpr int kComposerLeft = kSidebarWidth + 28;
 constexpr int kComposerWidth = kMainWidth - kSidebarWidth - 154;
 constexpr int kComposerBottom = kMainHeight - 16;
+constexpr int kPhotoCardSide = 136;
+constexpr int kPhotoViewerWidth = kMainWidth - 96;
+constexpr int kPhotoViewerHeight = kMainHeight - 120;
+constexpr int kPhotoViewerCenterY = kMainHeight / 2;
+constexpr int kQuoteHeight = 54;
 // Leave room under the application's 100 MiB budget for image caches and I/O.
 constexpr std::size_t kMessageCacheBytes = 48 * 1024 * 1024;
 constexpr qq::ui::ComposerBox kSendButton{kMainWidth - 112, kMainHeight - 58, 84, 42};
@@ -57,6 +63,9 @@ constexpr unsigned long kMuted = 0xaeb9c4;
 constexpr unsigned long kMainBackground = 0x0e1621;
 constexpr unsigned long kMainPanel = 0x17212b;
 constexpr unsigned long kDivider = 0x101a24;
+constexpr unsigned long kPhotoBackdrop = 0x090f16;
+constexpr qq::ui::ComposerBox kPhotoClose{kMainWidth - 62, 16, 44, 44};
+constexpr qq::ui::ComposerBox kPhotoRetry{kMainWidth / 2 - 56, kPhotoViewerCenterY + 30, 112, 36};
 
 enum class Page
 {
@@ -142,11 +151,13 @@ struct ChatItem
         bool mediaOnly = false;
         std::uint64_t sequence = 0;
         std::vector<qq::FaceSpan> faces;
+        std::optional<qq::ReplyQuote> reply;
         std::size_t storageSize() const
         {
             return 2 * sizeof(Message) + senderName.capacity()
                 + text.capacity() + mediaUrl.capacity()
-                + faces.capacity() * sizeof(qq::FaceSpan);
+                + faces.capacity() * sizeof(qq::FaceSpan)
+                + (reply ? reply->text.capacity() : 0);
         }
     };
     std::vector<Message> messages;
@@ -182,6 +193,23 @@ struct App
     ImageCache<AvatarImage, 128> userAvatars;
     ImageCache<AvatarImage, 128> groupAvatars;
     ImageCache<MediaImage, 96> thumbnails;
+    struct PhotoCard
+    {
+        qq::ui::ComposerBox bounds;
+        std::uint64_t id;
+        std::string url;
+    };
+    std::vector<PhotoCard> photoCards;
+    qq::ui::PhotoClick photoClick;
+    struct PhotoViewer
+    {
+        enum class State { Loading, Ready, Failed };
+        std::uint64_t id;
+        std::string url;
+        State state;
+        std::unique_ptr<MediaImage> image;
+    };
+    std::optional<PhotoViewer> photoViewer;
     std::unordered_map<std::uint32_t, std::unique_ptr<AvatarImage>> faces;
     std::uint64_t nextMediaId = 0;
     std::size_t messageBytes = 0;
@@ -189,6 +217,7 @@ struct App
     std::unordered_map<int, Pixmap> avatarMasks;
     ImageLoader assetLoader{[](ImageLoader::Key key, const std::string &url) {
         if (key.kind == ImageKind::Thumbnail) return qq::avatar::fetchMediaPng(url);
+        if (key.kind == ImageKind::Preview) return qq::avatar::fetchMediaPng(url, true);
         if (key.kind == ImageKind::GroupAvatar) return qq::avatar::fetchGroupPng(key.id);
         return qq::avatar::fetchPng(key.id);
     }};
@@ -496,6 +525,37 @@ std::vector<MessageLine> wrapMessageText(App &app, const ChatItem::Message &mess
     return lines;
 }
 
+std::string fitQuoteLine(App &app, const std::string &text, int width)
+{
+    if (textWidth(app, app.bodyFont, text) <= width) return text;
+    std::size_t previous = 0;
+    for (std::size_t offset = 0; offset < text.size();) {
+        decodeUtf8(text, offset);
+        const auto candidate = text.substr(0, offset) + "…";
+        if (textWidth(app, app.bodyFont, candidate) > width) return text.substr(0, previous) + "…";
+        previous = offset;
+    }
+    return text;
+}
+
+std::string quotedSender(const App &app, const ChatItem &chat, const qq::ReplyQuote &reply)
+{
+    if (!reply.sender) return "引用消息";
+    if (reply.sender == app.selfUin) return "我";
+    if (reply.sequence) {
+        const auto quoted = std::find_if(chat.messages.rbegin(), chat.messages.rend(),
+            [&](const auto &message) {
+                return message.sequence == reply.sequence && message.fromUin == reply.sender
+                    && !message.senderName.empty();
+            });
+        if (quoted != chat.messages.rend()) return quoted->senderName;
+    }
+    const auto contact = app.contacts.find(reply.sender);
+    if (contact != app.contacts.end() && !contact->second.name.empty()) return contact->second.name;
+    if (chat.type == 166 && chat.uin == reply.sender) return chat.name;
+    return "QQ " + std::to_string(reply.sender);
+}
+
 void drawCenteredText(App &app, XftFont *font, XftColor &color, int y, const std::string &text)
 {
     XGlyphInfo extents{};
@@ -670,7 +730,8 @@ void drawFace(App &app, const AvatarImage &face, int x, int y, unsigned long bac
 }
 
 std::unique_ptr<MediaImage> makeMediaImage(
-    App &app, const std::vector<std::uint8_t> &encoded)
+    App &app, const std::vector<std::uint8_t> &encoded,
+    int maximumWidth = 300, int maximumHeight = 190)
 {
     if (encoded.empty()) return nullptr;
     png_image image{};
@@ -689,14 +750,8 @@ std::unique_ptr<MediaImage> makeMediaImage(
         return nullptr;
     }
 
-    constexpr int maximumWidth = 300;
-    constexpr int maximumHeight = 190;
-    const double scale = std::min(
-        1.0, std::min(
-                 static_cast<double>(maximumWidth) / image.width,
-                 static_cast<double>(maximumHeight) / image.height));
-    const int width = std::max(1, static_cast<int>(image.width * scale));
-    const int height = std::max(1, static_cast<int>(image.height * scale));
+    const auto [width, height] =
+        qq::ui::fitPhoto(image.width, image.height, maximumWidth, maximumHeight);
     auto result = std::make_unique<MediaImage>();
     result->width = width;
     result->height = height;
@@ -707,10 +762,16 @@ std::unique_ptr<MediaImage> makeMediaImage(
             const int sourceX = x * static_cast<int>(image.width) / width;
             const std::size_t source =
                 (static_cast<std::size_t>(sourceY) * image.width + sourceX) * 4;
-            result->pixels[static_cast<std::size_t>(y) * width + x] =
-                (static_cast<std::uint32_t>(rgba[source]) << 16)
-                | (static_cast<std::uint32_t>(rgba[source + 1]) << 8)
-                | rgba[source + 2];
+            const auto alpha = static_cast<std::uint32_t>(rgba[source + 3]);
+            std::uint32_t pixel = 0;
+            for (unsigned channel = 0; channel < 3; ++channel) {
+                const unsigned shift = (2 - channel) * 8;
+                const auto background = (kPhotoBackdrop >> shift) & 255;
+                const auto color = (rgba[source + channel] * alpha
+                                    + background * (255 - alpha) + 127) / 255;
+                pixel |= static_cast<std::uint32_t>(color) << shift;
+            }
+            result->pixels[static_cast<std::size_t>(y) * width + x] = pixel;
         }
     }
     result->image = XCreateImage(
@@ -823,6 +884,7 @@ void renderLogin(App &app)
 
 void renderMain(App &app)
 {
+    app.photoCards.clear();
     app.nextAvatarRetry = Clock::time_point::max();
     XSetForeground(app.display, app.gc, rgb(kMainBackground));
     XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kMainWidth, kMainHeight);
@@ -937,6 +999,7 @@ void renderMain(App &app)
             {
                 const ChatItem::Message *message = nullptr;
                 MediaImage *media = nullptr;
+                bool photo = false;
                 std::vector<MessageLine> lines;
                 std::string sender;
                 int width = 0;
@@ -956,8 +1019,10 @@ void renderMain(App &app)
                 --iterator;
                 BubbleLayout bubble;
                 bubble.message = &*iterator;
-                bubble.media = app.thumbnails.get(iterator->mediaId);
-                if (!bubble.media || !iterator->mediaOnly) {
+                bubble.photo = iterator->mediaKind == MediaKind::Image;
+                if (!bubble.photo) bubble.media = app.thumbnails.get(iterator->mediaId);
+                const bool visual = bubble.photo || bubble.media;
+                if (!iterator->text.empty() && (!visual || !iterator->mediaOnly)) {
                     bubble.lines = wrapMessageText(app, *iterator, 390);
                 }
                 if (!iterator->outgoing) {
@@ -970,7 +1035,13 @@ void renderMain(App &app)
                     }
                 }
                 int maximumLineWidth =
-                    bubble.media ? bubble.media->width : 0;
+                    bubble.photo ? kPhotoCardSide - 16 : bubble.media ? bubble.media->width : 0;
+                if (iterator->reply) {
+                    const auto &quote = *iterator->reply;
+                    const auto previewWidth = textWidth(app, app.bodyFont, quote.text);
+                    maximumLineWidth = std::max(maximumLineWidth,
+                                                std::clamp(previewWidth + 14, 150, 390));
+                }
                 for (const auto &line : bubble.lines) {
                     int lineWidth = 0;
                     for (const auto &run : line) lineWidth += run.width;
@@ -979,10 +1050,12 @@ void renderMain(App &app)
                 bubble.width =
                     std::clamp(maximumLineWidth + 32, 120, 430);
                 const int mediaHeight =
-                    bubble.media ? bubble.media->height + 16 : 0;
+                    (bubble.photo ? kPhotoCardSide : bubble.media ? bubble.media->height : 0)
+                    + (visual ? 16 : 0);
                 bubble.height = static_cast<int>(bubble.lines.size()) * 20
-                    + (bubble.lines.empty() ? 0 : bubble.media ? 10 : 20)
-                    + mediaHeight + (bubble.sender.empty() ? 0 : 18);
+                    + (bubble.lines.empty() ? 0 : visual ? 10 : 20)
+                    + mediaHeight + (iterator->reply ? kQuoteHeight : 0)
+                    + (bubble.sender.empty() ? 0 : 18);
                 const int consumed = bubble.height + 10;
                 if (!bubbles.empty()
                     && usedHeight + consumed > availableHeight) {
@@ -1013,7 +1086,8 @@ void renderMain(App &app)
             int y = 112;
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
-                if (message.mediaId != 0 && !app.thumbnails.images.contains(message.mediaId)) {
+                if (!bubble.photo && message.mediaId != 0
+                    && !app.thumbnails.images.contains(message.mediaId)) {
                     app.assetLoader.request({ImageKind::Thumbnail, message.mediaId},
                                             message.mediaUrl);
                 }
@@ -1041,16 +1115,58 @@ void renderMain(App &app)
                 const auto bubbleColor = incoming ? kMainPanel : kAccent;
                 fillRoundedRect(app, bubbleX, bubbleY, bubble.width,
                                 bodyHeight, 14, bubbleColor);
-                if (bubble.media && bubble.media->image) {
+                const int contentY = bubbleY + (message.reply ? kQuoteHeight : 0);
+                if (message.reply) {
+                    const auto &quote = *message.reply;
+                    const int quoteX = bubbleX + 8;
+                    const int quoteY = bubbleY + 8;
+                    fillRoundedRect(app, quoteX, quoteY, bubble.width - 16,
+                                    41, 7, incoming ? 0x223343 : 0x2179a5);
+                    fillRoundedRect(app, quoteX + 3, quoteY + 4, 3, 33, 1,
+                                    incoming ? kAccent : kText);
+                    const auto name = quotedSender(app, *selected, quote);
+                    const auto preview = quote.text.empty() ? "原消息内容不可用" : quote.text;
+                    drawText(app, app.bodyFont, app.buttonColor, quoteX + 12, quoteY + 16,
+                             fitQuoteLine(app, name, bubble.width - 36));
+                    drawText(app, app.bodyFont, incoming ? app.mutedColor : app.buttonColor,
+                             quoteX + 12, quoteY + 35,
+                             fitQuoteLine(app, preview, bubble.width - 36));
+                }
+                if (bubble.photo) {
+                    const int x = bubbleX + 8;
+                    const int photoY = contentY + 8;
+                    fillRoundedRect(app, x, photoY, kPhotoCardSide, kPhotoCardSide, 10, 0x253443);
+                    const int centerX = x + kPhotoCardSide / 2;
+                    const int centerY = photoY + kPhotoCardSide / 2;
+                    fillCircle(app, centerX, centerY, 20, 0x344859);
+                    XSetForeground(app.display, app.gc,
+                                   rgb(message.mediaId ? kText : kMuted));
+                    XDrawLine(app.display, app.canvas, app.gc, centerX, centerY - 8,
+                              centerX, centerY + 6);
+                    XDrawLine(app.display, app.canvas, app.gc, centerX - 5, centerY + 1,
+                              centerX, centerY + 6);
+                    XDrawLine(app.display, app.canvas, app.gc, centerX, centerY + 6,
+                              centerX + 5, centerY + 1);
+                    const std::string hint = message.mediaId ? "双击查看" : "图片不可用";
+                    drawText(app, app.bodyFont, app.mutedColor,
+                             centerX - textWidth(app, app.bodyFont, hint) / 2,
+                             centerY + 43, hint);
+                    if (message.mediaId && photoY < messageBottom) {
+                        app.photoCards.push_back({
+                            {x, photoY, kPhotoCardSide,
+                             std::min(kPhotoCardSide, messageBottom - photoY)},
+                            message.mediaId, message.mediaUrl});
+                    }
+                } else if (bubble.media && bubble.media->image) {
                     XPutImage(app.display, app.canvas, app.gc,
                               bubble.media->image, 0, 0,
-                              bubbleX + 8, bubbleY + 8,
+                              bubbleX + 8, contentY + 8,
                               bubble.media->width, bubble.media->height);
                     if (message.mediaKind == MediaKind::Video) {
                         const int centerX =
                             bubbleX + 8 + bubble.media->width / 2;
                         const int centerY =
-                            bubbleY + 8 + bubble.media->height / 2;
+                            contentY + 8 + bubble.media->height / 2;
                         XPoint triangle[] = {
                             {static_cast<short>(centerX - 8),
                              static_cast<short>(centerY - 12)},
@@ -1064,7 +1180,8 @@ void renderMain(App &app)
                                      triangle, 3, Convex, CoordModeOrigin);
                     }
                 }
-                int textY = bubbleY + (bubble.media ? bubble.media->height + 34 : 24);
+                int textY = contentY + (bubble.photo ? kPhotoCardSide + 34
+                                       : bubble.media ? bubble.media->height + 34 : 24);
                 for (const auto &line : bubble.lines) {
                     int textX = bubbleX + 16;
                     for (const auto &run : line) {
@@ -1110,10 +1227,112 @@ void renderMain(App &app)
     XFlush(app.display);
 }
 
+void drawPhotoViewer(App &app)
+{
+    const auto &viewer = *app.photoViewer;
+    XSetForeground(app.display, app.gc, rgb(kPhotoBackdrop));
+    XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kMainWidth, kMainHeight);
+    drawText(app, app.titleFont, app.textColor, 24, 45, "图片预览");
+    fillCircle(app, kPhotoClose.x + 22, kPhotoClose.y + 22, 20, kPanel);
+    const int x = kPhotoClose.x + 22;
+    const int y = kPhotoClose.y + 22;
+    XSetForeground(app.display, app.gc, rgb(kText));
+    XDrawLine(app.display, app.canvas, app.gc, x - 6, y - 6, x + 6, y + 6);
+    XDrawLine(app.display, app.canvas, app.gc, x - 6, y + 6, x + 6, y - 6);
+    constexpr int centerX = kMainWidth / 2;
+    constexpr int centerY = kPhotoViewerCenterY;
+    if (viewer.state == App::PhotoViewer::State::Ready && viewer.image) {
+        const auto &image = *viewer.image;
+        XPutImage(app.display, app.canvas, app.gc, image.image, 0, 0,
+                  centerX - image.width / 2, centerY - image.height / 2,
+                  image.width, image.height);
+    } else if (viewer.state == App::PhotoViewer::State::Failed) {
+        const std::string label = "图片加载失败或链接已失效";
+        drawText(app, app.bodyFont, app.textColor,
+                 centerX - textWidth(app, app.bodyFont, label) / 2, centerY, label);
+        fillRoundedRect(app, kPhotoRetry.x, kPhotoRetry.y, kPhotoRetry.width,
+                        kPhotoRetry.height, 18, kAccent);
+        const std::string retry = "重试";
+        drawText(app, app.bodyFont, app.buttonColor,
+                 centerX - textWidth(app, app.bodyFont, retry) / 2,
+                 kPhotoRetry.y + 24, retry);
+    } else {
+        constexpr int side = 32;
+        const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
+            Clock::now().time_since_epoch()).count();
+        const int angle = static_cast<int>((millis % 1000) * 360 / 1000);
+        XSetForeground(app.display, app.gc, rgb(kAccent));
+        XSetLineAttributes(app.display, app.gc, 3, LineSolid, CapRound, JoinRound);
+        XDrawArc(app.display, app.canvas, app.gc, centerX - side / 2, centerY - side / 2,
+                 side, side, angle * 64, 245 * 64);
+        XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
+        const std::string label = "正在加载图片…";
+        drawText(app, app.bodyFont, app.mutedColor,
+                 centerX - textWidth(app, app.bodyFont, label) / 2, centerY + 46, label);
+    }
+    const std::string hint = "Esc 关闭";
+    drawText(app, app.bodyFont, app.mutedColor,
+             centerX - textWidth(app, app.bodyFont, hint) / 2, kMainHeight - 17, hint);
+    XCopyArea(app.display, app.canvas, app.window, app.gc, 0, 0, kMainWidth, kMainHeight, 0, 0);
+    XFlush(app.display);
+}
+
+void acceptPhotoResult(App &app, const ImageLoader::Result &result)
+{
+    if (!app.photoViewer || app.photoViewer->id != result.key.id) return;
+    auto &viewer = *app.photoViewer;
+    viewer.image = makeMediaImage(app, result.bytes, kPhotoViewerWidth, kPhotoViewerHeight);
+    viewer.state = viewer.image ? App::PhotoViewer::State::Ready
+                                : App::PhotoViewer::State::Failed;
+}
+
+void loadPhoto(App &app)
+{
+    auto &viewer = *app.photoViewer;
+    viewer.state = app.assetLoader.eventFd() >= 0 ? App::PhotoViewer::State::Loading
+                                                  : App::PhotoViewer::State::Failed;
+    app.assetLoader.request({ImageKind::Preview, viewer.id}, viewer.url);
+}
+
+bool handlePhotoClick(App &app, const XButtonEvent &mouse)
+{
+    if (app.photoViewer) {
+        if (mouse.button != Button1) return true;
+        if (kPhotoClose.contains(mouse.x, mouse.y)) {
+            app.photoViewer.reset();
+        } else if (app.photoViewer->state == App::PhotoViewer::State::Failed
+                   && kPhotoRetry.contains(mouse.x, mouse.y)) {
+            loadPhoto(app);
+        } else if (const auto &image = app.photoViewer->image;
+                   image && !qq::ui::ComposerBox{kMainWidth / 2 - image->width / 2,
+                           kPhotoViewerCenterY - image->height / 2,
+                           image->width, image->height}.contains(mouse.x, mouse.y)) {
+            app.photoViewer.reset();
+        }
+        return true;
+    }
+    if (mouse.button != Button1) {
+        app.photoClick = {};
+        return false;
+    }
+    for (const auto &photo : app.photoCards) {
+        if (!photo.bounds.contains(mouse.x, mouse.y)) continue;
+        if (app.photoClick.press(photo.id, mouse.time, mouse.x, mouse.y)) {
+            app.photoViewer.emplace(App::PhotoViewer{
+                photo.id, photo.url, App::PhotoViewer::State::Loading, nullptr});
+            loadPhoto(app);
+        }
+        return true;
+    }
+    app.photoClick = {};
+    return false;
+}
+
 void render(App &app)
 {
     if (app.page == Page::Main) {
-        renderMain(app);
+        if (app.photoViewer) drawPhotoViewer(app);
+        else renderMain(app);
     } else {
         renderLogin(app);
     }
@@ -1171,6 +1390,9 @@ void showMainPage(App &app, const std::string &loginPayload)
         app.deviceName = loginPayload.substr(device + devicePrefix.size());
     }
     app.page = Page::Main;
+    app.photoCards.clear();
+    app.photoClick = {};
+    app.photoViewer.reset();
     app.canvas = app.mainBuffer;
     XftDrawChange(app.textDraw, app.canvas);
     app.composer.setFocused(true);
@@ -1377,7 +1599,8 @@ int main()
                                const std::string &text, bool outgoing,
                                bool history, MediaKind mediaKind,
                                const std::string &mediaUrl, bool mediaOnly,
-                               std::uint64_t sequence, std::vector<qq::FaceSpan> faces) {
+                               std::uint64_t sequence, std::vector<qq::FaceSpan> faces,
+                               std::optional<qq::ReplyQuote> reply) {
         if (chatUin == 0) return;
         if (time <= 0) time = static_cast<std::int64_t>(std::time(nullptr));
         auto iterator = findChat(app, chatUin, type);
@@ -1419,7 +1642,7 @@ int main()
             near, until,
             [&](const ChatItem::Message &message) {
                 if (message.outgoing != outgoing || message.fromUin != fromUin
-                    || message.text != text || message.faces != faces
+                    || message.text != text || message.faces != faces || message.reply != reply
                     || message.mediaUrl != mediaUrl) return false;
                 if (message.sequence && sequence) return message.sequence == sequence;
                 return true;
@@ -1437,7 +1660,7 @@ int main()
             }
             ChatItem::Message message{outgoing, fromUin, std::move(sender), text, time,
                  mediaKind, mediaUrl.empty() ? 0 : ++app.nextMediaId, mediaUrl,
-                 mediaOnly, sequence, std::move(faces)};
+                 mediaOnly, sequence, std::move(faces), std::move(reply)};
             const auto size = message.storageSize();
             if (app.messageBytes + size > kMessageCacheBytes) {
                 if (history || iterator->history.scroll != 0) {
@@ -1471,7 +1694,7 @@ int main()
             app.messageBytes += inserted->storageSize();
         }
         if (time >= iterator->lastActivity) {
-            iterator->preview = text;
+            iterator->preview = text.empty() ? "[回复消息]" : text;
             iterator->lastActivity = time;
         }
         if (app.selectedChat < 0) {
@@ -1593,19 +1816,24 @@ int main()
             {assetFd, POLLIN, 0},
         };
         int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
-        if (app.page == Page::Main && app.nextAvatarRetry != Clock::time_point::max()) {
+        if (app.page == Page::Main && !app.photoViewer
+            && app.nextAvatarRetry != Clock::time_point::max()) {
             const auto left = std::chrono::ceil<std::chrono::milliseconds>(
                 app.nextAvatarRetry - Clock::now()).count();
             const int retryDelay = static_cast<int>(std::max<std::int64_t>(0, left));
             timeout = timeout < 0 ? retryDelay : std::min(timeout, retryDelay);
+        }
+        if (app.photoViewer && app.photoViewer->state == App::PhotoViewer::State::Loading) {
+            timeout = timeout < 0 ? 55 : std::min(timeout, 55);
         }
         const int ready = ::poll(fds, 3, timeout);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (ready == 0 && app.composer.scrollDrag()) render(app);
-        if (app.page == Page::Main && Clock::now() >= app.nextAvatarRetry) app.mainDirty = true;
+        if (ready == 0 && (app.photoViewer || app.composer.scrollDrag())) render(app);
+        if (app.page == Page::Main && !app.photoViewer
+            && Clock::now() >= app.nextAvatarRetry) app.mainDirty = true;
         if (eventFd >= 0 && (fds[1].revents & POLLIN)) app.api.readEvents();
         if (app.mainDirty && app.page == Page::Main) {
             app.mainDirty = false;
@@ -1615,6 +1843,9 @@ int main()
             const auto results = app.assetLoader.takeResults();
             for (const auto &result : results) {
                 switch (result.key.kind) {
+                case ImageKind::Preview:
+                    acceptPhotoResult(app, result);
+                    break;
                 case ImageKind::Thumbnail:
                     app.thumbnails.store(result.key.id, makeMediaImage(app, result.bytes));
                     break;
@@ -1646,6 +1877,10 @@ int main()
                 if (app.page == Page::Login) {
                     if (mouse.button == Button1 && mouse.x >= 140 && mouse.x <= 280
                         && mouse.y >= 458 && mouse.y <= 496) app.api.refresh();
+                    continue;
+                }
+                if (handlePhotoClick(app, mouse)) {
+                    render(app);
                     continue;
                 }
                 if (app.composer.buttonPress(mouse)) {
@@ -1694,9 +1929,9 @@ int main()
                     app.composer.setFocused(false);
                 }
                 render(app);
-            } else if (event.type == ButtonRelease && app.page == Page::Main) {
+            } else if (event.type == ButtonRelease && app.page == Page::Main && !app.photoViewer) {
                 if (app.composer.buttonRelease(event.xbutton)) render(app);
-            } else if (event.type == MotionNotify && app.page == Page::Main) {
+            } else if (event.type == MotionNotify && app.page == Page::Main && !app.photoViewer) {
                 if (app.composer.motion(event.xmotion)) render(app);
             } else if (event.type == LeaveNotify && event.xcrossing.window == app.window) {
                 app.composer.pointerLeft();
@@ -1708,6 +1943,18 @@ int main()
             } else if (event.type == KeyPress && event.xkey.window == app.window) {
                 if (app.page == Page::Login) {
                     if (XLookupKeysym(&event.xkey, 0) == XK_Escape) running = false;
+                    continue;
+                }
+                if (app.photoViewer) {
+                    const auto key = XLookupKeysym(&event.xkey, 0);
+                    if (key == XK_Escape) {
+                        app.photoViewer.reset();
+                        render(app);
+                    } else if ((key == XK_Return || key == XK_KP_Enter)
+                               && app.photoViewer->state == App::PhotoViewer::State::Failed) {
+                        loadPhoto(app);
+                        render(app);
+                    }
                     continue;
                 }
                 using KeyResult = qq::ui::X11Composer::KeyResult;

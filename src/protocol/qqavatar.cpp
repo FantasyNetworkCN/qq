@@ -63,7 +63,8 @@ Bytes decodeChunked(const Bytes &body)
     return result;
 }
 
-Bytes httpsGet(const std::string &host, const std::string &path)
+Bytes httpsGet(const std::string &host, const std::string &path,
+              std::size_t maxResponse = 2 * 1024 * 1024)
 {
     qq::TcpSocket socket;
     if (!socket.connect(host, 443, 8000)) return {};
@@ -77,6 +78,7 @@ Bytes httpsGet(const std::string &host, const std::string &path)
         return {};
     }
     SSL_set_tlsext_host_name(connection, host.c_str());
+    SSL_set1_host(connection, host.c_str());
     SSL_set_fd(connection, socket.nativeHandle());
     if (SSL_connect(connection) != 1) {
         SSL_free(connection);
@@ -108,11 +110,12 @@ Bytes httpsGet(const std::string &host, const std::string &path)
         const int count = SSL_read(connection, buffer.data(), buffer.size());
         if (count <= 0) break;
         response.insert(response.end(), buffer.begin(), buffer.begin() + count);
-        if (response.size() > 2 * 1024 * 1024) break;
+        if (response.size() > maxResponse) break;
     }
     SSL_shutdown(connection);
     SSL_free(connection);
     SSL_CTX_free(context);
+    if (response.size() > maxResponse) return {};
 
     const std::string marker = "\r\n\r\n";
     const auto headerEnd = std::search(response.begin(), response.end(),
@@ -133,7 +136,8 @@ Bytes httpsGet(const std::string &host, const std::string &path)
     return body;
 }
 
-std::vector<std::uint8_t> decodeJpeg(const std::vector<std::uint8_t> &jpeg)
+std::vector<std::uint8_t> decodeJpeg(const std::vector<std::uint8_t> &jpeg,
+                                       unsigned side = 1024)
 {
     jpeg_decompress_struct decoder{};
     JpegError error{};
@@ -147,14 +151,23 @@ std::vector<std::uint8_t> decodeJpeg(const std::vector<std::uint8_t> &jpeg)
     jpeg_create_decompress(&decoder);
     jpeg_mem_src(&decoder, jpeg.data(), static_cast<unsigned long>(jpeg.size()));
     jpeg_read_header(&decoder, TRUE);
+    if (side > 1024) {
+        // Downsample large photos in the JPEG decoder instead of expanding
+        // every source pixel just to fit it into the in-app viewer.
+        while (decoder.scale_denom < 8
+               && std::max(decoder.image_width, decoder.image_height)
+                    > side * decoder.scale_denom) decoder.scale_denom *= 2;
+    }
     decoder.out_color_space = JCS_RGB;
+    jpeg_calc_output_dimensions(&decoder);
+    if (decoder.output_width == 0 || decoder.output_height == 0
+        || decoder.output_width > side || decoder.output_height > side) {
+        jpeg_destroy_decompress(&decoder);
+        throw std::runtime_error("invalid JPEG dimensions");
+    }
     jpeg_start_decompress(&decoder);
     const unsigned width = decoder.output_width;
     const unsigned height = decoder.output_height;
-    if (width == 0 || height == 0 || width > 1024 || height > 1024) {
-        jpeg_destroy_decompress(&decoder);
-        throw std::runtime_error("invalid avatar dimensions");
-    }
 
     std::vector<std::uint8_t> rgb(static_cast<std::size_t>(width) * height * 3);
     while (decoder.output_scanline < height) {
@@ -236,7 +249,7 @@ std::vector<std::uint8_t> fetchGroupPng(std::uint64_t groupUin, int size)
     return {};
 }
 
-std::vector<std::uint8_t> fetchMediaPng(const std::string &url)
+std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
 {
     constexpr std::string_view prefix = "https://";
     if (url.rfind(prefix, 0) != 0) return {};
@@ -244,13 +257,34 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url)
     const std::size_t slash = remainder.find('/');
     if (slash == std::string::npos || slash == 0) return {};
     const std::string host = remainder.substr(0, slash);
-    const std::string path = remainder.substr(slash);
-    const std::vector<std::uint8_t> response = httpsGet(host, path);
+    std::string path = remainder.substr(slash);
+    auto original = path;
+    if (preview) {
+        // The NT media parser supplies spec=198 for the small cover. Let the
+        // CDN select the full-size image first, retaining the signed query.
+        for (auto pos = original.find_first_of("?&"); pos != std::string::npos;
+             pos = original.find('&', pos + 1)) {
+            constexpr std::string_view thumbnailSpec = "spec=198";
+            const auto end = pos + 1 + thumbnailSpec.size();
+            if (original.compare(pos + 1, thumbnailSpec.size(), thumbnailSpec) != 0
+                || (end < original.size() && original[end] != '&')) continue;
+            if (original[pos] == '?' && end < original.size()) {
+                original.erase(pos + 1, end - pos);
+            } else {
+                original.erase(pos, end - pos);
+            }
+            break;
+        }
+    }
+    constexpr std::size_t previewLimit = 8 * 1024 * 1024;
+    std::vector<std::uint8_t> response;
+    if (original != path) response = httpsGet(host, original, previewLimit);
+    if (response.empty()) response = httpsGet(host, path, preview ? previewLimit : 2 * 1024 * 1024);
     if (response.empty()) return {};
     try {
         if (response.size() >= 3 && response[0] == 0xff
             && response[1] == 0xd8 && response[2] == 0xff) {
-            return decodeJpeg(response);
+            return decodeJpeg(response, preview ? 1600 : 1024);
         }
         if (response.size() >= 8 && response[0] == 0x89
             && response[1] == 'P' && response[2] == 'N'

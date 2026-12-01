@@ -133,6 +133,27 @@ std::vector<qq::FaceSpan> decodeFaces(const std::string_view field)
     return faces;
 }
 
+std::string encodeReply(const std::optional<qq::ReplyQuote> &reply)
+{
+    if (!reply) return {};
+    BinaryWriter writer;
+    writer.writeU64(reply->sequence);
+    writer.writeU64(reply->sender);
+    writer.writeString(reply->text);
+    return encodeBase64(writer.data());
+}
+
+std::optional<qq::ReplyQuote> decodeReply(std::string_view field)
+{
+    const auto bytes = decodeBase64(std::string(field));
+    if (bytes.size() < 16) return std::nullopt;
+    qq::BinaryReader reader(bytes);
+    const auto sequence = reader.readU64();
+    const auto sender = reader.readU64();
+    const auto text = reader.readBytes(reader.remaining());
+    return qq::ReplyQuote{sequence, sender, std::string(text.begin(), text.end())};
+}
+
 std::string cleanField(std::string text)
 {
     for (char &character : text) {
@@ -434,7 +455,7 @@ void QqLoginApi::readEvents()
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
         } else if ((kind == "message" || kind == "history_message")
-                   && fields.size() == 14) {
+                   && fields.size() == 15) {
             try {
                 const std::uint64_t chatUin =
                     std::stoull(std::string(fields[1]));
@@ -454,7 +475,7 @@ void QqLoginApi::readEvents()
                               decodeText(std::string(fields[10])),
                               fields[11] == "1",
                               std::stoull(std::string(fields[12])),
-                              decodeFaces(fields[13]));
+                              decodeFaces(fields[13]), decodeReply(fields[14]));
                 }
             } catch (const std::exception &) {
             }
@@ -473,7 +494,7 @@ void QqLoginApi::readEvents()
             if (onMessage) {
                 onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
                           166, 0, 0, "", "", std::string(fields[2]),
-                          true, false, qq::MediaKind::NoMedia, {}, false, 0, {});
+                          true, false, qq::MediaKind::NoMedia, {}, false, 0, {}, {});
             }
         } else if (kind == "message_send_error" && fields.size() >= 4) {
             if (onMessage) {
@@ -483,7 +504,7 @@ void QqLoginApi::readEvents()
                                           nullptr, 10)),
                           0, 0, "",
                           "", "发送失败: " + std::string(fields[3]),
-                          true, false, qq::MediaKind::NoMedia, {}, false, 0, {});
+                          true, false, qq::MediaKind::NoMedia, {}, false, 0, {}, {});
             }
         } else if (kind == "recent" && fields.size() >= 6) {
             try {
@@ -690,7 +711,7 @@ void QqLoginApi::messageLoop()
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
                           + "\t1\t\t\t" + encodeText(outgoing.text)
-                          + "\t0\t\t0\t0\t");
+                          + "\t0\t\t0\t0\t\t");
             } catch (const std::exception &error) {
                 emitEvent("message_send_error\t"
                           + std::to_string(outgoing.uin) + "\t"
@@ -744,7 +765,8 @@ void QqLoginApi::messageLoop()
                 for (const auto &message : page.messages) {
                     if (message.chatUin != history.uin || message.type != history.type
                         || message.fromUin == 0
-                        || message.text.empty() || message.text == "[已删除]") continue;
+                        || (message.text.empty() && !message.reply)
+                        || message.text == "[已删除]") continue;
                     emitIncomingMessage(message, true);
                     ++delivered;
                 }
@@ -785,7 +807,7 @@ void QqLoginApi::messageLoop()
                     const auto message =
                         qq::wtlogin::Session::parseMessagePush(
                             payload, session_->state().uin);
-                    if (message.chatUin != 0 && !message.text.empty()
+                    if (message.chatUin != 0 && (!message.text.empty() || message.reply)
                         && message.fromUin != 0
                         && message.text != "[已删除]") {
                         emitIncomingMessage(message, false);
@@ -849,7 +871,8 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
               + encodeText(message.mediaUrl) + "\t"
               + (message.mediaOnly ? "1" : "0") + "\t"
               + std::to_string(message.sequence) + "\t"
-              + encodeFaces(message.faces));
+              + encodeFaces(message.faces) + "\t"
+              + encodeReply(message.reply));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)
