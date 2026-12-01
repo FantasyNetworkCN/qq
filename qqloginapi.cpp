@@ -27,13 +27,16 @@ extern "C" int node_environment_stopping_shim(void *isolate)
 
 namespace {
 constexpr auto kBootstrap = R"JS(
-const fs=require("fs"),readline=require("readline");
+const fs=require("fs"),readline=require("readline"),os=require("os"),crypto=require("crypto");
 const outFd=+process.env.QQ_LOGIN_EVENT_FD,inFd=+process.env.QQ_LOGIN_COMMAND_FD;
 const emit=(type,p={})=>fs.writeSync(outFd,JSON.stringify({type,...p})+"\n");
 let s;
 try{
  const w=require(process.env.QQ_WRAPPER_NODE);s=w.NodeIKernelLoginService.get();
- s.initConfig({machineId:"qq-desktop-"+process.pid,platVer:"linux",clientVer:"3.2.35-54395",hostName:"linux",externalVersion:"3.2.35"});
+ let machineSource="";
+ try{machineSource=fs.readFileSync("/etc/machine-id","utf8").trim()}catch{}
+ const machineId=crypto.createHash("sha256").update(machineSource||os.hostname()).digest("hex");
+ s.initConfig({machineId,platVer:"linux",commonPath:process.cwd(),clientVer:"3.2.35-54395",hostName:os.hostname(),externalVersion:"3.2.35"});
  s.addKernelLoginListener({
   onQRCodeGetPicture:i=>{const u=i?.pngBase64QrcodeData||"",m="base64,";const p=u.indexOf(m);emit("qr",{url:i?.qrcodeUrl||"",png:p>=0?u.slice(p+m.length):u})},
   onQRCodeLoginPollingStarted:()=>{},
@@ -44,10 +47,13 @@ try{
   onChange:()=>{},onDelete:()=>{},onLoginDisConnected:()=>{},onLoginConnecting:()=>{},
   onLoginState:()=>{},onUnusualDeviceVerifyState:()=>{},onUnusualDeviceVerifyResult:()=>{},
   onQQLoginNumLimited:()=>{},onLogoutSucceed:()=>{},onLogoutFailed:()=>{}
- });emit("ready");s.getQRCodePicture();
+ });emit("ready");
+ try{s.connect()}catch{}
+ s.getQRCodePicture();
+ try{s.startPolling()}catch{}
 }catch(e){emit("fatal",{message:String(e.message||e)})}
 const input=readline.createInterface({input:fs.createReadStream(null,{fd:inFd}),crlfDelay:Infinity});
-input.on("line",line=>{try{const c=JSON.parse(line);if(c.type==="get_qr"){s.abortPolling();emit("qr_requested",{ok:!!s.getQRCodePicture()})}else if(c.type==="cancel"){s.abortPolling();emit("cancelled")}}catch(e){emit("fatal",{message:String(e.message||e)})}});
+input.on("line",line=>{try{const c=JSON.parse(line);if(c.type==="get_qr"){s.abortPolling();const ok=!!s.getQRCodePicture();try{s.startPolling()}catch{};emit("qr_requested",{ok})}else if(c.type==="cancel"){s.abortPolling();emit("cancelled")}}catch(e){emit("fatal",{message:String(e.message||e)})}});
 input.on("line",line=>{if(line.includes('"shutdown"')){try{s.abortPolling()}catch{};try{s.destroy()}catch{};process.exit(0)}});
 input.on("close",()=>{try{s.abortPolling()}catch{};try{s.destroy()}catch{}});
 )JS";
