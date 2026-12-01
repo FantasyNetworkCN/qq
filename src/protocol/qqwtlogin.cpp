@@ -953,6 +953,12 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     const auto kind = video ? MediaKind::Video : MediaKind::Image;
                     remember(video ? "[视频]" : "[图片]", kind);
                     // Images and video covers use the same thumbnail envelope.
+                    try {
+                        const auto node = readProtoStringAt(
+                            payload, std::array{1, 1});
+                        message.mediaNode.assign(node.begin(), node.end());
+                    } catch (const std::exception &) {
+                    }
                     const auto path = readProtoStringAt(payload, std::array{1, 2, 1});
                     auto host = readProtoStringAt(payload, std::array{1, 2, 3});
                     if (!path.starts_with('/')) break;
@@ -2150,6 +2156,147 @@ HistoryPage Session::fetchGroupMessages(
     return parseGroupHistoryResponse(response, state_.uin, endSequence, count);
 }
 
+std::string Session::refreshMediaUrl(const IncomingMessage &message)
+{
+    if (message.mediaNode.empty()) return {};
+    const bool group = message.type == 82;
+    const bool video = message.mediaKind == MediaKind::Video;
+    const std::uint32_t command = group
+        ? (video ? 0x11ea : 0x11c4)
+        : (video ? 0x11e9 : 0x11c5);
+    const std::string service =
+        "OidbSvcTrpcTcp.0x" + [&] {
+            static constexpr char hex[] = "0123456789abcdef";
+            std::string value;
+            for (int shift = 12; shift >= 0; shift -= 4) {
+                value.push_back(hex[(command >> shift) & 0xf]);
+            }
+            return value;
+        }() + "_200";
+
+    BinaryWriter common;
+    writeProtoUInt(common, 1, 1);
+    writeProtoUInt(common, 2, 200);
+
+    BinaryWriter scene;
+    writeProtoUInt(scene, 101, 2);
+    writeProtoUInt(scene, 102, video ? 2 : 1);
+    if (group) {
+        BinaryWriter groupInfo;
+        writeProtoUInt(groupInfo, 1, message.chatUin);
+        writeProtoUInt(scene, 200, 2);
+        writeProtoMessage(scene, 202, groupInfo.data());
+    } else {
+        const std::string targetUid =
+            message.outgoing ? message.toUid : message.fromUid;
+        if (targetUid.empty()) return {};
+        BinaryWriter c2c;
+        writeProtoUInt(c2c, 1, 2);
+        writeProtoString(c2c, 2, targetUid);
+        writeProtoUInt(scene, 200, 1);
+        writeProtoMessage(scene, 201, c2c.data());
+    }
+
+    BinaryWriter client;
+    writeProtoUInt(client, 1, 2);
+
+    BinaryWriter requestHead;
+    writeProtoMessage(requestHead, 1, common.data());
+    writeProtoMessage(requestHead, 2, scene.data());
+    writeProtoMessage(requestHead, 3, client.data());
+
+    BinaryWriter download;
+    writeProtoMessage(download, 1, message.mediaNode);
+    writeProtoMessage(download, 2, {});
+
+    BinaryWriter mediaRequest;
+    writeProtoMessage(mediaRequest, 1, requestHead.data());
+    writeProtoMessage(mediaRequest, 3, download.data());
+
+    BinaryWriter oidb;
+    writeProtoUInt(oidb, 1, command);
+    writeProtoUInt(oidb, 2, 200);
+    writeProtoUInt(oidb, 3, 0);
+    writeProtoMessage(oidb, 4, mediaRequest.data());
+    writeProtoString(oidb, 5, "");
+    writeProtoUInt(oidb, 12, 0);
+    const Bytes response = requestService(service, oidb.take());
+
+    std::int32_t result = 0;
+    std::string error;
+    Bytes mediaResponse;
+    for (const auto &field : parseProtoFields(response)) {
+        if (field.number == 3 && field.wire == 0) {
+            result = static_cast<std::int32_t>(field.value);
+        } else if (field.number == 4 && field.wire == 2) {
+            mediaResponse = field.data;
+        } else if (field.number == 5 && field.wire == 2) {
+            error.assign(field.data.begin(), field.data.end());
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error(error.empty()
+                                     ? "QQ media URL refresh failed: "
+                                           + std::to_string(result)
+                                     : error);
+    }
+
+    Bytes downloadResponse;
+    for (const auto &field : parseProtoFields(mediaResponse)) {
+        if (field.number == 1 && field.wire == 2) {
+            for (const auto &head : parseProtoFields(field.data)) {
+                if (head.number == 2 && head.wire == 0 && head.value != 0) {
+                    throw std::runtime_error(
+                        "QQ media URL refresh was rejected");
+                } else if (head.number == 3 && head.wire == 2) {
+                    error.assign(head.data.begin(), head.data.end());
+                }
+            }
+        } else if (field.number == 3 && field.wire == 2) {
+            downloadResponse = field.data;
+        }
+    }
+    if (downloadResponse.empty()) return {};
+
+    std::string rkey;
+    std::string domain;
+    std::string path;
+    std::string thumbnailParameter;
+    for (const auto &field : parseProtoFields(downloadResponse)) {
+        if (field.number == 1 && field.wire == 2) {
+            rkey.assign(field.data.begin(), field.data.end());
+        } else if (field.number == 3 && field.wire == 2) {
+            for (const auto &info : parseProtoFields(field.data)) {
+                if (info.number == 1 && info.wire == 2) {
+                    domain.assign(info.data.begin(), info.data.end());
+                } else if (info.number == 2 && info.wire == 2) {
+                    path.assign(info.data.begin(), info.data.end());
+                } else if (info.number == 6 && info.wire == 2) {
+                    for (const auto &ext :
+                         parseProtoFields(info.data)) {
+                        if (ext.number == 3 && ext.wire == 2) {
+                            thumbnailParameter.assign(
+                                ext.data.begin(), ext.data.end());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (domain.empty() || path.empty()) return {};
+    std::string url = "https://" + domain + path;
+    const auto append = [&](std::string value) {
+        if (value.empty()) return;
+        if (value.front() != '?' && value.front() != '&') {
+            url += url.find('?') == std::string::npos ? "?" : "&";
+        }
+        url += value;
+    };
+    append(thumbnailParameter);
+    append(rkey);
+    return url;
+}
+
 bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload)
 {
     if (!pendingServices_.empty()) {
@@ -2191,7 +2338,13 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
     std::string groupName;
     for (const auto &field : parseProtoFields(routing)) {
         if (field.number == 1 && field.wire == 0) fromUin = field.value;
+        if (field.number == 2 && field.wire == 2) {
+            result.fromUid.assign(field.data.begin(), field.data.end());
+        }
         if (field.number == 5 && field.wire == 0) toUin = field.value;
+        if (field.number == 6 && field.wire == 2) {
+            result.toUid.assign(field.data.begin(), field.data.end());
+        }
         if (field.number == 7 && field.wire == 2) {
             for (const auto &c2c : parseProtoFields(field.data)) {
                 if (c2c.number == 6 && c2c.wire == 2) {

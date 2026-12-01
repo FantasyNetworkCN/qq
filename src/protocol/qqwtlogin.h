@@ -112,11 +112,14 @@ struct IncomingMessage
     int type = 0;
     std::uint64_t chatUin = 0;
     std::uint64_t fromUin = 0;
+    std::string fromUid;
+    std::string toUid;
     std::uint64_t sequence = 0;
     std::string senderName;
     std::string text;
     MediaKind mediaKind = MediaKind::NoMedia;
     std::string mediaUrl;
+    std::vector<std::uint8_t> mediaNode;
     bool mediaOnly = false;
     std::vector<FaceSpan> faces;
     std::optional<ReplyQuote> reply;
@@ -185,6 +188,7 @@ public:
     HistoryPage fetchGroupMessages(
         std::uint64_t groupUin, std::uint64_t endSequence,
         std::uint32_t count = 30);
+    std::string refreshMediaUrl(const IncomingMessage &message);
     static IncomingMessage parseMessagePush(
         const std::vector<std::uint8_t> &payload, std::uint64_t selfUin);
     static std::vector<RecentChat> parseInfoSyncPush(

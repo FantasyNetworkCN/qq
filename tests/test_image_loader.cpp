@@ -57,15 +57,21 @@ void testBlockedFetch()
     loader.request(media, "https://example.test/preview");
     loader.request(media, "https://example.test/preview");
     pollfd event{loader.eventFd(), POLLIN, 0};
-    const auto readyWhileBlocked = ::poll(&event, 1, 2000);
     auto received = loader.takeResults();
+    const auto hasThumbnail = [&] {
+        return std::any_of(
+            received.begin(), received.end(), [&](const auto &result) {
+                return result.key == media
+                    && result.bytes == ImageLoader::Bytes{2, 0, 2};
+            });
+    };
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!hasThumbnail() && std::chrono::steady_clock::now() < deadline) {
+        require(::poll(&event, 1, 1000) == 1, "thumbnail result did not wake the UI");
+        for (auto &result : loader.takeResults()) received.push_back(std::move(result));
+    }
     release.set_value();
-    const bool thumbnailReady = std::any_of(
-        received.begin(), received.end(), [&](const auto &result) {
-            return result.key == media
-                && result.bytes == ImageLoader::Bytes{2, 0, 2};
-        });
-    require(readyWhileBlocked == 1 && thumbnailReady,
+    require(hasThumbnail(),
             "a blocked avatar stalled or corrupted the thumbnail result");
 
     while (received.size() < 5) {

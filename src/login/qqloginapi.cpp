@@ -856,23 +856,33 @@ void QqLoginApi::messageLoop()
 void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message,
                                      bool history)
 {
-    const auto messageTime = message.time > 0
+    qq::wtlogin::IncomingMessage outgoing = message;
+    if (outgoing.mediaKind != qq::MediaKind::NoMedia
+        && !outgoing.mediaNode.empty()) {
+        try {
+            const auto refreshed = session_->refreshMediaUrl(message);
+            if (!refreshed.empty()) outgoing.mediaUrl = refreshed;
+        } catch (const std::exception &) {
+            // Keep the signed URL from the message as a fallback.
+        }
+    }
+    const auto messageTime = outgoing.time > 0
         ? message.time : static_cast<std::int64_t>(std::time(nullptr));
     emitEvent(std::string(history ? "history_message\t" : "message\t")
-              + std::to_string(message.chatUin) + "\t"
-              + std::to_string(message.type) + "\t"
-              + std::to_string(message.fromUin) + "\t"
+              + std::to_string(outgoing.chatUin) + "\t"
+              + std::to_string(outgoing.type) + "\t"
+              + std::to_string(outgoing.fromUin) + "\t"
               + std::to_string(messageTime) + "\t"
-              + (message.outgoing ? "1" : "0") + "\t"
-              + cleanField(message.chatName) + "\t"
-              + cleanField(message.senderName) + "\t"
-              + encodeText(message.text) + "\t"
-              + std::to_string(static_cast<int>(message.mediaKind)) + "\t"
-              + encodeText(message.mediaUrl) + "\t"
-              + (message.mediaOnly ? "1" : "0") + "\t"
-              + std::to_string(message.sequence) + "\t"
-              + encodeFaces(message.faces) + "\t"
-              + encodeReply(message.reply));
+              + (outgoing.outgoing ? "1" : "0") + "\t"
+              + cleanField(outgoing.chatName) + "\t"
+              + cleanField(outgoing.senderName) + "\t"
+              + encodeText(outgoing.text) + "\t"
+              + std::to_string(static_cast<int>(outgoing.mediaKind)) + "\t"
+              + encodeText(outgoing.mediaUrl) + "\t"
+              + (outgoing.mediaOnly ? "1" : "0") + "\t"
+              + std::to_string(outgoing.sequence) + "\t"
+              + encodeFaces(outgoing.faces) + "\t"
+              + encodeReply(outgoing.reply));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)
