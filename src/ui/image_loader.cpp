@@ -10,8 +10,9 @@
 
 namespace qq::ui {
 namespace {
-constexpr std::array<std::size_t, 3> maxRequests{48, 16, 1};
-constexpr std::size_t maxResults = 4;
+constexpr std::array<std::size_t, 3> maxRequests{64, 24, 1};
+constexpr std::array<std::size_t, 6> workerLanes{0, 0, 1, 1, 1, 2};
+constexpr std::size_t maxResults = 12;
 }
 
 ImageLoader::ImageLoader(Fetch fetch) : fetch_(std::move(fetch)) {}
@@ -27,8 +28,8 @@ bool ImageLoader::start()
     if (eventFd_ >= 0) return true;
     eventFd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (eventFd_ < 0) return false;
-    for (std::size_t lane = 0; lane < workers_.size(); ++lane) {
-        workers_[lane] = std::thread(&ImageLoader::run, this, lane);
+    for (std::size_t worker = 0; worker < workers_.size(); ++worker) {
+        workers_[worker] = std::thread(&ImageLoader::run, this, workerLanes[worker]);
     }
     return true;
 }
@@ -41,7 +42,8 @@ void ImageLoader::request(Key key, const std::string &url, Priority priority)
     {
         const std::lock_guard lock(mutex_);
         const auto matches = [key](const auto &item) { return item.key == key; };
-        if (stopping_ || active_[lane] == key
+        if (stopping_
+            || std::find(active_.begin(), active_.end(), key) != active_.end()
             || std::any_of(results_.begin(), results_.end(), matches)) return;
         auto &pending = requests_[lane];
         const auto existing = std::find_if(pending.begin(), pending.end(), matches);
@@ -102,7 +104,7 @@ void ImageLoader::run(std::size_t lane)
             if (stopping_) return;
             request = std::move(requests_[lane].front());
             requests_[lane].pop_front();
-            active_[lane] = request.key;
+            active_.push_back(request.key);
         }
         Bytes bytes;
         try {
@@ -115,7 +117,9 @@ void ImageLoader::run(std::size_t lane)
             changed_.wait(lock, [this] { return stopping_ || results_.size() < maxResults; });
             if (stopping_) return;
             results_.push_back({request.key, std::move(bytes)});
-            active_[lane].reset();
+            const auto active =
+                std::find(active_.begin(), active_.end(), request.key);
+            if (active != active_.end()) active_.erase(active);
         }
         while (::eventfd_write(eventFd_, 1) < 0 && errno == EINTR) {}
     }

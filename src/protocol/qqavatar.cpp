@@ -9,22 +9,127 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <csetjmp>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace {
 using Bytes = std::vector<std::uint8_t>;
+constexpr std::size_t kAvatarCacheLimit = 24 * 1024 * 1024;
+constexpr std::size_t kAvatarFileLimit = 64 * 1024;
+std::mutex avatarCacheMutex;
+std::atomic_uint avatarCacheWrites{0};
 
 struct JpegError
 {
     jpeg_error_mgr base;
     jmp_buf jump;
 };
+
+SSL_CTX *sharedTlsContext()
+{
+    static SSL_CTX *context = [] {
+        SSL_CTX *value = SSL_CTX_new(TLS_client_method());
+        if (!value) return static_cast<SSL_CTX *>(nullptr);
+        SSL_CTX_set_verify(value, SSL_VERIFY_PEER, nullptr);
+        SSL_CTX_set_default_verify_paths(value);
+        SSL_CTX_set_session_cache_mode(value, SSL_SESS_CACHE_CLIENT);
+        SSL_CTX_set_options(value, SSL_OP_NO_COMPRESSION);
+        return value;
+    }();
+    return context;
+}
+
+std::filesystem::path avatarCachePath(const std::string &key)
+{
+    const char *home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    return std::filesystem::path(home) / ".cache" / "qq-login-api"
+        / "image-cache" / (key + ".png");
+}
+
+Bytes readAvatarCache(const std::string &key)
+{
+    const auto path = avatarCachePath(key);
+    if (path.empty()) return {};
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error || size == 0 || size > kAvatarFileLimit) return {};
+    const auto modified = std::filesystem::last_write_time(path, error);
+    if (error || std::filesystem::file_time_type::clock::now() - modified
+                     > std::chrono::hours(24 * 7)) {
+        return {};
+    }
+    std::ifstream stream(path, std::ios::binary);
+    Bytes bytes(static_cast<std::size_t>(size));
+    if (!stream.read(reinterpret_cast<char *>(bytes.data()), size)) return {};
+    if (bytes.size() < 8 || bytes[0] != 0x89 || bytes[1] != 'P'
+        || bytes[2] != 'N' || bytes[3] != 'G') return {};
+    return bytes;
+}
+
+void pruneAvatarCache(const std::filesystem::path &directory)
+{
+    std::vector<std::filesystem::directory_entry> entries;
+    std::uintmax_t total = 0;
+    std::error_code error;
+    for (const auto &entry :
+         std::filesystem::directory_iterator(directory, error)) {
+        if (error || !entry.is_regular_file()) continue;
+        const auto size = entry.file_size(error);
+        if (!error) {
+            total += size;
+            entries.push_back(entry);
+        }
+    }
+    if (total <= kAvatarCacheLimit) return;
+    std::sort(entries.begin(), entries.end(), [](const auto &left,
+                                                 const auto &right) {
+        return left.last_write_time() < right.last_write_time();
+    });
+    for (const auto &entry : entries) {
+        if (total <= kAvatarCacheLimit) break;
+        const auto size = entry.file_size(error);
+        if (!error && std::filesystem::remove(entry.path(), error)) {
+            total -= std::min<std::uintmax_t>(total, size);
+        }
+    }
+}
+
+void writeAvatarCache(const std::string &key, const Bytes &bytes)
+{
+    if (bytes.size() <= 8 || bytes.size() > kAvatarFileLimit) return;
+    const auto path = avatarCachePath(key);
+    if (path.empty()) return;
+    std::lock_guard lock(avatarCacheMutex);
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    if (error) return;
+    const auto temporary = path.string() + ".tmp";
+    {
+        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+        if (!stream.write(reinterpret_cast<const char *>(bytes.data()),
+                          static_cast<std::streamsize>(bytes.size()))) {
+            return;
+        }
+    }
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::filesystem::remove(temporary, error);
+        return;
+    }
+    if (++avatarCacheWrites % 32 == 0) pruneAvatarCache(path.parent_path());
+}
 
 void onJpegError(j_common_ptr context)
 {
@@ -68,21 +173,18 @@ Bytes httpsGet(const std::string &host, const std::string &path,
 {
     qq::TcpSocket socket;
     if (!socket.connect(host, 443, 8000)) return {};
-    SSL_CTX *context = SSL_CTX_new(TLS_client_method());
+    SSL_CTX *context = sharedTlsContext();
     if (!context) return {};
-    SSL_CTX_set_verify(context, SSL_VERIFY_PEER, nullptr);
-    SSL_CTX_set_default_verify_paths(context);
     SSL *connection = SSL_new(context);
     if (!connection) {
-        SSL_CTX_free(context);
         return {};
     }
+    SSL_set_mode(connection, SSL_MODE_AUTO_RETRY);
     SSL_set_tlsext_host_name(connection, host.c_str());
     SSL_set1_host(connection, host.c_str());
     SSL_set_fd(connection, socket.nativeHandle());
     if (SSL_connect(connection) != 1) {
         SSL_free(connection);
-        SSL_CTX_free(context);
         return {};
     }
 
@@ -98,7 +200,6 @@ Bytes httpsGet(const std::string &host, const std::string &path,
                                     static_cast<int>(request.size() - sent));
         if (count <= 0) {
             SSL_free(connection);
-            SSL_CTX_free(context);
             return {};
         }
         sent += static_cast<std::size_t>(count);
@@ -114,7 +215,6 @@ Bytes httpsGet(const std::string &host, const std::string &path,
     }
     SSL_shutdown(connection);
     SSL_free(connection);
-    SSL_CTX_free(context);
     if (response.size() > maxResponse) return {};
 
     const std::string marker = "\r\n\r\n";
@@ -204,6 +304,11 @@ namespace qq::avatar {
 std::vector<std::uint8_t> fetchPng(std::uint64_t uin, int size)
 {
     if (uin == 0 || size <= 0 || size > 640) return {};
+    const std::string cacheKey =
+        "user-" + std::to_string(uin) + "-" + std::to_string(size);
+    if (auto cached = readAvatarCache(cacheKey); !cached.empty()) {
+        return cached;
+    }
     const std::string path =
         "/g?b=qq&nk=" + std::to_string(uin) + "&s=" + std::to_string(size);
     const std::vector<std::uint8_t> response =
@@ -211,13 +316,18 @@ std::vector<std::uint8_t> fetchPng(std::uint64_t uin, int size)
     if (response.empty()) return {};
 
     try {
+        Bytes png;
         if (response.size() >= 3 && response[0] == 0xff
             && response[1] == 0xd8 && response[2] == 0xff) {
-            return decodeJpeg(response);
+            png = decodeJpeg(response);
         }
         if (response.size() >= 8 && response[0] == 0x89
             && response[1] == 'P' && response[2] == 'N' && response[3] == 'G') {
-            return response;
+            png = response;
+        }
+        if (!png.empty()) {
+            writeAvatarCache(cacheKey, png);
+            return png;
         }
     } catch (const std::exception &) {
     }
@@ -227,6 +337,11 @@ std::vector<std::uint8_t> fetchPng(std::uint64_t uin, int size)
 std::vector<std::uint8_t> fetchGroupPng(std::uint64_t groupUin, int size)
 {
     if (groupUin == 0 || size <= 0 || size > 640) return {};
+    const std::string cacheKey =
+        "group-" + std::to_string(groupUin) + "-" + std::to_string(size);
+    if (auto cached = readAvatarCache(cacheKey); !cached.empty()) {
+        return cached;
+    }
     const std::string id = std::to_string(groupUin);
     const std::string path = "/gh/" + id + "/" + id + "/"
         + std::to_string(size);
@@ -235,14 +350,19 @@ std::vector<std::uint8_t> fetchGroupPng(std::uint64_t groupUin, int size)
     if (response.empty()) return {};
 
     try {
+        Bytes png;
         if (response.size() >= 3 && response[0] == 0xff
             && response[1] == 0xd8 && response[2] == 0xff) {
-            return decodeJpeg(response);
+            png = decodeJpeg(response);
         }
         if (response.size() >= 8 && response[0] == 0x89
             && response[1] == 'P' && response[2] == 'N'
             && response[3] == 'G') {
-            return response;
+            png = response;
+        }
+        if (!png.empty()) {
+            writeAvatarCache(cacheKey, png);
+            return png;
         }
     } catch (const std::exception &) {
     }

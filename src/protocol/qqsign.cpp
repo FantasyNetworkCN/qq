@@ -3,6 +3,7 @@
 #include <openssl/evp.h>
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <link.h>
 #include <linux/audit.h>
 #include <linux/filter.h>
@@ -15,6 +16,7 @@
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -210,11 +212,49 @@ struct alignas(8) NativeString
 static_assert(sizeof(NativeString) == 24);
 static_assert(sizeof(void *) == 8);
 
+class NativeOutputSilencer
+{
+public:
+    NativeOutputSilencer()
+    {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        savedStdout_ = ::dup(STDOUT_FILENO);
+        savedStderr_ = ::dup(STDERR_FILENO);
+        nullFd_ = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+        if (nullFd_ >= 0) {
+            (void)::dup2(nullFd_, STDOUT_FILENO);
+            (void)::dup2(nullFd_, STDERR_FILENO);
+        }
+    }
+
+    ~NativeOutputSilencer()
+    {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        if (savedStdout_ >= 0) {
+            (void)::dup2(savedStdout_, STDOUT_FILENO);
+            ::close(savedStdout_);
+        }
+        if (savedStderr_ >= 0) {
+            (void)::dup2(savedStderr_, STDERR_FILENO);
+            ::close(savedStderr_);
+        }
+        if (nullFd_ >= 0) ::close(nullFd_);
+    }
+
+private:
+    int savedStdout_ = -1;
+    int savedStderr_ = -1;
+    int nullFd_ = -1;
+};
+
 class NativeSigner
 {
 public:
     NativeSigner()
     {
+        const NativeOutputSilencer silence;
         const auto path = resolveModule();
         if (path.empty()) {
             throw std::runtime_error("未找到匹配的原生签名模块（QQ 3.2.36-55123 amd64）");
@@ -250,6 +290,7 @@ public:
             throw std::invalid_argument("invalid security signing request");
         }
         const std::lock_guard lock(mutex_);
+        const NativeOutputSilencer silence;
         const auto account = std::to_string(uin);
         if (machineId != machineId_ || account != account_) {
             const char *config[] = {"", "linux", "", account.c_str(), machineId.c_str()};
