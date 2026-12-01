@@ -2976,16 +2976,6 @@ void renderMain(App &app)
                     const int cardY = contentY + 10;
                     const int cardWidth = bubble.width - 20;
                     const int cardHeight = kVoiceCardHeight - 6;
-                    if (std::getenv("QQ_MEDIA_DEBUG")) {
-                        std::fprintf(
-                            stderr,
-                            "draw-voice ui=%llu x=%d y=%d w=%d h=%d "
-                            "duration=%u url=%d\n",
-                            static_cast<unsigned long long>(message.uiId),
-                            cardX, cardY, cardWidth, cardHeight,
-                            message.voiceDuration,
-                            message.mediaUrl.empty() ? 0 : 1);
-                    }
                     fillRoundedRect(
                         app, cardX, cardY, cardWidth, cardHeight, 12,
                         incoming ? kSurfaceContainerHighest : 0x0b5d91);
@@ -5023,16 +5013,6 @@ int main()
                         || message.messageId != messageId) return false;
                     return true;
                 });
-        if (mediaKind == MediaKind::Voice
-            && std::getenv("QQ_MEDIA_DEBUG")) {
-            std::fprintf(
-                stderr,
-                "ui-voice-seen time=%lld sequence=%llu duplicate=%d "
-                "optimistic=%d\n",
-                static_cast<long long>(time),
-                static_cast<unsigned long long>(sequence),
-                duplicate ? 1 : 0, optimistic ? 1 : 0);
-        }
         if (optimistic) {
             app.messageBytes -= optimistic->storageSize();
             optimistic->pending = false;
@@ -5109,18 +5089,6 @@ int main()
                                        position - iterator->messages.begin());
             const auto inserted = iterator->messages.insert(position, std::move(message));
             app.messageBytes += inserted->storageSize();
-            if (inserted->mediaKind == MediaKind::Voice
-                && std::getenv("QQ_MEDIA_DEBUG")) {
-                std::fprintf(
-                    stderr,
-                    "ui-voice-inserted ui=%llu time=%lld duration=%u "
-                    "url=%d history=%d\n",
-                    static_cast<unsigned long long>(inserted->uiId),
-                    static_cast<long long>(inserted->time),
-                    inserted->voiceDuration,
-                    inserted->mediaUrl.empty() ? 0 : 1,
-                    history ? 1 : 0);
-            }
             if (!history && !outgoing && !viewingThisChat) {
                 iterator->unreadCount =
                     std::min(999999, iterator->unreadCount + 1);

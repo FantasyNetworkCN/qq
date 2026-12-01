@@ -1205,6 +1205,14 @@ void testGroupHistory()
                 && directVoice.chatUin == senderUin
                 && directVoice.text == "[语音]",
             "C2C voice type 208 was not mapped to the private timeline");
+    const auto compactVoice = qq::wtlogin::Session::parseMessagePush(
+        messagePush(messageCommon(senderUin, selfUin, 0, 528, "", 101, 999)),
+        selfUin);
+    require(compactVoice.mediaKind == qq::MediaKind::Voice
+                && compactVoice.type == 166
+                && compactVoice.chatUin == senderUin
+                && compactVoice.text == "[语音]",
+            "compact C2C voice event type 528 was discarded");
 
     qq::BinaryWriter legacyPtt;
     writeProtoUInt(legacyPtt, 1, 1);
