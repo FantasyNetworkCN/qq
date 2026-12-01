@@ -1611,7 +1611,8 @@ void renderMain(App &app)
                     (bubble.photo ? kPhotoCardSide : bubble.media ? bubble.media->height : 0)
                     + (visual ? 20 : 0);
                 bubble.statusHeight =
-                    iterator->outgoing && iterator->statusVisible ? 16 : 0;
+                    iterator->outgoing && iterator->statusVisible
+                        && (iterator->pending || iterator->failed) ? 16 : 0;
                 bubble.height = static_cast<int>(bubble.lines.size()) * 21
                     + (bubble.lines.empty() ? 0 : visual ? 10 : 22)
                     + mediaHeight + (iterator->reply ? kQuoteHeight : 0)
@@ -1816,12 +1817,12 @@ void renderMain(App &app)
                     }
                     textY += 21;
                 }
-                if (!incoming && message.statusVisible) {
-                    const std::string status = message.failed
-                        ? "发送失败" : message.pending ? "发送中…" : "已发送";
-                    XftColor &statusColor = message.failed
-                        ? app.errorColor
-                        : message.pending ? app.mutedColor : app.successColor;
+                if (!incoming && message.statusVisible
+                    && (message.pending || message.failed)) {
+                    const std::string status =
+                        message.failed ? "发送失败" : "发送中…";
+                    XftColor &statusColor =
+                        message.failed ? app.errorColor : app.mutedColor;
                     drawText(app, app.bodyFont, statusColor,
                              bubbleX + bubble.width
                                  - textWidth(app, app.bodyFont, status),
