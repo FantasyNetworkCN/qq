@@ -218,12 +218,13 @@ public:
         int type);
     std::future<BatchUploadData> beginBatchImageUpload(
         std::uint64_t peerUin, const std::string &peerUid,
-        const std::vector<ImageAttachment> &images, int type);
+        std::vector<ImageAttachment> images, int type,
+        std::function<void()> onComplete = {});
     std::uint64_t sendPreparedBatchMessage(
         std::uint64_t peerUin, const std::string &peerUid,
         const std::string &text, const BatchUploadData &uploaded, int type);
     bool pollService(int timeoutMs, std::string &command,
-                     std::vector<std::uint8_t> &payload);
+                     std::vector<std::uint8_t> &payload, int wakeFd = -1);
     void pumpIncoming(int timeoutMs = 0);
     void setIncomingHandler(
         std::function<bool(const std::string &,

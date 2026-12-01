@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -106,7 +108,7 @@ void writeLengthPrefixedU32(BinaryWriter &writer, const std::string &value)
     writeLengthPrefixedU32(writer, ascii(value));
 }
 
-Bytes digest(const Bytes &data, const EVP_MD *algorithm)
+Bytes digest(std::span<const std::uint8_t> data, const EVP_MD *algorithm)
 {
     EVP_MD_CTX *context = EVP_MD_CTX_new();
     if (!context) return {};
@@ -123,10 +125,9 @@ Bytes digest(const Bytes &data, const EVP_MD *algorithm)
     return result;
 }
 
-std::string digestHex(const Bytes &data, const EVP_MD *algorithm)
+std::string hexDigest(const Bytes &value)
 {
     static constexpr char upper[] = "0123456789ABCDEF";
-    const Bytes value = digest(data, algorithm);
     std::string result;
     result.reserve(value.size() * 2);
     for (const std::uint8_t byte : value) {
@@ -1671,6 +1672,11 @@ Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
     payload.insert(payload.end(), body.begin(), body.end());
     if (!socket.writeAll(payload)) return {};
     Bytes response;
+    const std::string marker = "\r\n\r\n";
+    std::size_t bodyOffset = 0;
+    std::optional<std::size_t> contentLength;
+    bool chunked = false;
+    bool complete = false;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;) {
@@ -1683,26 +1689,81 @@ Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
         std::array<std::uint8_t, 16384> buffer{};
         const ssize_t count = ::read(socket.nativeHandle(), buffer.data(),
                                      buffer.size());
-        if (count <= 0) break;
+        if (count <= 0) {
+            complete = count == 0 && bodyOffset != 0 && !contentLength && !chunked;
+            break;
+        }
         response.insert(response.end(), buffer.begin(), buffer.begin() + count);
         if (response.size() > 16 * 1024 * 1024) break;
+        if (bodyOffset == 0) {
+            const auto headerEnd = std::search(
+                response.begin(), response.end(), marker.begin(), marker.end());
+            if (headerEnd == response.end()) continue;
+            bodyOffset = static_cast<std::size_t>(headerEnd - response.begin()) + marker.size();
+            std::string headers(response.begin(), headerEnd);
+            std::transform(headers.begin(), headers.end(), headers.begin(),
+                           [](unsigned char character) {
+                               return static_cast<char>(std::tolower(character));
+                           });
+            if (headers.find(" 200 ") == std::string::npos) return {};
+            chunked = headers.find("transfer-encoding: chunked") != std::string::npos;
+            const auto lengthHeader = headers.find("\r\ncontent-length:");
+            if (!chunked && lengthHeader != std::string::npos) {
+                const auto first = headers.find_first_not_of(" \t", lengthHeader + 17);
+                if (first == std::string::npos) return {};
+                const auto end = headers.find("\r\n", first);
+                const auto last = end == std::string::npos ? headers.size() : end;
+                std::size_t length = 0;
+                const auto parsed = std::from_chars(headers.data() + first,
+                                                     headers.data() + last, length);
+                if (parsed.ec != std::errc{} || parsed.ptr != headers.data() + last
+                    || length > 16 * 1024 * 1024) return {};
+                contentLength = length;
+            }
+        }
+        if (contentLength && response.size() - bodyOffset >= *contentLength) {
+            response.resize(bodyOffset + *contentLength);
+            complete = true;
+            break;
+        }
+        if (chunked) {
+            std::size_t offset = bodyOffset;
+            for (;;) {
+                const auto end = std::search(response.begin() + offset, response.end(),
+                                             "\r\n", "\r\n" + 2);
+                if (end == response.end()) break;
+                const auto lineEnd = static_cast<std::size_t>(end - response.begin());
+                const auto semicolon = std::find(response.begin() + offset, end, ';');
+                std::size_t length = 0;
+                const auto *first = reinterpret_cast<const char *>(response.data() + offset);
+                const auto *last = reinterpret_cast<const char *>(
+                    response.data() + (semicolon - response.begin()));
+                const auto parsed = std::from_chars(first, last, length, 16);
+                if (parsed.ec != std::errc{} || parsed.ptr != last || first == last) return {};
+                offset = lineEnd + 2;
+                if (length == 0) {
+                    if (response.size() >= offset + 2
+                        && response[offset] == '\r' && response[offset + 1] == '\n') {
+                        complete = true;
+                    } else {
+                        const auto trailerEnd = std::search(response.begin() + offset, response.end(),
+                                                            marker.begin(), marker.end());
+                        complete = trailerEnd != response.end();
+                    }
+                    break;
+                }
+                if (length > response.size() - offset
+                    || response.size() - offset - length < 2) break;
+                offset += length;
+                if (response[offset] != '\r' || response[offset + 1] != '\n') return {};
+                offset += 2;
+            }
+            if (complete) break;
+        }
     }
-    const std::string marker = "\r\n\r\n";
-    const auto headerEnd = std::search(
-        response.begin(), response.end(), marker.begin(), marker.end());
-    if (headerEnd == response.end()) return {};
-    std::string headers(response.begin(), headerEnd);
-    std::transform(headers.begin(), headers.end(), headers.begin(),
-                   [](unsigned char character) {
-                       return static_cast<char>(std::tolower(character));
-                   });
-    if (headers.find(" 200 ") == std::string::npos) return {};
-    const std::size_t bodyOffset =
-        static_cast<std::size_t>(headerEnd - response.begin()) + marker.size();
+    if (!complete || bodyOffset == 0) return {};
     Bytes result(response.begin() + bodyOffset, response.end());
-    if (headers.find("transfer-encoding: chunked") != std::string::npos) {
-        result = decodeChunkedBody(result);
-    }
+    if (chunked) result = decodeChunkedBody(result);
     return result;
 }
 
@@ -1908,7 +1969,10 @@ bool uploadHighway(Session &session, const std::string &ukey,
         const Bytes responseHead(response.begin() + 9,
                                  response.begin() + 9 + headLength);
         const auto errorCode = readProtoUIntAt(responseHead, std::array{3});
-        if (errorCode && *errorCode != 0) return false;
+        const auto segmentCode = readProtoUIntAt(responseHead, std::array{2, 5});
+        if ((errorCode && *errorCode != 0) || (segmentCode && *segmentCode != 0)) {
+            return false;
+        }
     }
     return true;
 }
@@ -1927,6 +1991,7 @@ struct PreparedImageUpload
     HighwayEndpoint endpoint;
     Bytes extend;
     Bytes data;
+    Bytes fileMd5;
     bool group = false;
     std::uint64_t uin = 0;
     Bytes a2;
@@ -1948,15 +2013,17 @@ Bytes buildOidbEnvelope(std::uint32_t command, std::uint32_t service,
 
 PreparedImageUpload prepareImageUpload(
     Session &session, std::uint64_t peerUin, const std::string &peerUid,
-    const Bytes &image, int type, std::uint32_t width, std::uint32_t height,
-    std::uint32_t pictureFormat)
+    Bytes image, int type, std::uint32_t width, std::uint32_t height,
+    std::uint32_t pictureFormat, std::optional<HighwayEndpoint> &endpoint)
 {
     const bool group = type == 82;
-    const std::string md5 = digestHex(image, EVP_md5());
-    const std::string sha1 = digestHex(image, EVP_sha1());
-    if (md5.empty() || sha1.empty()) {
+    const Bytes fileMd5 = digest(image, EVP_md5());
+    const Bytes fileSha1 = digest(image, EVP_sha1());
+    if (fileMd5.empty() || fileSha1.empty()) {
         throw std::runtime_error("failed to hash QQ image");
     }
+    const std::string md5 = hexDigest(fileMd5);
+    const std::string sha1 = hexDigest(fileSha1);
     const std::string suffix = pictureFormat == 1000 ? "jpg"
         : pictureFormat == 1001 ? "png"
         : pictureFormat == 1002 ? "webp"
@@ -2101,7 +2168,8 @@ PreparedImageUpload prepareImageUpload(
     PreparedImageUpload prepared;
     prepared.uploaded = std::move(uploaded);
     prepared.ukey = ukey;
-    prepared.data = image;
+    prepared.data = std::move(image);
+    prepared.fileMd5 = fileMd5;
     prepared.group = group;
     prepared.uin = session.state().uin;
     prepared.a2 = session.state().a2;
@@ -2115,81 +2183,95 @@ PreparedImageUpload prepareImageUpload(
         if (prepared.fileUuid.empty()) {
             throw std::runtime_error("QQ image upload returned no file UUID");
         }
-        prepared.endpoint = fetchHighwayEndpoint(session);
-        const Bytes fileSha1 = digest(prepared.data, EVP_sha1());
+        if (!endpoint) endpoint = fetchHighwayEndpoint(session);
+        prepared.endpoint = *endpoint;
         prepared.extend = buildHighwayExtend(
             prepared.ukey, messageInfo, prepared.fileUuid, fileSha1, upload);
     }
     return prepared;
 }
 
+Bytes buildHighwayChunk(const PreparedImageUpload &prepared, std::size_t offset,
+                        std::size_t length, std::uint32_t sequence)
+{
+    const std::span<const std::uint8_t> chunk(prepared.data.data() + offset, length);
+    const Bytes chunkMd5 = digest(chunk, EVP_md5());
+    BinaryWriter base;
+    writeProtoUInt(base, 1, 1);
+    writeProtoString(base, 2, std::to_string(prepared.uin));
+    writeProtoString(base, 3, "PicUp.DataUp");
+    writeProtoUInt(base, 4, sequence);
+    writeProtoUInt(base, 6, prepared.appId);
+    writeProtoUInt(base, 7, 16);
+    writeProtoUInt(base, 8, prepared.group ? 1004 : 1003);
+    BinaryWriter segment;
+    writeProtoUInt(segment, 2, prepared.data.size());
+    writeProtoUInt(segment, 3, offset);
+    writeProtoUInt(segment, 4, length);
+    writeProtoString(
+        segment, 6,
+        std::string(prepared.endpoint.ticket.begin(),
+                    prepared.endpoint.ticket.end()));
+    writeProtoString(
+        segment, 8, std::string(chunkMd5.begin(), chunkMd5.end()));
+    writeProtoString(
+        segment, 9, std::string(prepared.fileMd5.begin(), prepared.fileMd5.end()));
+    BinaryWriter signature;
+    writeProtoUInt(signature, 1, 8);
+    writeProtoString(
+        signature, 2,
+        std::string(prepared.a2.begin(), prepared.a2.end()));
+    writeProtoUInt(signature, 3, prepared.appId);
+    BinaryWriter head;
+    writeProtoMessage(head, 1, base.data());
+    writeProtoMessage(head, 2, segment.data());
+    if (!prepared.extend.empty()) writeProtoMessage(head, 3, prepared.extend);
+    writeProtoUInt(head, 4, 0);
+    writeProtoMessage(head, 5, signature.data());
+    const Bytes headBytes = head.take();
+    Bytes request(9 + headBytes.size() + chunk.size() + 1);
+    std::size_t cursor = 0;
+    request[cursor++] = 0x28;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        request[cursor++] =
+            static_cast<std::uint8_t>((headBytes.size() >> shift) & 0xff);
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        request[cursor++] =
+            static_cast<std::uint8_t>((chunk.size() >> shift) & 0xff);
+    }
+    std::copy(headBytes.begin(), headBytes.end(), request.begin() + cursor);
+    cursor += headBytes.size();
+    std::copy(chunk.begin(), chunk.end(), request.begin() + cursor);
+    cursor += chunk.size();
+    request[cursor] = 0x29;
+    return request;
+}
+
 bool uploadPreparedImage(const PreparedImageUpload &prepared)
 {
     if (prepared.ukey.empty()) return true;
-    const Bytes fileMd5 = digest(prepared.data, EVP_md5());
     constexpr std::size_t chunkSize = 1024 * 1024;
     std::uint32_t sequence = 0;
     for (std::size_t offset = 0; offset < prepared.data.size();
          offset += chunkSize) {
+        const auto started = std::chrono::steady_clock::now();
         const std::size_t length =
             std::min(chunkSize, prepared.data.size() - offset);
-        const Bytes chunk(prepared.data.begin() + offset,
-                          prepared.data.begin() + offset + length);
-        const Bytes chunkMd5 = digest(chunk, EVP_md5());
-        BinaryWriter base;
-        writeProtoUInt(base, 1, 1);
-        writeProtoString(base, 2, std::to_string(prepared.uin));
-        writeProtoString(base, 3, "PicUp.DataUp");
-        writeProtoUInt(base, 4, ++sequence);
-        writeProtoUInt(base, 6, prepared.appId);
-        writeProtoUInt(base, 7, 16);
-        writeProtoUInt(base, 8, prepared.group ? 1004 : 1003);
-        BinaryWriter segment;
-        writeProtoUInt(segment, 2, prepared.data.size());
-        writeProtoUInt(segment, 3, offset);
-        writeProtoUInt(segment, 4, length);
-        writeProtoString(
-            segment, 6,
-            std::string(prepared.endpoint.ticket.begin(),
-                        prepared.endpoint.ticket.end()));
-        writeProtoString(
-            segment, 8, std::string(chunkMd5.begin(), chunkMd5.end()));
-        writeProtoString(
-            segment, 9, std::string(fileMd5.begin(), fileMd5.end()));
-        BinaryWriter signature;
-        writeProtoUInt(signature, 1, 8);
-        writeProtoString(
-            signature, 2,
-            std::string(prepared.a2.begin(), prepared.a2.end()));
-        writeProtoUInt(signature, 3, prepared.appId);
-        BinaryWriter head;
-        writeProtoMessage(head, 1, base.data());
-        writeProtoMessage(head, 2, segment.data());
-        if (!prepared.extend.empty()) writeProtoMessage(head, 3, prepared.extend);
-        writeProtoUInt(head, 4, 0);
-        const Bytes headBytes = head.take();
-        Bytes request(9 + headBytes.size() + chunk.size() + 1);
-        std::size_t cursor = 0;
-        request[cursor++] = 0x28;
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            request[cursor++] =
-                static_cast<std::uint8_t>((headBytes.size() >> shift) & 0xff);
-        }
-        for (int shift = 24; shift >= 0; shift -= 8) {
-            request[cursor++] =
-                static_cast<std::uint8_t>((chunk.size() >> shift) & 0xff);
-        }
-        std::copy(headBytes.begin(), headBytes.end(), request.begin() + cursor);
-        cursor += headBytes.size();
-        std::copy(chunk.begin(), chunk.end(), request.begin() + cursor);
-        cursor += chunk.size();
-        request[cursor] = 0x29;
+        const Bytes request = buildHighwayChunk(prepared, offset, length, ++sequence);
         const std::string path =
             "/cgi-bin/httpconn?htcmd=0x6FF0087&uin="
             + std::to_string(prepared.uin);
         const Bytes response = httpPostInsecure(
             prepared.endpoint.host, prepared.endpoint.port, path, request,
             nullptr);
+        if (std::getenv("QQ_IMAGE_SEND_DEBUG")) {
+            std::fprintf(stderr, "image chunk bytes=%zu elapsed_ms=%lld response_bytes=%zu\n",
+                length,
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started).count()),
+                response.size());
+        }
         if (response.size() < 10 || response.front() != 0x28
             || response.back() != 0x29) {
             return false;
@@ -2202,9 +2284,39 @@ bool uploadPreparedImage(const PreparedImageUpload &prepared)
         const Bytes responseHead(response.begin() + 9,
                                  response.begin() + 9 + headLength);
         const auto errorCode = readProtoUIntAt(responseHead, std::array{3});
-        if (errorCode && *errorCode != 0) return false;
+        const auto segmentCode = readProtoUIntAt(responseHead, std::array{2, 5});
+        if ((errorCode && *errorCode != 0) || (segmentCode && *segmentCode != 0)) {
+            return false;
+        }
     }
     return true;
+}
+
+BatchUploadData uploadPreparedBatch(std::vector<PreparedImageUpload> &prepared)
+{
+    BatchUploadData data;
+    data.messageInfos.resize(prepared.size());
+    data.compats.resize(prepared.size());
+    std::atomic<std::size_t> next{0};
+    const auto upload = [&] {
+        for (;;) {
+            const auto index = next.fetch_add(1);
+            if (index >= prepared.size()) return;
+            auto &image = prepared[index];
+            if (!uploadPreparedImage(image)) {
+                throw std::runtime_error("QQ image highway upload failed");
+            }
+            data.messageInfos[index] = std::move(image.uploaded.messageInfo);
+            data.compats[index] = std::move(image.uploaded.compat);
+        }
+    };
+    std::vector<std::future<void>> workers;
+    const auto count = std::min<std::size_t>(3, prepared.size());
+    for (std::size_t index = 0; index < count; ++index) {
+        workers.push_back(std::async(std::launch::async, upload));
+    }
+    for (auto &worker : workers) worker.get();
+    return data;
 }
 
 UploadedImage uploadImage(Session &session, std::uint64_t peerUin,
@@ -2212,8 +2324,9 @@ UploadedImage uploadImage(Session &session, std::uint64_t peerUin,
                           int type, std::uint32_t width, std::uint32_t height,
                           std::uint32_t pictureFormat)
 {
+    std::optional<HighwayEndpoint> endpoint;
     PreparedImageUpload prepared = prepareImageUpload(
-        session, peerUin, peerUid, image, type, width, height, pictureFormat);
+        session, peerUin, peerUid, image, type, width, height, pictureFormat, endpoint);
     if (!uploadPreparedImage(prepared)) {
         throw std::runtime_error("QQ image highway upload failed");
     }
@@ -2225,16 +2338,18 @@ Bytes buildSendImagePayload(std::uint64_t peerUin, const std::string &peerUid,
                             std::uint64_t clientSequence,
                             std::uint32_t random, bool group)
 {
-    BinaryWriter element;
+    BinaryWriter richText;
     if (!image.compat.empty()) {
-        writeProtoMessage(element, group ? 8 : 4, image.compat);
+        BinaryWriter compat;
+        writeProtoMessage(compat, group ? 8 : 4, image.compat);
+        writeProtoMessage(richText, 2, compat.data());
     }
     BinaryWriter common;
     writeProtoUInt(common, 1, 48);
     writeProtoMessage(common, 2, image.messageInfo);
     writeProtoUInt(common, 3, group ? 20 : 10);
+    BinaryWriter element;
     writeProtoMessage(element, 53, common.data());
-    BinaryWriter richText;
     writeProtoMessage(richText, 2, element.data());
     BinaryWriter body;
     writeProtoMessage(body, 1, richText.data());
@@ -2279,14 +2394,16 @@ Bytes buildSendBatchPayload(std::uint64_t peerUin, const std::string &peerUid,
         writeProtoMessage(richText, 2, element.data());
     }
     for (const auto &image : images) {
-        BinaryWriter element;
         if (!image.compat.empty()) {
-            writeProtoMessage(element, group ? 8 : 4, image.compat);
+            BinaryWriter compat;
+            writeProtoMessage(compat, group ? 8 : 4, image.compat);
+            writeProtoMessage(richText, 2, compat.data());
         }
         BinaryWriter common;
         writeProtoUInt(common, 1, 48);
         writeProtoMessage(common, 2, image.messageInfo);
         writeProtoUInt(common, 3, group ? 20 : 10);
+        BinaryWriter element;
         writeProtoMessage(element, 53, common.data());
         writeProtoMessage(richText, 2, element.data());
     }
@@ -3009,30 +3126,33 @@ std::uint64_t Session::sendBatchMessage(
 
 std::future<BatchUploadData> Session::beginBatchImageUpload(
     std::uint64_t peerUin, const std::string &peerUid,
-    const std::vector<ImageAttachment> &images, int type)
+    std::vector<ImageAttachment> images, int type, std::function<void()> onComplete)
 {
     std::vector<PreparedImageUpload> prepared;
     prepared.reserve(images.size());
-    for (const auto &image : images) {
+    std::optional<HighwayEndpoint> endpoint;
+    for (auto &image : images) {
+        const auto started = std::chrono::steady_clock::now();
+        const auto bytes = image.bytes.size();
         prepared.push_back(prepareImageUpload(
-            *this, peerUin, peerUid, image.bytes, type,
-            image.width, image.height, image.pictureFormat));
+            *this, peerUin, peerUid, std::move(image.bytes), type,
+            image.width, image.height, image.pictureFormat, endpoint));
+        if (std::getenv("QQ_IMAGE_SEND_DEBUG")) {
+            std::fprintf(stderr, "image prepare bytes=%zu instant=%d elapsed_ms=%lld\n",
+                bytes, prepared.back().ukey.empty(),
+                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - started).count()));
+        }
     }
     return std::async(
         std::launch::async,
-        [prepared = std::move(prepared)]() mutable {
-            BatchUploadData data;
-            data.messageInfos.reserve(prepared.size());
-            data.compats.reserve(prepared.size());
-            for (auto &image : prepared) {
-                if (!uploadPreparedImage(image)) {
-                    throw std::runtime_error("QQ image highway upload failed");
-                }
-                data.messageInfos.push_back(
-                    std::move(image.uploaded.messageInfo));
-                data.compats.push_back(std::move(image.uploaded.compat));
-            }
-            return data;
+        [prepared = std::move(prepared), onComplete = std::move(onComplete)]() mutable {
+            struct Notify
+            {
+                std::function<void()> &callback;
+                ~Notify() { if (callback) callback(); }
+            } notify{onComplete};
+            return uploadPreparedBatch(prepared);
         });
 }
 
@@ -3388,7 +3508,8 @@ std::string Session::refreshMediaUrl(const IncomingMessage &message)
     return url;
 }
 
-bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload)
+bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload,
+                          int wakeFd)
 {
     if (!pendingServices_.empty()) {
         command = std::move(pendingServices_.front().first);
@@ -3396,7 +3517,14 @@ bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload)
         pendingServices_.erase(pendingServices_.begin());
         return true;
     }
-    if (!socket_.waitReadable(timeoutMs)) return false;
+    pollfd descriptors[] = {{socket_.nativeHandle(), POLLIN, 0}, {wakeFd, POLLIN, 0}};
+    int ready;
+    do {
+        ready = ::poll(descriptors, std::size(descriptors), timeoutMs);
+    } while (ready < 0 && errno == EINTR);
+    if (ready <= 0 || !(descriptors[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+        return false;
+    }
     ServiceMessage response =
         parseD2ServiceFrame(receiveServiceFrame(), state_);
     command = std::move(response.command);

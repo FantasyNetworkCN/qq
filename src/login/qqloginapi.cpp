@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -321,6 +322,7 @@ QqLoginApi::~QqLoginApi()
     if (eventWriteFd_ >= 0) {
         ::close(eventWriteFd_);
     }
+    if (workerWakeFd_ >= 0) ::close(workerWakeFd_);
 }
 
 bool QqLoginApi::start()
@@ -329,6 +331,13 @@ bool QqLoginApi::start()
     int events[2];
     if (::pipe2(events, O_CLOEXEC) != 0) {
         fail("无法创建进程内通信通道");
+        return false;
+    }
+    workerWakeFd_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (workerWakeFd_ < 0) {
+        ::close(events[0]);
+        ::close(events[1]);
+        fail("无法创建工作线程唤醒通道");
         return false;
     }
     eventReadFd_ = events[0];
@@ -346,6 +355,7 @@ void QqLoginApi::refresh()
 {
     cancelRequested_ = false;
     restartRequested_ = true;
+    wakeWorker();
     if (onQrCode) onQrCode({}, {});
     setState(State::Starting, "正在刷新二维码…");
 }
@@ -353,6 +363,7 @@ void QqLoginApi::refresh()
 void QqLoginApi::cancel()
 {
     cancelRequested_ = true;
+    wakeWorker();
     setState(State::Cancelled, "已取消登录");
 }
 
@@ -362,6 +373,7 @@ void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
     if (uin == 0 || text.empty() || (type == 166 && uid.empty())) return;
     const std::lock_guard lock(outgoingMutex_);
     outgoing_.push_back({uin, uid, text, type});
+    wakeWorker();
 }
 
 void QqLoginApi::sendImage(std::uint64_t uin, const std::string &uid,
@@ -384,6 +396,7 @@ void QqLoginApi::sendImage(std::uint64_t uin, const std::string &uid,
     message.localId = localId;
     message.imageMessage = true;
     outgoing_.push_back(std::move(message));
+    wakeWorker();
 }
 
 void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
@@ -401,7 +414,9 @@ void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
     message.imageBatch = std::move(images);
     message.localId = localId;
     message.batchMessage = true;
+    message.queuedAt = std::chrono::steady_clock::now();
     outgoing_.push_back(std::move(message));
+    wakeWorker();
 }
 
 void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
@@ -412,11 +427,19 @@ void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
     const std::lock_guard lock(historyMutex_);
     historyRequests_.push_back(
         {uin, uid, type, cursor, std::chrono::steady_clock::now()});
+    wakeWorker();
+}
+
+void QqLoginApi::wakeWorker()
+{
+    if (workerWakeFd_ < 0) return;
+    while (::eventfd_write(workerWakeFd_, 1) < 0 && errno == EINTR) {}
 }
 
 void QqLoginApi::shutdown()
 {
     stopRequested_ = true;
+    wakeWorker();
     if (worker_.joinable()) worker_.join();
     session_.reset();
 }
@@ -760,19 +783,30 @@ void QqLoginApi::messageLoop()
     {
         OutgoingMessage message;
         std::future<qq::wtlogin::BatchUploadData> future;
+        Clock::time_point started;
     };
     std::optional<PendingBatch> pendingBatch;
     while (!stopRequested_ && !restartRequested_ && !cancelRequested_) {
+        eventfd_t wakeCount{};
+        while (::eventfd_read(workerWakeFd_, &wakeCount) < 0 && errno == EINTR) {}
         if (pendingBatch
             && pendingBatch->future.wait_for(std::chrono::milliseconds(0))
                 == std::future_status::ready) {
             try {
                 const auto upload = pendingBatch->future.get();
+                const auto uploadedAt = Clock::now();
                 const std::uint64_t sequence =
                     session_->sendPreparedBatchMessage(
                         pendingBatch->message.uin, pendingBatch->message.uid,
                         pendingBatch->message.text, upload,
                         pendingBatch->message.type);
+                if (std::getenv("QQ_IMAGE_SEND_DEBUG")) {
+                    std::fprintf(stderr, "image send upload_ms=%lld message_ms=%lld\n",
+                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            uploadedAt - pendingBatch->started).count()),
+                        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            Clock::now() - uploadedAt).count()));
+                }
                 emitEvent(
                     "image_sent\t" + std::to_string(pendingBatch->message.uin)
                     + "\t" + std::to_string(pendingBatch->message.type)
@@ -811,6 +845,13 @@ void QqLoginApi::messageLoop()
         if (hasOutgoing) {
             try {
                 if (outgoing.batchMessage) {
+                    const auto started = Clock::now();
+                    if (std::getenv("QQ_IMAGE_SEND_DEBUG")) {
+                        std::fprintf(stderr, "image send count=%zu queue_ms=%lld\n",
+                            outgoing.imageBatch.size(),
+                            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                started - outgoing.queuedAt).count()));
+                    }
                     std::vector<qq::wtlogin::ImageAttachment> attachments;
                     attachments.reserve(outgoing.imageBatch.size());
                     for (auto &image : outgoing.imageBatch) {
@@ -819,9 +860,10 @@ void QqLoginApi::messageLoop()
                             image.pictureFormat});
                     }
                     auto uploadFuture = session_->beginBatchImageUpload(
-                        outgoing.uin, outgoing.uid, attachments, outgoing.type);
+                        outgoing.uin, outgoing.uid, std::move(attachments), outgoing.type,
+                        [this] { wakeWorker(); });
                     pendingBatch.emplace(std::move(outgoing),
-                                         std::move(uploadFuture));
+                                         std::move(uploadFuture), started);
                 } else if (outgoing.imageMessage) {
                     const std::uint64_t sequence = outgoing.type == 82
                         ? session_->sendGroupImageMessage(
@@ -879,8 +921,8 @@ void QqLoginApi::messageLoop()
                     historyRequests_.pop_front();
                     hasHistory = true;
                 } else {
-                    idleWait = static_cast<int>(
-                        std::chrono::ceil<std::chrono::milliseconds>(nextHistoryAt - now).count());
+                    idleWait = std::min(idleWait, static_cast<int>(
+                        std::chrono::ceil<std::chrono::milliseconds>(nextHistoryAt - now).count()));
                 }
             }
         }
@@ -946,7 +988,8 @@ void QqLoginApi::messageLoop()
         std::string command;
         Bytes payload;
         try {
-            if (session_->pollService(hasHistory || hasOutgoing ? 0 : idleWait, command, payload)
+            if (session_->pollService(hasHistory || hasOutgoing ? 0 : idleWait,
+                                      command, payload, workerWakeFd_)
                 && (command == "trpc.msg.olpush.OlPushService.MsgPush"
                     || command ==
                            "trpc.msg.register_proxy.RegisterProxy.InfoSyncPush")) {

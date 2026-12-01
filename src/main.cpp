@@ -3039,14 +3039,22 @@ int main()
             });
         ChatItem::Message *optimistic = nullptr;
         if (outgoing && !history) {
+            if (sequence) {
+                const auto matching = std::find_if(
+                    near, until, [&](const ChatItem::Message &message) {
+                        return message.outgoing && message.fromUin == fromUin
+                            && message.localId != 0 && message.sequence == sequence;
+                    });
+                if (matching != until) optimistic = &*matching;
+            }
             const auto pending = std::find_if(
-                iterator->messages.rbegin(), iterator->messages.rend(),
+                iterator->messages.begin(), iterator->messages.end(),
                 [&](const ChatItem::Message &message) {
                     return message.pending && message.outgoing
                         && message.fromUin == fromUin
                         && message.text == text;
                 });
-            if (pending != iterator->messages.rend()) optimistic = &*pending;
+            if (!optimistic && pending != iterator->messages.end()) optimistic = &*pending;
         }
         const bool duplicate = optimistic
             || std::any_of(
@@ -3061,9 +3069,17 @@ int main()
                     return true;
                 });
         if (optimistic) {
+            app.messageBytes -= optimistic->storageSize();
             optimistic->pending = false;
             optimistic->failed = false;
             if (sequence) optimistic->sequence = sequence;
+            if (optimistic->mediaKind == MediaKind::Image
+                && optimistic->extraMediaIds.empty()
+                && mediaKind == MediaKind::Image && !mediaUrl.empty()) {
+                optimistic->mediaUrl = mediaUrl;
+                optimistic->mediaDownloadUrl = mediaDownloadUrl;
+            }
+            app.messageBytes += optimistic->storageSize();
         }
         if (!duplicate) {
             std::string sender = senderName;

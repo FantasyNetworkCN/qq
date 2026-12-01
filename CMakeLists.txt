@@ -182,6 +182,24 @@ if(BUILD_TESTING)
             Threads::Threads
     )
     add_test(NAME qq_protocol_tests COMMAND qq_protocol_tests)
+    add_executable(qq_image_upload_tests
+            tests/test_image_upload.cpp
+            src/protocol/qqcrypto.cpp
+            src/protocol/qqavatar.cpp
+            src/protocol/qqpacket.cpp
+            src/protocol/qqqrcode.cpp
+            src/protocol/qqsign.cpp
+            src/protocol/qqtcp.cpp
+    )
+    target_include_directories(qq_image_upload_tests PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol
+    )
+    target_link_libraries(qq_image_upload_tests PRIVATE
+            OpenSSL::Crypto OpenSSL::SSL ZLIB::ZLIB JPEG::JPEG
+            ${QRENCODE_LIBRARY} ${ICU_LIBRARIES} ${PNG_LIBRARIES}
+            PkgConfig::AVFORMAT ${CMAKE_DL_LIBS} Threads::Threads
+    )
+    add_test(NAME qq_image_upload_tests COMMAND qq_image_upload_tests)
     if(qq_signing_source)
         add_test(NAME qq_native_signing_tests COMMAND qq_protocol_tests --native-signing)
     endif()

@@ -118,9 +118,11 @@ private:
     void saveSession();
     void setState(State state, const std::string &message);
     void fail(const std::string &message);
+    void wakeWorker();
 
     int eventWriteFd_ = -1;
     int eventReadFd_ = -1;
+    int workerWakeFd_ = -1;
     std::string inputBuffer_;
     State state_ = State::Starting;
     std::thread worker_;
@@ -142,6 +144,7 @@ private:
         bool imageMessage = false;
         std::vector<ImageSend> imageBatch;
         bool batchMessage = false;
+        std::chrono::steady_clock::time_point queuedAt;
     };
     std::mutex outgoingMutex_;
     std::deque<OutgoingMessage> outgoing_;
