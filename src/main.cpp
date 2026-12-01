@@ -293,6 +293,11 @@ struct App
     Page page = Page::Login;
     bool mainDirty = false;
     bool windowFocused = false;
+    bool fileDragActive = false;
+    bool fileDropPending = false;
+    Window fileDragSource = None;
+    Atom fileDropProperty = None;
+    Time fileDropTime = CurrentTime;
     int windowWidth = kLoginWidth;
     int windowHeight = kLoginHeight;
     int bufferWidth = 0;
@@ -1899,6 +1904,16 @@ void renderMain(App &app)
         box.x + kAttachSide, box.y, box.width - kAttachSide, box.height};
     app.composer.draw(textBox, app.canvas, app.textDraw, app.gc,
                       app.textColor, app.mutedColor);
+    if (app.fileDragActive) {
+        const std::string hint = app.fileDropPending
+            ? "正在读取图片…" : "松开以发送图片";
+        const int hintWidth = textWidth(app, app.bodyFont, hint) + 40;
+        const int hintX = kSidebarWidth + (width - kSidebarWidth - hintWidth) / 2;
+        fillRoundedRect(app, hintX, kTopBarHeight + 18, hintWidth, 38, 19,
+                        kPrimaryContainer);
+        drawText(app, app.bodyFont, app.onPrimaryContainerColor,
+                 hintX + 20, kTopBarHeight + 43, hint);
+    }
     XCopyArea(app.display, app.canvas, app.window, app.gc,
               0, 0, width, height, 0, 0);
     XFlush(app.display);
@@ -2444,6 +2459,142 @@ void sendPickedImage(App &app, qq::ui::PickedImage image)
     render(app);
 }
 
+void resetFileDrag(App &app)
+{
+    app.fileDragActive = false;
+    app.fileDropPending = false;
+    app.fileDragSource = None;
+    app.fileDropProperty = None;
+    app.fileDropTime = CurrentTime;
+}
+
+void sendXdndStatus(App &app, Window source)
+{
+    if (source == None) return;
+    XEvent reply{};
+    reply.xclient.type = ClientMessage;
+    reply.xclient.display = app.display;
+    reply.xclient.window = source;
+    reply.xclient.message_type = XInternAtom(app.display, "XdndStatus", False);
+    reply.xclient.format = 32;
+    reply.xclient.data.l[0] = static_cast<long>(app.window);
+    reply.xclient.data.l[1] = 1;
+    reply.xclient.data.l[2] = 0;
+    reply.xclient.data.l[3] = 0;
+    reply.xclient.data.l[4] =
+        static_cast<long>(XInternAtom(app.display, "XdndActionCopy", False));
+    XSendEvent(app.display, source, False, NoEventMask, &reply);
+    XFlush(app.display);
+}
+
+void sendXdndFinished(App &app, Window source, bool accepted)
+{
+    if (source == None) return;
+    XEvent reply{};
+    reply.xclient.type = ClientMessage;
+    reply.xclient.display = app.display;
+    reply.xclient.window = source;
+    reply.xclient.message_type = XInternAtom(app.display, "XdndFinished", False);
+    reply.xclient.format = 32;
+    reply.xclient.data.l[0] = static_cast<long>(app.window);
+    reply.xclient.data.l[1] = accepted ? 1 : 0;
+    reply.xclient.data.l[2] = accepted
+        ? static_cast<long>(XInternAtom(app.display, "XdndActionCopy", False)) : 0;
+    XSendEvent(app.display, source, False, NoEventMask, &reply);
+    XFlush(app.display);
+}
+
+bool handleFileDropEvent(App &app, const XEvent &event)
+{
+    if (app.page != Page::Main) return false;
+    const Atom xdndEnter = XInternAtom(app.display, "XdndEnter", False);
+    const Atom xdndPosition = XInternAtom(app.display, "XdndPosition", False);
+    const Atom xdndLeave = XInternAtom(app.display, "XdndLeave", False);
+    const Atom xdndDrop = XInternAtom(app.display, "XdndDrop", False);
+    const Atom xdndSelection = XInternAtom(app.display, "XdndSelection", False);
+    const Atom uriList = XInternAtom(app.display, "text/uri-list", False);
+    const Atom property = XInternAtom(app.display, "QQ_XDND_URI", False);
+
+    if (event.type == ClientMessage && event.xclient.window == app.window
+        && event.xclient.format == 32) {
+        if (event.xclient.message_type == xdndEnter) {
+            app.fileDragActive = true;
+            app.fileDropPending = false;
+            app.fileDragSource =
+                static_cast<Window>(event.xclient.data.l[0]);
+            sendXdndStatus(app, app.fileDragSource);
+            render(app);
+            return true;
+        }
+        if (event.xclient.message_type == xdndPosition) {
+            if (app.fileDragSource == None) {
+                app.fileDragSource =
+                    static_cast<Window>(event.xclient.data.l[0]);
+            }
+            sendXdndStatus(app, app.fileDragSource);
+            return true;
+        }
+        if (event.xclient.message_type == xdndLeave) {
+            resetFileDrag(app);
+            render(app);
+            return true;
+        }
+        if (event.xclient.message_type == xdndDrop && !app.fileDropPending) {
+            app.fileDragActive = true;
+            app.fileDropPending = true;
+            app.fileDropProperty = property;
+            app.fileDropTime = static_cast<Time>(event.xclient.data.l[2]);
+            XDeleteProperty(app.display, app.window, property);
+            XConvertSelection(app.display, xdndSelection, uriList, property,
+                              app.window, app.fileDropTime);
+            XFlush(app.display);
+            render(app);
+            return true;
+        }
+    }
+    if (event.type == SelectionNotify
+        && app.fileDropPending
+        && event.xselection.requestor == app.window
+        && event.xselection.selection == xdndSelection
+        && event.xselection.target == uriList
+        && event.xselection.property == app.fileDropProperty) {
+        Atom type = None;
+        int format = 0;
+        unsigned long count = 0;
+        unsigned long remaining = 0;
+        unsigned char *data = nullptr;
+        std::optional<qq::ui::PickedImage> image;
+        if (XGetWindowProperty(
+                app.display, app.window, property, 0, 16384, False,
+                AnyPropertyType, &type, &format, &count, &remaining, &data)
+                == Success && data && count > 0) {
+            std::string uris(reinterpret_cast<char *>(data), count);
+            std::size_t start = 0;
+            while (start < uris.size()) {
+                const auto end = uris.find_first_of("\r\n", start);
+                const std::string uri =
+                    uris.substr(start, end == std::string::npos
+                                           ? std::string::npos : end - start);
+                if (!uri.empty() && uri.front() != '#') {
+                    image = qq::ui::imageFromUri(uri);
+                    if (image) break;
+                }
+                if (end == std::string::npos) break;
+                start = uris.find_first_not_of("\r\n", end);
+                if (start == std::string::npos) break;
+            }
+        }
+        if (data) XFree(data);
+        const Window source = app.fileDragSource;
+        resetFileDrag(app);
+        sendXdndFinished(app, source, image.has_value());
+        if (image) sendPickedImage(app, std::move(*image));
+        else render(app);
+        return true;
+    }
+    return false;
+}
+
 void setWindowTitle(App &app, const std::string &title)
 {
     XStoreName(app.display, app.window, title.c_str());
@@ -2568,6 +2719,11 @@ bool initX11(App &app)
     app.composer.init(app.display, app.window);
     XSelectInput(app.display, app.window,
                  ExposureMask | StructureNotifyMask | app.composer.eventMask());
+    const Atom xdndAware = XInternAtom(app.display, "XdndAware", False);
+    const long xdndVersion = 5;
+    XChangeProperty(app.display, app.window, xdndAware, XA_ATOM, 32,
+                    PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(&xdndVersion), 1);
     app.canvas = app.window;
     app.mainBuffer = XCreatePixmap(app.display, app.window, kMainWidth, kMainHeight,
                                     DefaultDepth(app.display, screen));
@@ -3081,6 +3237,18 @@ int main()
             XEvent event;
             XNextEvent(app.display, &event);
             if (handlePhotoWindowEvent(app, event)) continue;
+            if (handleFileDropEvent(app, event)) continue;
+            if (event.type == KeyPress && event.xkey.window == app.window
+                && app.page == Page::Main
+                && (event.xkey.state & ControlMask) != 0) {
+                const KeySym key = XLookupKeysym(&event.xkey, 0);
+                if (key == XK_v || key == XK_V) {
+                    if (auto image = qq::ui::clipboardImage()) {
+                        sendPickedImage(app, std::move(*image));
+                        continue;
+                    }
+                }
+            }
             // XIM also receives protocol events on its own window.
             if (XFilterEvent(&event, None)) continue;
             if (event.type == ConfigureNotify && event.xconfigure.window == app.window) {
@@ -3192,14 +3360,6 @@ int main()
                 if (app.page == Page::Login) {
                     if (XLookupKeysym(&event.xkey, 0) == XK_Escape) running = false;
                     continue;
-                }
-                const auto key = XLookupKeysym(&event.xkey, 0);
-                if ((event.xkey.state & ControlMask) != 0
-                    && (key == XK_v || key == XK_V)) {
-                    if (auto image = qq::ui::clipboardImage()) {
-                        sendPickedImage(app, std::move(*image));
-                        continue;
-                    }
                 }
                 using KeyResult = qq::ui::X11Composer::KeyResult;
                 const auto result = app.composer.keyPress(event.xkey);

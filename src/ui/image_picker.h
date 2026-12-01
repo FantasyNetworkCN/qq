@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace qq::ui {
@@ -15,6 +16,7 @@ struct PickedImage
 };
 
 std::optional<PickedImage> chooseImageFile();
+std::optional<PickedImage> imageFromUri(const std::string &uri);
 std::optional<PickedImage> clipboardImage();
 
 } // namespace qq::ui

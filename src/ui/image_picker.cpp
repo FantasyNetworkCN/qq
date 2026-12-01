@@ -318,6 +318,12 @@ std::optional<std::vector<std::uint8_t>> readSelectionProperty(
 }
 } // namespace
 
+std::optional<PickedImage> imageFromUri(const std::string &uri)
+{
+    const std::string path = fileUriToPath(uri);
+    return path.empty() ? std::nullopt : readPickedFile(path);
+}
+
 std::optional<PickedImage> chooseImageFile()
 {
     DBusError error;
@@ -400,8 +406,7 @@ response_received:
     dbus_connection_flush(connection);
     dbus_connection_close(connection);
     dbus_connection_unref(connection);
-    const std::string path = fileUriToPath(uri);
-    return path.empty() ? std::nullopt : readPickedFile(path);
+    return imageFromUri(uri);
 }
 
 std::optional<PickedImage> clipboardImage()
