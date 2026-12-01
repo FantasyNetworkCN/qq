@@ -17,16 +17,30 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
-constexpr int kWidth = 420;
-constexpr int kHeight = 540;
+constexpr int kLoginWidth = 420;
+constexpr int kLoginHeight = 540;
+constexpr int kMainWidth = 960;
+constexpr int kMainHeight = 640;
+constexpr int kSidebarWidth = 292;
 constexpr unsigned long kBackground = 0x17212b;
 constexpr unsigned long kPanel = 0x242f3d;
 constexpr unsigned long kAccent = 0x2aabee;
 constexpr unsigned long kText = 0xf5f5f5;
 constexpr unsigned long kMuted = 0xaeb9c4;
+constexpr unsigned long kMainBackground = 0x0e1621;
+constexpr unsigned long kMainPanel = 0x17212b;
+constexpr unsigned long kDivider = 0x101a24;
+constexpr unsigned long kSuccess = 0x4dcd5e;
+
+enum class Page
+{
+    Login,
+    Main,
+};
 
 struct App
 {
@@ -38,13 +52,18 @@ struct App
     XftDraw *textDraw = nullptr;
     XftFont *titleFont = nullptr;
     XftFont *bodyFont = nullptr;
+    XftFont *heroFont = nullptr;
     XftColor textColor{};
     XftColor mutedColor{};
     XftColor buttonColor{};
+    XftColor successColor{};
     XImage *qrImage = nullptr;
     std::vector<uint32_t> qrPixels;
     std::string title = "QQ 客户端扫码登录";
     std::string status = "正在加载客户端二维码…";
+    std::string accountUin;
+    std::string deviceName;
+    Page page = Page::Login;
     QqLoginApi api;
 };
 
@@ -66,7 +85,35 @@ void drawCenteredText(App &app, XftFont *font, XftColor &color, int y, const std
     XftTextExtentsUtf8(app.display, font,
                        reinterpret_cast<const FcChar8 *>(text.c_str()),
                        static_cast<int>(text.size()), &extents);
-    drawText(app, font, color, (kWidth - extents.xOff) / 2, y, text);
+    drawText(app, font, color, (kLoginWidth - extents.xOff) / 2, y, text);
+}
+
+void fillRoundedRect(App &app, int x, int y, int width, int height,
+                     int radius, unsigned long color)
+{
+    XSetForeground(app.display, app.gc, color);
+    XFillRectangle(app.display, app.window, app.gc,
+                   x + radius, y, width - radius * 2, height);
+    XFillRectangle(app.display, app.window, app.gc,
+                   x, y + radius, width, height - radius * 2);
+    XFillArc(app.display, app.window, app.gc, x, y,
+             radius * 2, radius * 2, 90 * 64, 90 * 64);
+    XFillArc(app.display, app.window, app.gc, x + width - radius * 2, y,
+             radius * 2, radius * 2, 0, 90 * 64);
+    XFillArc(app.display, app.window, app.gc, x, y + height - radius * 2,
+             radius * 2, radius * 2, 180 * 64, 90 * 64);
+    XFillArc(app.display, app.window, app.gc,
+             x + width - radius * 2, y + height - radius * 2,
+             radius * 2, radius * 2, 270 * 64, 90 * 64);
+}
+
+void fillCircle(App &app, int centerX, int centerY, int radius,
+                unsigned long color)
+{
+    XSetForeground(app.display, app.gc, color);
+    XFillArc(app.display, app.window, app.gc,
+             centerX - radius, centerY - radius,
+             radius * 2, radius * 2, 0, 360 * 64);
 }
 
 XImage *makeScaledQr(App &app, const std::vector<std::uint8_t> &encoded)
@@ -112,10 +159,10 @@ XImage *makeScaledQr(App &app, const std::vector<std::uint8_t> &encoded)
     return result;
 }
 
-void render(App &app)
+void renderLogin(App &app)
 {
     XSetForeground(app.display, app.gc, rgb(kBackground));
-    XFillRectangle(app.display, app.window, app.gc, 0, 0, kWidth, kHeight);
+    XFillRectangle(app.display, app.window, app.gc, 0, 0, kLoginWidth, kLoginHeight);
 
     XSetForeground(app.display, app.gc, rgb(kPanel));
     XFillRectangle(app.display, app.window, app.gc, 36, 84, 348, 352);
@@ -138,6 +185,147 @@ void render(App &app)
     XFlush(app.display);
 }
 
+void renderMain(App &app)
+{
+    XSetForeground(app.display, app.gc, rgb(kMainBackground));
+    XFillRectangle(app.display, app.window, app.gc, 0, 0, kMainWidth, kMainHeight);
+
+    XSetForeground(app.display, app.gc, rgb(kMainPanel));
+    XFillRectangle(app.display, app.window, app.gc, 0, 0, kSidebarWidth, kMainHeight);
+    XSetForeground(app.display, app.gc, rgb(kDivider));
+    XFillRectangle(app.display, app.window, app.gc,
+                   kSidebarWidth - 1, 0, 1, kMainHeight);
+
+    fillCircle(app, 34, 34, 18, kAccent);
+    drawText(app, app.titleFont, app.buttonColor, 60, 41, "QQ");
+    drawText(app, app.bodyFont, app.mutedColor, 16, 82, "当前账号");
+
+    fillRoundedRect(app, 16, 96, kSidebarWidth - 32, 78, 14, kPanel);
+    fillCircle(app, 50, 135, 24, kAccent);
+    drawText(app, app.titleFont, app.buttonColor, 42, 142, "Q");
+    drawText(app, app.titleFont, app.textColor, 86, 128, "QQ 用户");
+    drawText(app, app.bodyFont, app.mutedColor, 86,
+             151, app.accountUin.empty() ? "账号已登录" : "UIN  " + app.accountUin);
+
+    drawText(app, app.bodyFont, app.mutedColor, 20, 208, "导航");
+    fillRoundedRect(app, 16, 224, kSidebarWidth - 32, 48, 12, kAccent);
+    drawText(app, app.titleFont, app.buttonColor, 34, 255, "消息");
+
+    drawText(app, app.bodyFont, app.mutedColor, 34, 305, "联系人");
+    drawText(app, app.bodyFont, app.mutedColor, 34, 351, "设置");
+
+    fillRoundedRect(app, 16, kMainHeight - 100, kSidebarWidth - 32, 76, 14, kPanel);
+    fillCircle(app, 39, kMainHeight - 62, 7, kSuccess);
+    drawText(app, app.bodyFont, app.textColor, 55, kMainHeight - 57, "登录票据已保存");
+    drawText(app, app.bodyFont, app.mutedColor, 31, kMainHeight - 34,
+             "等待同步联系人与消息");
+
+    XSetForeground(app.display, app.gc, rgb(kMainPanel));
+    XFillRectangle(app.display, app.window, app.gc,
+                   kSidebarWidth, 0, kMainWidth - kSidebarWidth, 64);
+    XSetForeground(app.display, app.gc, rgb(kDivider));
+    XFillRectangle(app.display, app.window, app.gc,
+                   kSidebarWidth, 63, kMainWidth - kSidebarWidth, 1);
+    drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 40, "消息");
+    drawText(app, app.bodyFont, app.mutedColor, kMainWidth - 260, 39,
+             "设备 " + (app.deviceName.empty() ? std::string("QQ Linux")
+                                               : app.deviceName));
+
+    const int panelX = kSidebarWidth + 28;
+    const int panelY = 92;
+    const int panelWidth = kMainWidth - panelX - 28;
+    const int panelHeight = kMainHeight - panelY - 28;
+    fillRoundedRect(app, panelX, panelY, panelWidth, panelHeight, 18, kMainPanel);
+
+    const int centerX = panelX + panelWidth / 2;
+    fillCircle(app, centerX, panelY + 150, 54, kAccent);
+    drawText(app, app.heroFont, app.buttonColor,
+             centerX - 16, panelY + 168, "Q");
+
+    const std::string welcome = "登录完成";
+    XGlyphInfo extents{};
+    XftTextExtentsUtf8(app.display, app.heroFont,
+                       reinterpret_cast<const FcChar8 *>(welcome.c_str()),
+                       static_cast<int>(welcome.size()), &extents);
+    drawText(app, app.heroFont, app.textColor,
+             centerX - extents.xOff / 2, panelY + 250, welcome);
+
+    const std::string accountText =
+        app.accountUin.empty() ? "QQ 账号已登录"
+                               : "QQ " + app.accountUin + " 已登录";
+    XftTextExtentsUtf8(app.display, app.titleFont,
+                       reinterpret_cast<const FcChar8 *>(accountText.c_str()),
+                       static_cast<int>(accountText.size()), &extents);
+    drawText(app, app.titleFont, app.textColor,
+             centerX - extents.xOff / 2, panelY + 290, accountText);
+
+    const std::string detail = "登录票据已持久化，主界面已就绪";
+    XftTextExtentsUtf8(app.display, app.bodyFont,
+                       reinterpret_cast<const FcChar8 *>(detail.c_str()),
+                       static_cast<int>(detail.size()), &extents);
+    drawText(app, app.bodyFont, app.mutedColor,
+             centerX - extents.xOff / 2, panelY + 324, detail);
+
+    fillRoundedRect(app, centerX - 92, panelY + 354, 184, 38, 19, 0x213140);
+    const std::string badge = "安全会话已建立";
+    XftTextExtentsUtf8(app.display, app.bodyFont,
+                       reinterpret_cast<const FcChar8 *>(badge.c_str()),
+                       static_cast<int>(badge.size()), &extents);
+    drawText(app, app.bodyFont, app.successColor,
+             centerX - extents.xOff / 2, panelY + 378, badge);
+
+    drawText(app, app.bodyFont, app.mutedColor,
+             panelX + 28, panelY + panelHeight - 28,
+             "联系人、会话和消息同步将在协议层接入后显示在这里");
+    XFlush(app.display);
+}
+
+void render(App &app)
+{
+    if (app.page == Page::Main) {
+        renderMain(app);
+    } else {
+        renderLogin(app);
+    }
+}
+
+void setWindowTitle(App &app, const std::string &title)
+{
+    XStoreName(app.display, app.window, title.c_str());
+    XChangeProperty(app.display, app.window,
+                    XInternAtom(app.display, "_NET_WM_NAME", False),
+                    XInternAtom(app.display, "UTF8_STRING", False),
+                    8, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(title.c_str()),
+                    static_cast<int>(title.size()));
+}
+
+void showMainPage(App &app, const std::string &loginPayload)
+{
+    constexpr std::string_view prefix = "uin=";
+    if (loginPayload.rfind(prefix, 0) == 0) {
+        const std::size_t end = loginPayload.find('\t', prefix.size());
+        app.accountUin = loginPayload.substr(prefix.size(), end - prefix.size());
+    }
+    constexpr std::string_view devicePrefix = "\tdevice=";
+    const std::size_t device = loginPayload.find(devicePrefix);
+    if (device != std::string::npos) {
+        app.deviceName = loginPayload.substr(device + devicePrefix.size());
+    }
+    app.page = Page::Main;
+    if (app.qrImage) {
+        app.qrImage->data = nullptr;
+        XDestroyImage(app.qrImage);
+        app.qrImage = nullptr;
+    }
+    const int screen = DefaultScreen(app.display);
+    const int x = std::max(0, (DisplayWidth(app.display, screen) - kMainWidth) / 2);
+    const int y = std::max(0, (DisplayHeight(app.display, screen) - kMainHeight) / 2);
+    XMoveResizeWindow(app.display, app.window, x, y, kMainWidth, kMainHeight);
+    setWindowTitle(app, "QQ");
+    render(app);
+}
+
 bool initX11(App &app)
 {
     app.display = XOpenDisplay(nullptr);
@@ -148,17 +336,10 @@ bool initX11(App &app)
     app.visual = DefaultVisual(app.display, screen);
     app.colormap = DefaultColormap(app.display, screen);
     app.window = XCreateSimpleWindow(app.display, RootWindow(app.display, screen),
-                                     0, 0, kWidth, kHeight, 0,
+                                     0, 0, kLoginWidth, kLoginHeight, 0,
                                      BlackPixel(app.display, screen),
                                      rgb(kBackground));
-    XStoreName(app.display, app.window, "QQ Login");
-    const char *windowTitle = "QQ 客户端登录";
-    XChangeProperty(app.display, app.window,
-                    XInternAtom(app.display, "_NET_WM_NAME", False),
-                    XInternAtom(app.display, "UTF8_STRING", False),
-                    8, PropModeReplace,
-                    reinterpret_cast<const unsigned char *>(windowTitle),
-                    static_cast<int>(std::strlen(windowTitle)));
+    setWindowTitle(app, "QQ 客户端登录");
 
     XClassHint classHint{};
     classHint.res_name = const_cast<char *>("qq");
@@ -211,15 +392,20 @@ bool initX11(App &app)
     app.textDraw = XftDrawCreate(app.display, app.window, app.visual, app.colormap);
     app.titleFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=18:weight=bold");
     app.bodyFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=11");
+    app.heroFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=28:weight=bold");
     if (!app.titleFont) {
         app.titleFont = XftFontOpenName(app.display, screen, "sans:size=18:weight=bold");
     }
     if (!app.bodyFont) {
         app.bodyFont = XftFontOpenName(app.display, screen, "sans:size=11");
     }
+    if (!app.heroFont) {
+        app.heroFont = XftFontOpenName(app.display, screen, "sans:size=28:weight=bold");
+    }
     XftColorAllocName(app.display, app.visual, app.colormap, "#f5f5f5", &app.textColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#aeb9c4", &app.mutedColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#ffffff", &app.buttonColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#4dcd5e", &app.successColor);
 
     Atom wmDelete = XInternAtom(app.display, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(app.display, app.window, &wmDelete, 1);
@@ -253,9 +439,9 @@ int main()
         app.qrImage = makeScaledQr(app, bytes);
         render(app);
     };
-    app.api.onLogin = [&app](const std::string &) {
+    app.api.onLogin = [&app](const std::string &payload) {
         app.status = "QQ 客户端登录成功，已获取登录票据";
-        render(app);
+        showMainPage(app, payload);
     };
     app.api.start();
     render(app);
@@ -275,7 +461,7 @@ int main()
             XNextEvent(app.display, &event);
             if (event.type == Expose && event.xexpose.count == 0) {
                 render(app);
-            } else if (event.type == ButtonPress) {
+            } else if (event.type == ButtonPress && app.page == Page::Login) {
                 if (event.xbutton.x >= 140 && event.xbutton.x <= 280
                     && event.xbutton.y >= 458 && event.xbutton.y <= 496) {
                     app.api.refresh();

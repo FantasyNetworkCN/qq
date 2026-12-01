@@ -279,7 +279,13 @@ void QqLoginApi::readEvents()
         } else if (kind == "logged_in") {
             setState(State::Succeeded, "QQ 客户端登录成功，登录票据已持久化");
             if (onLogin) {
-                onLogin(fields.size() >= 2 ? std::string(fields[1]) : "{}");
+                std::string payload =
+                    fields.size() >= 2 ? std::string(fields[1]) : "{}";
+                if (fields.size() >= 3) {
+                    payload += "\t";
+                    payload += fields[2];
+                }
+                onLogin(payload);
             }
         } else if (kind == "cancelled") {
             if (onQrCode) onQrCode({}, {});
@@ -344,7 +350,8 @@ void QqLoginApi::workerLoop()
                         throw std::runtime_error(result.message);
                     }
                     saveSession();
-                    emitEvent("logged_in\tuin=" + std::to_string(poll.uin));
+                    emitEvent("logged_in\tuin=" + std::to_string(poll.uin)
+                              + "\tdevice=" + cleanField(session_->state().deviceName));
                     requestNewCode = false;
                     break;
                 }
