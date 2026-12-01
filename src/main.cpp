@@ -6,6 +6,7 @@
 #include "ui/gif_image.h"
 #include "ui/image_loader.h"
 #include "ui/photo_viewer.h"
+#include "ui/video_player.h"
 #include "ui/x11composer.h"
 
 #include <X11/Xlib.h>
@@ -161,6 +162,7 @@ struct ChatItem
         MediaKind mediaKind = MediaKind::NoMedia;
         std::uint64_t mediaId = 0;
         std::string mediaUrl;
+        std::string mediaDownloadUrl;
         bool mediaOnly = false;
         bool mediaAnimated = false;
         std::uint64_t sequence = 0;
@@ -170,6 +172,7 @@ struct ChatItem
         {
             return 2 * sizeof(Message) + senderName.capacity()
                 + text.capacity() + mediaUrl.capacity()
+                + mediaDownloadUrl.capacity()
                 + faces.capacity() * sizeof(qq::FaceSpan)
                 + (reply ? reply->text.capacity() : 0);
         }
@@ -218,6 +221,8 @@ struct App
         qq::ui::ComposerBox bounds;
         std::uint64_t id;
         std::string url;
+        std::string playbackUrl;
+        MediaKind kind;
     };
     std::vector<PhotoCard> photoCards;
     qq::ui::PhotoClick photoClick;
@@ -234,6 +239,8 @@ struct App
         std::unique_ptr<MediaImage> image;
     };
     std::optional<PhotoViewer> photoViewer;
+    Window videoWindow = None;
+    std::optional<qq::ui::VideoPlayer> videoPlayer;
     std::unordered_map<std::uint32_t, std::unique_ptr<AvatarImage>> faces;
     std::uint64_t nextMediaId = 0;
     std::size_t messageBytes = 0;
@@ -1556,7 +1563,8 @@ void renderMain(App &app)
                 --iterator;
                 BubbleLayout bubble;
                 bubble.message = &*iterator;
-                bubble.photo = iterator->mediaKind == MediaKind::Image;
+                bubble.photo = iterator->mediaKind == MediaKind::Image
+                    || iterator->mediaKind == MediaKind::Video;
                 bubble.media = app.thumbnails.get(iterator->mediaId);
                 const bool visual = bubble.photo || bubble.media;
                 if (!iterator->text.empty() && (!visual || !iterator->mediaOnly)) {
@@ -1625,7 +1633,8 @@ void renderMain(App &app)
             const auto animationNow = Clock::now();
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
-                if (message.mediaId != 0 && !app.thumbnails.images.contains(message.mediaId)) {
+                if (message.mediaId != 0 && !message.mediaUrl.empty()
+                    && !app.thumbnails.images.contains(message.mediaId)) {
                     const auto kind = message.mediaAnimated
                         ? ImageKind::AnimatedThumbnail : ImageKind::Thumbnail;
                     app.assetLoader.request({kind, message.mediaId}, message.mediaUrl);
@@ -1694,7 +1703,7 @@ void renderMain(App &app)
                         }
                         drawFittedPhoto(app, *bubble.media,
                             {card.x + 3, card.y + 3, card.width - 6, card.height - 6});
-                    } else {
+                    } else if (message.mediaKind != MediaKind::Video) {
                         fillCircle(app, centerX, centerY, 22, kSurfaceContainer);
                         XSetForeground(app.display, app.gc,
                                        message.mediaId ? kPrimary : kOnSurfaceVariant);
@@ -1712,11 +1721,34 @@ void renderMain(App &app)
                                  centerX - textWidth(app, app.bodyFont, hint) / 2,
                                  centerY + 43, hint);
                     }
+                    if (message.mediaKind == MediaKind::Video) {
+                        fillCircle(app, centerX, centerY, 24, kPrimary);
+                        XSetForeground(app.display, app.gc, kOnPrimary);
+                        XPoint play[] = {
+                            {static_cast<short>(centerX - 6),
+                             static_cast<short>(centerY - 10)},
+                            {static_cast<short>(centerX - 6),
+                             static_cast<short>(centerY + 10)},
+                            {static_cast<short>(centerX + 10),
+                             static_cast<short>(centerY)},
+                        };
+                        XFillPolygon(app.display, app.canvas, app.gc,
+                                     play, 3, Convex, CoordModeOrigin);
+                        if (!bubble.media) {
+                            const std::string hint = message.mediaId
+                                ? "视频封面加载中…" : "双击播放视频";
+                            drawText(app, app.bodyFont, app.mutedColor,
+                                     centerX
+                                         - textWidth(app, app.bodyFont, hint) / 2,
+                                     centerY + 43, hint);
+                        }
+                    }
                     if (message.mediaId && photoY < messageBottom) {
                         app.photoCards.push_back({
                             {x, photoY, kPhotoCardSide,
                              std::min(kPhotoCardSide, messageBottom - photoY)},
-                            message.mediaId, message.mediaUrl});
+                            message.mediaId, message.mediaUrl,
+                            message.mediaDownloadUrl, message.mediaKind});
                     }
                 } else if (bubble.media && bubble.media->image) {
                     advanceMediaFrame(*bubble.media, animationNow);
@@ -1797,6 +1829,75 @@ void renderMain(App &app)
     XCopyArea(app.display, app.canvas, app.window, app.gc,
               0, 0, width, height, 0, 0);
     XFlush(app.display);
+}
+
+void closeVideoViewer(App &app, bool destroyWindow = true)
+{
+    if (app.videoPlayer) app.videoPlayer.reset();
+    if (app.videoWindow != None && destroyWindow) {
+        XDestroyWindow(app.display, app.videoWindow);
+    }
+    app.videoWindow = None;
+}
+
+void openVideoViewer(App &app, const std::string &url)
+{
+    if (app.videoWindow != None) {
+        XMapRaised(app.display, app.videoWindow);
+        return;
+    }
+    closeVideoViewer(app);
+    const int screen = DefaultScreen(app.display);
+    const int screenWidth = DisplayWidth(app.display, screen);
+    const int screenHeight = DisplayHeight(app.display, screen);
+    const int width = std::clamp(screenWidth - 160, 640, 1100);
+    const int height = std::clamp(screenHeight - 160, 420, 720);
+    const Window window = XCreateSimpleWindow(
+        app.display, RootWindow(app.display, screen), (screenWidth - width) / 2,
+        (screenHeight - height) / 2, width, height, 0, 0, BlackPixel(app.display, screen));
+    if (!window) return;
+    XStoreName(app.display, window, "QQ 视频播放");
+    XClassHint windowClass{};
+    windowClass.res_name = const_cast<char *>("qq-video");
+    windowClass.res_class = const_cast<char *>("QQ");
+    XSetClassHint(app.display, window, &windowClass);
+    constexpr char title[] = "QQ 视频播放";
+    XChangeProperty(app.display, window, XInternAtom(app.display, "_NET_WM_NAME", False),
+                    XInternAtom(app.display, "UTF8_STRING", False), 8, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(title), sizeof(title) - 1);
+    XSizeHints hints{};
+    hints.flags = PMinSize;
+    hints.min_width = 480;
+    hints.min_height = 320;
+    XSetWMNormalHints(app.display, window, &hints);
+    XSetWMProtocols(app.display, window, &app.wmDeleteWindow, 1);
+    XSelectInput(app.display, window,
+                 StructureNotifyMask | KeyPressMask | ButtonPressMask);
+    app.videoWindow = window;
+    app.videoPlayer.emplace();
+    XMapRaised(app.display, window);
+    if (!app.videoPlayer->open(window, url)) {
+        XStoreName(app.display, window, "QQ 视频播放 - 无法加载");
+    }
+}
+
+bool handleVideoWindowEvent(App &app, const XEvent &event)
+{
+    if (app.videoWindow == None || event.xany.window != app.videoWindow) return false;
+    if (event.type == KeyPress) {
+        auto keyEvent = event.xkey;
+        if (XLookupKeysym(&keyEvent, 0) == XK_Escape) {
+            closeVideoViewer(app);
+        }
+    } else if (event.type == ClientMessage
+               && event.xclient.message_type
+                      == XInternAtom(app.display, "WM_PROTOCOLS", False)
+               && static_cast<Atom>(event.xclient.data.l[0]) == app.wmDeleteWindow) {
+        closeVideoViewer(app);
+    } else if (event.type == DestroyNotify) {
+        closeVideoViewer(app, false);
+    }
+    return true;
 }
 
 qq::ui::ComposerBox photoCloseBox(const App::PhotoViewer &viewer)
@@ -2009,7 +2110,11 @@ bool handlePhotoClick(App &app, const XButtonEvent &mouse)
     for (const auto &photo : app.photoCards) {
         if (!photo.bounds.contains(mouse.x, mouse.y)) continue;
         if (app.photoClick.press(photo.id, mouse.time, mouse.x, mouse.y)) {
-            openPhotoViewer(app, photo);
+            if (photo.kind == MediaKind::Video) {
+                openVideoViewer(app, photo.playbackUrl);
+            } else {
+                openPhotoViewer(app, photo);
+            }
         }
         return true;
     }
@@ -2310,7 +2415,9 @@ int main()
                                const std::string &senderName,
                                const std::string &text, bool outgoing,
                                bool history, MediaKind mediaKind,
-                               const std::string &mediaUrl, bool mediaOnly,
+                               const std::string &mediaUrl,
+                               const std::string &mediaDownloadUrl,
+                               bool mediaOnly,
                                bool mediaAnimated,
                                std::uint64_t sequence, std::vector<qq::FaceSpan> faces,
                                std::optional<qq::ReplyQuote> reply) {
@@ -2361,7 +2468,8 @@ int main()
             [&](const ChatItem::Message &message) {
                 if (message.outgoing != outgoing || message.fromUin != fromUin
                     || message.text != text || message.faces != faces || message.reply != reply
-                    || message.mediaUrl != mediaUrl) return false;
+                    || message.mediaUrl != mediaUrl
+                    || message.mediaDownloadUrl != mediaDownloadUrl) return false;
                 if (message.sequence && sequence) return message.sequence == sequence;
                 return true;
             });
@@ -2377,9 +2485,12 @@ int main()
                 }
             }
             ChatItem::Message message{outgoing, fromUin, std::move(sender), text, time,
-                 mediaKind, mediaUrl.empty() ? 0 : ++app.nextMediaId, mediaUrl,
-                 mediaOnly, mediaAnimated, sequence, std::move(faces),
-                 std::move(reply)};
+                 mediaKind,
+                 mediaUrl.empty() && mediaDownloadUrl.empty()
+                     ? 0 : ++app.nextMediaId,
+                 mediaUrl,
+                 mediaDownloadUrl, mediaOnly, mediaAnimated, sequence,
+                 std::move(faces), std::move(reply)};
             const auto size = message.storageSize();
             if (app.messageBytes + size > kMessageCacheBytes) {
                 if (history || iterator->history.scroll != 0) {
@@ -2611,6 +2722,7 @@ int main()
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
+            if (handleVideoWindowEvent(app, event)) continue;
             if (handlePhotoWindowEvent(app, event)) continue;
             // XIM also receives protocol events on its own window.
             if (XFilterEvent(&event, None)) continue;
@@ -2739,6 +2851,7 @@ int main()
     }
     app.api.shutdown();
     app.assetLoader.shutdown();
+    closeVideoViewer(app);
     closePhotoViewer(app);
     if (app.qrImage) {
         app.qrImage->data = nullptr;

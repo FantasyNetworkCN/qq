@@ -14,6 +14,7 @@ pkg_check_modules(PNG REQUIRED libpng)
 pkg_check_modules(ICU REQUIRED icu-i18n icu-uc)
 pkg_check_modules(PANGO REQUIRED IMPORTED_TARGET pangoxft)
 pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
+pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
 find_library(QRENCODE_LIBRARY NAMES qrencode)
 if(NOT QRENCODE_LIBRARY)
     find_file(QRENCODE_LIBRARY NAMES libqrencode.so.4 REQUIRED
@@ -82,6 +83,8 @@ add_executable(qq
         src/ui/x11composer.cpp
         src/ui/desktop_notify.cpp
         src/ui/desktop_notify.h
+        src/ui/video_player.cpp
+        src/ui/video_player.h
         src/login/qqloginapi.cpp
         src/login/qqloginapi.h
         src/protocol/qqcrypto.cpp
@@ -113,6 +116,7 @@ target_link_libraries(qq PRIVATE
         qq_image_loader
         qq_gif
         PkgConfig::DBUS
+        PkgConfig::MPV
         ${X11_LIBRARIES}
         OpenSSL::Crypto
         OpenSSL::SSL

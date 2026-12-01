@@ -119,7 +119,9 @@ struct IncomingMessage
     std::string text;
     MediaKind mediaKind = MediaKind::NoMedia;
     std::string mediaUrl;
+    std::string mediaDownloadUrl;
     std::vector<std::uint8_t> mediaNode;
+    std::vector<std::uint8_t> mediaThumbnailNode;
     bool mediaOnly = false;
     bool mediaAnimated = false;
     std::vector<FaceSpan> faces;

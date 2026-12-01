@@ -754,6 +754,17 @@ std::string readProtoStringAt(const Bytes &data, std::span<const int> path)
     return {};
 }
 
+std::vector<Bytes> readProtoMessages(const Bytes &data, int fieldNumber)
+{
+    std::vector<Bytes> result;
+    for (const auto &field : parseProtoFields(data)) {
+        if (field.number == fieldNumber && field.wire == 2) {
+            result.push_back(field.data);
+        }
+    }
+    return result;
+}
+
 std::optional<std::uint64_t> readProtoUIntAt(
     const Bytes &data, std::span<const int> path)
 {
@@ -999,47 +1010,71 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     }
                     const auto kind = video ? MediaKind::Video : MediaKind::Image;
                     remember(video ? "[视频]" : "[图片]", kind);
-                    // Images and video covers use the same thumbnail envelope.
                     try {
-                        const auto node = readProtoStringAt(
-                            payload, std::array{1, 1});
-                        message.mediaNode.assign(node.begin(), node.end());
-                    } catch (const std::exception &) {
-                    }
-                    const auto path = readProtoStringAt(payload, std::array{1, 2, 1});
-                    auto host = readProtoStringAt(payload, std::array{1, 2, 3});
-                    if (!path.starts_with('/')) break;
-                    if (host.empty()) host = "multimedia.nt.qq.com.cn";
-                    const auto rkey = readProtoStringAt(payload, std::array{2, 1, 12, 30});
-                    std::string thumbnail;
-                    if (!video) {
+                        const auto bodies = readProtoMessages(payload, 1);
+                        if (!bodies.empty()) {
+                            const auto node =
+                                readProtoStringAt(bodies.front(), std::array{1});
+                            message.mediaNode.assign(node.begin(), node.end());
+                        }
+                        if (bodies.empty()) break;
+                        std::optional<Bytes> coverBody;
+                        for (std::size_t index = 0; index < bodies.size(); ++index) {
+                            const auto candidate = readProtoStringAt(
+                                bodies[index], std::array{2, 1});
+                            if (candidate.starts_with('/')) {
+                                coverBody = bodies[index];
+                                if (video && index > 0) break;
+                            }
+                        }
+                        if (!coverBody) coverBody = bodies.front();
+                        const auto path = readProtoStringAt(
+                            *coverBody, std::array{2, 1});
+                        auto host = readProtoStringAt(
+                            *coverBody, std::array{2, 3});
+                        const auto coverNode = readProtoStringAt(
+                            *coverBody, std::array{1});
+                        message.mediaThumbnailNode.assign(
+                            coverNode.begin(), coverNode.end());
+                        if (!path.starts_with('/')) break;
+                        if (host.empty()) host = "multimedia.nt.qq.com.cn";
+                        const auto rkey =
+                            readProtoStringAt(payload, std::array{2, 1, 12, 30});
+                        std::string thumbnail;
                         try {
-                            thumbnail = readProtoStringAt(payload, std::array{1, 2, 2, 3});
+                            thumbnail = readProtoStringAt(
+                                *coverBody, std::array{2, 2, 3});
                         } catch (const std::out_of_range &) {
                         } catch (const std::runtime_error &) {
                         }
-                    }
-                    std::string url = "https://" + host + path;
-                    const auto appendParameter = [&](std::string_view value) {
-                        url += url.find('?') == std::string::npos ? "?" : "&";
-                        if (value.starts_with('&') || value.starts_with('?')) value.remove_prefix(1);
-                        url += value;
-                    };
-                    if (thumbnail.starts_with("&spec=") || thumbnail.starts_with("?spec=")) {
-                        appendParameter(thumbnail);
-                    } else {
-                        appendParameter("spec=198");
-                    }
-                    if (url.find("rkey=") == std::string::npos && rkey.starts_with("&rkey=")) {
-                        appendParameter(rkey);
-                    }
-                    setMedia(kind, std::move(url), true);
-                    if (!video) {
-                        const auto picFormat = readProtoUIntAt(
-                            payload, std::array{1, 1, 1, 5, 2});
-                        if (picFormat && *picFormat == 2000) {
-                            message.mediaAnimated = true;
+                        std::string url = "https://" + host + path;
+                        const auto appendParameter = [&](std::string_view value) {
+                            url += url.find('?') == std::string::npos ? "?" : "&";
+                            if (value.starts_with('&')
+                                || value.starts_with('?')) {
+                                value.remove_prefix(1);
+                            }
+                            url += value;
+                        };
+                        if (thumbnail.starts_with("&spec=")
+                            || thumbnail.starts_with("?spec=")) {
+                            appendParameter(thumbnail);
+                        } else {
+                            appendParameter("spec=198");
                         }
+                        if (url.find("rkey=") == std::string::npos
+                            && rkey.starts_with("&rkey=")) {
+                            appendParameter(rkey);
+                        }
+                        setMedia(kind, std::move(url), true);
+                        if (!video) {
+                            const auto picFormat = readProtoUIntAt(
+                                *coverBody, std::array{1, 1, 5, 2});
+                            if (picFormat && *picFormat == 2000) {
+                                message.mediaAnimated = true;
+                            }
+                        }
+                    } catch (const std::exception &) {
                     }
                     break;
                 }

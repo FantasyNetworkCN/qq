@@ -843,6 +843,24 @@ void testGroupHistory()
                 && image.text == "[图片]" && image.mediaUrl == video.mediaUrl,
             "an image must not inherit the video flag from the common media envelope");
 
+    qq::BinaryWriter videoDownload;
+    writeProtoString(videoDownload, 1, "/video");
+    writeProtoString(videoDownload, 3, "video.example.test");
+    qq::BinaryWriter videoIndexNode;
+    writeProtoMessage(videoIndexNode, 2, videoDownload.data());
+    qq::BinaryWriter videoBody;
+    writeProtoMessage(videoBody, 1, videoIndexNode.data());
+    qq::BinaryWriter realVideo;
+    writeProtoMessage(realVideo, 1, videoBody.data());
+    writeProtoMessage(realVideo, 1, index.data());
+    writeProtoMessage(realVideo, 2, extension.data());
+    const auto coverVideo = qq::wtlogin::Session::parseMessagePush(
+        messagePush(mediaMessage(realVideo.data(), 998, 21)), selfUin);
+    require(coverVideo.mediaKind == qq::MediaKind::Video
+                && coverVideo.mediaUrl == video.mediaUrl
+                && !coverVideo.mediaNode.empty(),
+            "video messages did not select the second thumbnail body for their cover");
+
     qq::BinaryWriter animatedFormat;
     writeProtoUInt(animatedFormat, 2, 2000);
     qq::BinaryWriter animatedInfo;

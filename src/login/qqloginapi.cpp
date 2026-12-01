@@ -455,7 +455,7 @@ void QqLoginApi::readEvents()
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
         } else if ((kind == "message" || kind == "history_message")
-                   && fields.size() == 16) {
+                   && fields.size() == 17) {
             try {
                 const std::uint64_t chatUin =
                     std::stoull(std::string(fields[1]));
@@ -473,10 +473,11 @@ void QqLoginApi::readEvents()
                               decodeText(std::string(fields[8])),
                               outgoing, kind == "history_message", mediaKind,
                               decodeText(std::string(fields[10])),
-                              fields[11] == "1",
+                              decodeText(std::string(fields[11])),
                               fields[12] == "1",
-                              std::stoull(std::string(fields[13])),
-                              decodeFaces(fields[14]), decodeReply(fields[15]));
+                              fields[13] == "1",
+                              std::stoull(std::string(fields[14])),
+                              decodeFaces(fields[15]), decodeReply(fields[16]));
                 }
             } catch (const std::exception &) {
             }
@@ -495,8 +496,8 @@ void QqLoginApi::readEvents()
             if (onMessage) {
                 onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
                           166, 0, 0, "", "", std::string(fields[2]),
-                          true, false, qq::MediaKind::NoMedia, {}, false, false,
-                          0, {}, {});
+                          true, false, qq::MediaKind::NoMedia, {}, {}, false,
+                          false, 0, {}, {});
             }
         } else if (kind == "message_send_error" && fields.size() >= 4) {
             if (onMessage) {
@@ -506,8 +507,8 @@ void QqLoginApi::readEvents()
                                           nullptr, 10)),
                           0, 0, "",
                           "", "发送失败: " + std::string(fields[3]),
-                          true, false, qq::MediaKind::NoMedia, {}, false, false,
-                          0, {}, {});
+                          true, false, qq::MediaKind::NoMedia, {}, {}, false,
+                          false, 0, {}, {});
             }
         } else if (kind == "recent" && fields.size() >= 6) {
             try {
@@ -868,8 +869,26 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
                                      bool history)
 {
     qq::wtlogin::IncomingMessage outgoing = message;
-    if (outgoing.mediaKind != qq::MediaKind::NoMedia
-        && !outgoing.mediaNode.empty()) {
+    if (outgoing.mediaKind == qq::MediaKind::Video) {
+        if (!outgoing.mediaNode.empty()) {
+            try {
+                const auto refreshed = session_->refreshMediaUrl(message);
+                if (!refreshed.empty()) outgoing.mediaDownloadUrl = refreshed;
+            } catch (const std::exception &) {
+            }
+        }
+        if (!outgoing.mediaThumbnailNode.empty()) {
+            try {
+                qq::wtlogin::IncomingMessage cover = message;
+                cover.mediaKind = qq::MediaKind::Image;
+                cover.mediaNode = message.mediaThumbnailNode;
+                const auto refreshed = session_->refreshMediaUrl(cover);
+                if (!refreshed.empty()) outgoing.mediaUrl = refreshed;
+            } catch (const std::exception &) {
+            }
+        }
+    } else if (outgoing.mediaKind != qq::MediaKind::NoMedia
+               && !outgoing.mediaNode.empty()) {
         try {
             const auto refreshed = session_->refreshMediaUrl(message);
             if (!refreshed.empty()) outgoing.mediaUrl = refreshed;
@@ -890,6 +909,7 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
               + encodeText(outgoing.text) + "\t"
               + std::to_string(static_cast<int>(outgoing.mediaKind)) + "\t"
               + encodeText(outgoing.mediaUrl) + "\t"
+              + encodeText(outgoing.mediaDownloadUrl) + "\t"
               + (outgoing.mediaOnly ? "1" : "0") + "\t"
               + (outgoing.mediaAnimated ? "1" : "0") + "\t"
               + std::to_string(outgoing.sequence) + "\t"

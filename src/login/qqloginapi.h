@@ -47,8 +47,8 @@ public:
     using MessageCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, std::int64_t,
         const std::string &, const std::string &, const std::string &,
-        bool, bool, qq::MediaKind, const std::string &, bool, bool,
-        std::uint64_t, std::vector<qq::FaceSpan>,
+        bool, bool, qq::MediaKind, const std::string &, const std::string &,
+        bool, bool, std::uint64_t, std::vector<qq::FaceSpan>,
         std::optional<qq::ReplyQuote>)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
