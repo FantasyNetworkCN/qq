@@ -754,6 +754,22 @@ std::string readProtoStringAt(const Bytes &data, std::span<const int> path)
     return {};
 }
 
+std::optional<std::uint64_t> readProtoUIntAt(
+    const Bytes &data, std::span<const int> path)
+{
+    for (const auto &field : parseProtoFields(data)) {
+        if (field.number != path.front()) continue;
+        if (path.size() == 1) {
+            if (field.wire == 0) return field.value;
+            continue;
+        }
+        if (field.wire != 2 || field.data.empty()) continue;
+        auto value = readProtoUIntAt(field.data, path.subspan(1));
+        if (value) return value;
+    }
+    return std::nullopt;
+}
+
 void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowReply = true)
 {
     std::string fallback;
@@ -774,9 +790,21 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
         }
         message.text += facePlaceholder;
     };
+    const auto gifUrl = [](std::string_view url) {
+        const std::size_t query = url.find_first_of("?#");
+        if (query != std::string_view::npos) url = url.substr(0, query);
+        if (url.size() < 4) return false;
+        const std::string_view suffix = url.substr(url.size() - 4);
+        return (suffix[0] == '.')
+            && std::tolower(static_cast<unsigned char>(suffix[1])) == 'g'
+            && std::tolower(static_cast<unsigned char>(suffix[2])) == 'i'
+            && std::tolower(static_cast<unsigned char>(suffix[3])) == 'f';
+    };
     auto setMedia = [&](MediaKind kind, std::string url, bool modern) {
         if (url.empty() || (!message.mediaUrl.empty() && (!modern || modernMedia))) return;
         message.mediaKind = kind;
+        message.mediaAnimated =
+            kind != MediaKind::Video && gifUrl(url);
         message.mediaUrl = std::move(url);
         modernMedia = modern;
     };
@@ -1006,6 +1034,13 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                         appendParameter(rkey);
                     }
                     setMedia(kind, std::move(url), true);
+                    if (!video) {
+                        const auto picFormat = readProtoUIntAt(
+                            payload, std::array{1, 1, 1, 5, 2});
+                        if (picFormat && *picFormat == 2000) {
+                            message.mediaAnimated = true;
+                        }
+                    }
                     break;
                 }
                 default: break;

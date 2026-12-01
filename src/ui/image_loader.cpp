@@ -38,7 +38,8 @@ void ImageLoader::request(Key key, const std::string &url, Priority priority)
 {
     if (key.id == 0 || eventFd_ < 0) return;
     const std::size_t lane = key.kind == Kind::Preview ? 2
-        : key.kind == Kind::Thumbnail ? 1 : 0;
+        : (key.kind == Kind::Thumbnail
+           || key.kind == Kind::AnimatedThumbnail) ? 1 : 0;
     {
         const std::lock_guard lock(mutex_);
         const auto matches = [key](const auto &item) { return item.key == key; };

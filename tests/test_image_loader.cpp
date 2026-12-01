@@ -129,6 +129,30 @@ void testBlockedThumbnail()
     require(readiness == 1 && results.size() == 1 && results.front().key == sender,
             "group sender avatar was blocked behind a thumbnail");
 }
+
+void testAnimatedThumbnailKey()
+{
+    const ImageLoader::Key still{Kind::Thumbnail, 9};
+    const ImageLoader::Key animated{Kind::AnimatedThumbnail, 9};
+    ImageLoader loader([&](auto key, const auto &) -> ImageLoader::Bytes {
+        return key.kind == Kind::AnimatedThumbnail
+            ? ImageLoader::Bytes{0x47, 0x49, 0x46}
+            : ImageLoader::Bytes{0x89, 0x50, 0x4e, 0x47};
+    });
+    require(loader.start(), "cannot start image loader");
+    loader.request(still, "https://example.test/image");
+    loader.request(animated, "https://example.test/image");
+    pollfd event{loader.eventFd(), POLLIN, 0};
+    auto results = loader.takeResults();
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (results.size() < 2 && std::chrono::steady_clock::now() < deadline) {
+        require(::poll(&event, 1, 1000) == 1,
+                "animated thumbnail result did not wake the UI");
+        for (auto &result : loader.takeResults()) results.push_back(std::move(result));
+    }
+    require(results.size() == 2,
+            "animated and static thumbnails with the same id were deduplicated");
+}
 } // namespace
 
 int main()
@@ -136,6 +160,7 @@ int main()
     try {
         testBlockedFetch();
         testBlockedThumbnail();
+        testAnimatedThumbnailKey();
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "image loader tests failed: " << error.what() << '\n';

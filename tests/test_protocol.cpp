@@ -667,7 +667,8 @@ void testMixedRichText()
     const auto marketFace = qq::wtlogin::Session::parseMessagePush(
         messagePush(richGroupMessage(100, 200, 43, marketRich.data())), 0);
     require(marketFace.mediaKind == qq::MediaKind::Sticker
-                && marketFace.mediaOnly && marketFace.text == "开心"
+                && marketFace.mediaOnly && marketFace.mediaAnimated
+                && marketFace.text == "开心"
                 && marketFace.mediaUrl ==
                     "https://gxh.vip.qq.com/club/item/parcel/item/12/1234/raw300.gif",
             "animated market face URL was not parsed");
@@ -841,6 +842,24 @@ void testGroupHistory()
     require(image.mediaKind == qq::MediaKind::Image && image.mediaOnly
                 && image.text == "[图片]" && image.mediaUrl == video.mediaUrl,
             "an image must not inherit the video flag from the common media envelope");
+
+    qq::BinaryWriter animatedFormat;
+    writeProtoUInt(animatedFormat, 2, 2000);
+    qq::BinaryWriter animatedInfo;
+    writeProtoMessage(animatedInfo, 5, animatedFormat.data());
+    qq::BinaryWriter animatedIndexNode;
+    writeProtoMessage(animatedIndexNode, 1, animatedInfo.data());
+    qq::BinaryWriter animatedBody;
+    writeProtoMessage(animatedBody, 1, animatedIndexNode.data());
+    writeProtoMessage(animatedBody, 2, download.data());
+    qq::BinaryWriter animatedMedia;
+    writeProtoMessage(animatedMedia, 1, animatedBody.data());
+    writeProtoMessage(animatedMedia, 2, extension.data());
+    const auto animatedImage = qq::wtlogin::Session::parseMessagePush(
+        messagePush(mediaMessage(animatedMedia.data(), 998, 20)), selfUin);
+    require(animatedImage.mediaKind == qq::MediaKind::Image
+                && animatedImage.mediaAnimated,
+            "GIF image metadata was not retained for animated chat loading");
 
     qq::BinaryWriter variants;
     writeProtoString(variants, 3, "&spec=720");

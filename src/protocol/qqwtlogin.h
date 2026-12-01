@@ -121,6 +121,7 @@ struct IncomingMessage
     std::string mediaUrl;
     std::vector<std::uint8_t> mediaNode;
     bool mediaOnly = false;
+    bool mediaAnimated = false;
     std::vector<FaceSpan> faces;
     std::optional<ReplyQuote> reply;
     std::string chatName;

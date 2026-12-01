@@ -161,6 +161,7 @@ struct ChatItem
         std::uint64_t mediaId = 0;
         std::string mediaUrl;
         bool mediaOnly = false;
+        bool mediaAnimated = false;
         std::uint64_t sequence = 0;
         std::vector<qq::FaceSpan> faces;
         std::optional<qq::ReplyQuote> reply;
@@ -237,6 +238,9 @@ struct App
     std::unordered_map<int, Pixmap> avatarMasks;
     ImageLoader assetLoader{[](ImageLoader::Key key, const std::string &url) {
         if (key.kind == ImageKind::Thumbnail) return qq::avatar::fetchMediaPng(url);
+        if (key.kind == ImageKind::AnimatedThumbnail) {
+            return qq::avatar::fetchMediaPng(url, true);
+        }
         if (key.kind == ImageKind::Preview) return qq::avatar::fetchMediaPng(url, true);
         if (key.kind == ImageKind::GroupAvatar) return qq::avatar::fetchGroupPng(key.id);
         return qq::avatar::fetchPng(key.id);
@@ -1526,8 +1530,9 @@ void renderMain(App &app)
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
                 if (message.mediaId != 0 && !app.thumbnails.images.contains(message.mediaId)) {
-                    app.assetLoader.request({ImageKind::Thumbnail, message.mediaId},
-                                            message.mediaUrl);
+                    const auto kind = message.mediaAnimated
+                        ? ImageKind::AnimatedThumbnail : ImageKind::Thumbnail;
+                    app.assetLoader.request({kind, message.mediaId}, message.mediaUrl);
                 }
                 const bool incoming = !message.outgoing;
                 const int senderHeight = bubble.sender.empty() ? 0 : 18;
@@ -2209,6 +2214,7 @@ int main()
                                const std::string &text, bool outgoing,
                                bool history, MediaKind mediaKind,
                                const std::string &mediaUrl, bool mediaOnly,
+                               bool mediaAnimated,
                                std::uint64_t sequence, std::vector<qq::FaceSpan> faces,
                                std::optional<qq::ReplyQuote> reply) {
         if (chatUin == 0) return;
@@ -2270,7 +2276,8 @@ int main()
             }
             ChatItem::Message message{outgoing, fromUin, std::move(sender), text, time,
                  mediaKind, mediaUrl.empty() ? 0 : ++app.nextMediaId, mediaUrl,
-                 mediaOnly, sequence, std::move(faces), std::move(reply)};
+                 mediaOnly, mediaAnimated, sequence, std::move(faces),
+                 std::move(reply)};
             const auto size = message.storageSize();
             if (app.messageBytes + size > kMessageCacheBytes) {
                 if (history || iterator->history.scroll != 0) {
@@ -2467,6 +2474,7 @@ int main()
                     acceptPhotoResult(app, result);
                     break;
                 case ImageKind::Thumbnail:
+                case ImageKind::AnimatedThumbnail:
                     // A full preview can already have supplied a working thumbnail.
                     if (!app.thumbnails.get(result.key.id)) {
                         app.thumbnails.store(result.key.id, makeMediaImage(app, result.bytes));
