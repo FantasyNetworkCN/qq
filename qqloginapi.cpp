@@ -27,7 +27,7 @@ extern "C" int node_environment_stopping_shim(void *isolate)
 
 namespace {
 constexpr auto kBootstrap = R"JS(
-const fs=require("fs"),readline=require("readline"),os=require("os"),crypto=require("crypto");
+const fs=require("fs"),readline=require("readline"),os=require("os"),crypto=require("crypto"),path=require("path");
 const outFd=+process.env.QQ_LOGIN_EVENT_FD,inFd=+process.env.QQ_LOGIN_COMMAND_FD;
 const emit=(type,p={})=>{
  const raw=JSON.stringify({type,...p})+"\n";
@@ -37,22 +37,26 @@ const emit=(type,p={})=>{
 const encodeArgs=a=>a.map(v=>{try{return typeof v==="string"?v:JSON.stringify(v,(k,x)=>typeof x==="bigint"?x.toString():Buffer.isBuffer(x)?{buffer:x.length}:x)}catch{return String(v)}});
 let s;
 try{
- const w=require(process.env.QQ_WRAPPER_NODE);
+ const wrapperPath=process.env.QQ_WRAPPER_NODE;
+ let pkg={};try{pkg=JSON.parse(fs.readFileSync(path.join(path.dirname(wrapperPath),"package.json"),"utf8"))}catch{}
+ const clientVer=pkg.version||"3.2.35-54395",appVersion=clientVer.split("-")[0],buildVer=String(pkg.buildVersion||clientVer.split("-")[1]||"54395");
+ const qua=`V1_LNX_NQ_${appVersion}_${buildVer}_GW_B`;
+ const w=require(wrapperPath);
  try{
   const engine=w.NodeIQQNTWrapperEngine.get();
   const root=process.cwd();
   engine.initWithDeskTopConfig({
-   platform_type:2,app_type:1,app_version:"3.2.35",os_version:os.release(),
+   platform_type:2,app_type:1,app_version:appVersion,os_version:os.release(),
    global_path_config:{desktopGlobalPath:root,mobileGlobalDBPath:root+"/nt_data",mobileGlobalDataPath:root+"/nt_data",mobileGlobalTempPath:root+"/tmp",base_path_prefix:root},
    thumb_config:{maxSide:960,minSide:128,longLimit:960,density:1},
-   use_xlog:false,qua:"V1_LNX_NQ_3.2.35_54395_GW_B",enableEnvConfig:false
+   use_xlog:false,qua,enableEnvConfig:false
   },()=>{});emit("engine_ready");
  }catch(e){emit("engine_failed",{message:String(e.message||e)})}
  s=w.NodeIKernelLoginService.get();
  let machineSource="";
  try{machineSource=fs.readFileSync("/etc/machine-id","utf8").trim()}catch{}
  const machineId=crypto.createHash("sha256").update(machineSource||os.hostname()).digest("hex");
- s.initConfig({machineId,platVer:"linux",commonPath:process.cwd(),clientVer:"3.2.35-54395",hostName:os.hostname(),externalVersion:"3.2.35"});
+ s.initConfig({machineId,platVer:"linux",commonPath:process.cwd(),clientVer,hostName:os.hostname(),externalVersion:appVersion});
  s.addKernelLoginListener({
   onQRCodeGetPicture:i=>{const u=i?.pngBase64QrcodeData||"",m="base64,";const p=u.indexOf(m);emit("qr",{url:i?.qrcodeUrl||"",png:p>=0?u.slice(p+m.length):u});try{s.startPolling()}catch{}},
   onQRCodeLoginPollingStarted:()=>{},
@@ -131,9 +135,21 @@ QqLoginApi::~QqLoginApi()
 
 bool QqLoginApi::start()
 {
-    const char *configured = std::getenv("QQ_WRAPPER_NODE");
-    std::string wrapper = configured ? configured : "/opt/QQ/resources/app/wrapper.node";
-    if (::access(wrapper.c_str(), R_OK) != 0) {
+    std::vector<std::string> candidates;
+    if (const char *configured = std::getenv("QQ_WRAPPER_NODE")) {
+        candidates.emplace_back(configured);
+    }
+    candidates.emplace_back("/tmp/qq-3.2.36/opt/QQ/resources/app/wrapper.node");
+    candidates.emplace_back("/opt/QQ/resources/app/wrapper.node");
+
+    std::string wrapper;
+    for (const std::string &candidate : candidates) {
+        if (::access(candidate.c_str(), R_OK) == 0) {
+            wrapper = candidate;
+            break;
+        }
+    }
+    if (wrapper.empty()) {
         fail("未找到 QQ 客户端 wrapper.node");
         return false;
     }
