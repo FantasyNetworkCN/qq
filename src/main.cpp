@@ -1873,8 +1873,8 @@ void renderMain(App &app)
                 const auto bubbleColor =
                     incoming ? kSurfaceContainerHigh : kPrimaryContainer;
                 fillRoundedRectRadii(app, bubbleX, bubbleY, bubble.width,
-                                     bodyHeight, incoming ? 18 : 6,
-                                     incoming ? 6 : 18, 18, 18, bubbleColor);
+                                     bodyHeight, incoming ? 6 : 18,
+                                     incoming ? 18 : 6, 18, 18, bubbleColor);
                 const int contentY = bubbleY + (message.reply ? kQuoteHeight : 0);
                 if (message.reply) {
                     const auto &quote = *message.reply;
