@@ -11,6 +11,7 @@ find_package(ZLIB REQUIRED)
 find_package(JPEG REQUIRED)
 pkg_check_modules(X11 REQUIRED x11 xft libpng)
 pkg_check_modules(PNG REQUIRED libpng)
+pkg_check_modules(ICU REQUIRED icu-i18n icu-uc)
 find_library(QRENCODE_LIBRARY NAMES qrencode)
 if(NOT QRENCODE_LIBRARY)
     find_file(QRENCODE_LIBRARY NAMES libqrencode.so.4 REQUIRED
@@ -79,6 +80,7 @@ target_include_directories(qq PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/login
         ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol
         ${X11_INCLUDE_DIRS}
+        ${ICU_INCLUDE_DIRS}
 )
 target_link_directories(qq PRIVATE ${X11_LIBRARY_DIRS})
 target_link_libraries(qq PRIVATE
@@ -88,6 +90,7 @@ target_link_libraries(qq PRIVATE
         ZLIB::ZLIB
         JPEG::JPEG
         ${QRENCODE_LIBRARY}
+        ${ICU_LIBRARIES}
         Threads::Threads
         dl
 )
@@ -114,6 +117,7 @@ if(BUILD_TESTING)
             ZLIB::ZLIB
             JPEG::JPEG
             ${QRENCODE_LIBRARY}
+            ${ICU_LIBRARIES}
             ${PNG_LIBRARIES}
             ${CMAKE_DL_LIBS}
             Threads::Threads

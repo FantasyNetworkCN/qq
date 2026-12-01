@@ -9,10 +9,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <iterator>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <unistd.h>
+#include <unicode/ucol.h>
+#include <unicode/uchar.h>
+#include <unicode/ustring.h>
 #include <zlib.h>
 
 namespace qq::wtlogin {
@@ -806,7 +811,7 @@ void writeRepeatedUInts(BinaryWriter &writer, int field,
     for (const std::uint64_t value : values) writeProtoUInt(writer, field, value);
 }
 
-Bytes buildFriendListRequest()
+Bytes buildFriendListRequest(const Bytes &cookie = {})
 {
     BinaryWriter biz1Data;
     writeRepeatedUInts(biz1Data, 1, {103, 102, 20002, 27394, 20009, 20037});
@@ -824,6 +829,7 @@ Bytes buildFriendListRequest()
     writeProtoUInt(pull, 2, 300);
     writeProtoUInt(pull, 3, 0);
     writeProtoUInt(pull, 4, 13);
+    if (!cookie.empty()) writeProtoMessage(pull, 5, cookie);
     writeProtoUInt(pull, 6, 1);
     writeProtoUInt(pull, 7, 0x7fffffffU);
     writeProtoMessage(pull, 10001, biz1.data());
@@ -843,7 +849,71 @@ Bytes buildFriendListRequest()
     return oidb.take();
 }
 
-std::vector<ChatContact> parseFriendListPayload(const Bytes &payload)
+struct FriendListPage
+{
+    std::vector<ChatContact> contacts;
+    Bytes cookie;
+};
+
+std::string cleanChatName(std::string name, std::uint64_t uin, int &rank)
+{
+    UErrorCode status = U_ZERO_ERROR;
+    int32_t length = 0;
+    u_strFromUTF8(nullptr, 0, &length, name.c_str(),
+                  static_cast<int32_t>(name.size()), &status);
+    if (status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) {
+        rank = 1;
+        return "QQ号 " + std::to_string(uin);
+    }
+    status = U_ZERO_ERROR;
+    std::vector<UChar> text(static_cast<std::size_t>(length) + 1);
+    u_strFromUTF8(text.data(), static_cast<int32_t>(text.size()), &length,
+                  name.c_str(), static_cast<int32_t>(name.size()), &status);
+    if (U_FAILURE(status)) {
+        rank = 1;
+        return "QQ号 " + std::to_string(uin);
+    }
+    text.resize(length);
+    while (!text.empty() && u_isUWhiteSpace(text.front())) text.erase(text.begin());
+    while (!text.empty() && u_isUWhiteSpace(text.back())) text.pop_back();
+
+    rank = 4;
+    for (const UChar character : text) {
+        const int type = u_charType(character);
+        if (u_isUWhiteSpace(character) || type == U_CONTROL_CHAR
+            || type == U_FORMAT_CHAR) {
+            continue;
+        }
+        if ((type >= U_UPPERCASE_LETTER && type <= U_OTHER_LETTER)
+            || type == U_TITLECASE_LETTER || type == U_MODIFIER_LETTER) {
+            rank = 0;
+        } else if (type >= U_DECIMAL_DIGIT_NUMBER
+                   && type <= U_OTHER_NUMBER) {
+            rank = std::min(rank, 1);
+        } else if (type >= U_MATH_SYMBOL && type <= U_MODIFIER_SYMBOL) {
+            rank = std::min(rank, 2);
+        } else {
+            rank = std::min(rank, 3);
+        }
+        break;
+    }
+    if (rank == 4) return "QQ号 " + std::to_string(uin);
+
+    int32_t utf8Length = 0;
+    status = U_ZERO_ERROR;
+    u_strToUTF8(nullptr, 0, &utf8Length, text.data(),
+                static_cast<int32_t>(text.size()), &status);
+    if (status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) {
+        return "QQ号 " + std::to_string(uin);
+    }
+    status = U_ZERO_ERROR;
+    std::string result(static_cast<std::size_t>(utf8Length), '\0');
+    u_strToUTF8(result.data(), utf8Length, &utf8Length, text.data(),
+                static_cast<int32_t>(text.size()), &status);
+    return U_FAILURE(status) ? "QQ号 " + std::to_string(uin) : result;
+}
+
+FriendListPage parseFriendListPayload(const Bytes &payload)
 {
     const auto oidb = parseProtoFields(payload);
     std::uint64_t result = 0;
@@ -861,8 +931,28 @@ std::vector<ChatContact> parseFriendListPayload(const Bytes &payload)
                                  + (message.empty() ? "" : ": " + message));
     }
 
-    std::vector<ChatContact> contacts;
-    for (const auto &field : parseProtoFields(body)) {
+    const auto bodyFields = parseProtoFields(body);
+    std::map<int, int> categorySort;
+    for (const auto &field : bodyFields) {
+        if (field.number != 102 || field.wire != 2) continue;
+        int categoryId = 0;
+        int sortId = 0;
+        for (const auto &entry : parseProtoFields(field.data)) {
+            if (entry.number == 1 && entry.wire == 0) {
+                categoryId = static_cast<int>(entry.value);
+            } else if (entry.number == 4 && entry.wire == 0) {
+                sortId = static_cast<int>(entry.value);
+            }
+        }
+        categorySort[categoryId] = sortId;
+    }
+
+    FriendListPage page;
+    for (const auto &field : bodyFields) {
+        if (field.number == 2 && field.wire == 2) {
+            page.cookie = field.data;
+            continue;
+        }
         if (field.number != 101 || field.wire != 2) continue;
         ChatContact contact;
         std::string nickname;
@@ -870,6 +960,8 @@ std::vector<ChatContact> parseFriendListPayload(const Bytes &payload)
         for (const auto &entryField : parseProtoFields(field.data)) {
             if (entryField.number == 1 && entryField.wire == 2) {
                 contact.uid.assign(entryField.data.begin(), entryField.data.end());
+            } else if (entryField.number == 2 && entryField.wire == 0) {
+                contact.categoryId = static_cast<int>(entryField.value);
             } else if (entryField.number == 3 && entryField.wire == 0) {
                 contact.uin = entryField.value;
             } else if (entryField.number == 10001 && entryField.wire == 2) {
@@ -904,10 +996,39 @@ std::vector<ChatContact> parseFriendListPayload(const Bytes &payload)
         contact.nickname = !remark.empty() ? remark
                            : !nickname.empty() ? nickname
                                                : std::to_string(contact.uin);
+        contact.nickname = cleanChatName(contact.nickname, contact.uin,
+                                         contact.nameRank);
         contact.remark = remark;
-        contacts.push_back(std::move(contact));
+        contact.categorySortId = categorySort[contact.categoryId];
+        page.contacts.push_back(std::move(contact));
     }
-    return contacts;
+    std::stable_sort(page.contacts.begin(), page.contacts.end(),
+                     [](const ChatContact &left, const ChatContact &right) {
+                         if (left.categorySortId != right.categorySortId) {
+                             return left.categorySortId < right.categorySortId;
+                         }
+                         if (left.categoryId != right.categoryId) {
+                             return left.categoryId < right.categoryId;
+                         }
+                         if (left.nameRank != right.nameRank) {
+                             return left.nameRank < right.nameRank;
+                         }
+                         static UCollator *collator = [] {
+                             UErrorCode status = U_ZERO_ERROR;
+                             UCollator *value = ucol_open("zh_CN", &status);
+                             return U_SUCCESS(status) ? value : nullptr;
+                         }();
+                         if (!collator) return left.nickname < right.nickname;
+                         UErrorCode status = U_ZERO_ERROR;
+                         const UCollationResult order = ucol_strcollUTF8(
+                             collator, left.nickname.data(),
+                             static_cast<int32_t>(left.nickname.size()),
+                             right.nickname.data(),
+                             static_cast<int32_t>(right.nickname.size()), &status);
+                         if (U_FAILURE(status)) return left.nickname < right.nickname;
+                         return order == UCOL_LESS;
+                     });
+    return page;
 }
 
 Bytes parseServiceFrame(const Bytes &frame)
@@ -1265,6 +1386,7 @@ bool Session::registerOnline(std::string &message)
             break;
         }
     }
+    debugDump("online-response", response.payload);
     const Bytes registerResponse = ascii(parseProtoString(response.payload, 7));
     message = parseProtoString(registerResponse, 2);
     return message == "register success" || message.find("success") != std::string::npos;
@@ -1275,24 +1397,64 @@ std::vector<ChatContact> Session::fetchChatContacts()
     if (!socket_.isOpen() && !connect()) {
         throw std::runtime_error("QQ transport is not connected");
     }
-    sequence_ += 1;
-    const Bytes frame = buildD2ServiceRequest(
-        appInfo_, state_, "OidbSvcTrpcTcp.0xfd4_1",
-        buildFriendListRequest(), sequence_);
-    if (!socket_.writeAll(frame)) {
-        throw std::runtime_error("failed to request QQ chat contacts");
+    std::vector<ChatContact> contacts;
+    Bytes cookie;
+    for (int page = 0; page < 10; ++page) {
+        sequence_ += 1;
+        const Bytes frame = buildD2ServiceRequest(
+            appInfo_, state_, "OidbSvcTrpcTcp.0xfd4_1",
+            buildFriendListRequest(cookie), sequence_);
+        if (!socket_.writeAll(frame)) {
+            throw std::runtime_error("failed to request QQ chat contacts");
+        }
+        ServiceMessage response;
+        constexpr std::string_view target = "OidbSvcTrpcTcp.0xfd4_1";
+        bool matched = false;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            response = parseD2ServiceFrame(receiveServiceFrame(), state_);
+            if (response.sequence == static_cast<std::uint32_t>(sequence_)
+                || response.command == target) {
+                matched = true;
+                break;
+            }
+            if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+                std::fprintf(stderr, "skip service push %s seq=%u\n",
+                             response.command.c_str(), response.sequence);
+                debugDump("push-payload", response.payload);
+            }
+        }
+        if (!matched) throw std::runtime_error("QQ contact response timed out");
+        FriendListPage parsed = parseFriendListPayload(response.payload);
+        contacts.insert(contacts.end(),
+                        std::make_move_iterator(parsed.contacts.begin()),
+                        std::make_move_iterator(parsed.contacts.end()));
+        if (parsed.cookie.empty()) break;
+        cookie = std::move(parsed.cookie);
     }
-    ServiceMessage response;
-    constexpr std::string_view target = "OidbSvcTrpcTcp.0xfd4_1";
+    return contacts;
+}
+
+Bytes Session::requestService(const std::string &command,
+                              const Bytes &payload)
+{
+    if (!socket_.isOpen() && !connect()) {
+        throw std::runtime_error("QQ transport is not connected");
+    }
+    sequence_ += 1;
+    const Bytes frame =
+        buildD2ServiceRequest(appInfo_, state_, command, payload, sequence_);
+    if (!socket_.writeAll(frame)) {
+        throw std::runtime_error("failed to send QQ service request");
+    }
     for (int attempt = 0; attempt < 32; ++attempt) {
-        response = parseD2ServiceFrame(receiveServiceFrame(), state_);
+        ServiceMessage response =
+            parseD2ServiceFrame(receiveServiceFrame(), state_);
         if (response.sequence == static_cast<std::uint32_t>(sequence_)
-            || response.command == target) {
-            break;
+            || response.command == command) {
+            return response.payload;
         }
     }
-    debugDump("friend-response", response.payload);
-    return parseFriendListPayload(response.payload);
+    throw std::runtime_error("QQ service response timed out");
 }
 
 LoginResult parseLoginResponse(const Bytes &plain, SessionState &session)

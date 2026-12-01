@@ -98,6 +98,9 @@ struct ChatContact
     std::string uid;
     std::string nickname;
     std::string remark;
+    int categoryId = 0;
+    int categorySortId = 0;
+    int nameRank = 0;
 };
 
 class Session
@@ -115,6 +118,8 @@ public:
     LoginResult finishLogin(const PollResult &pollResult);
     bool registerOnline(std::string &message);
     std::vector<ChatContact> fetchChatContacts();
+    std::vector<std::uint8_t> requestService(
+        const std::string &command, const std::vector<std::uint8_t> &payload);
 
     const SessionState &state() const;
     SessionState &state();
