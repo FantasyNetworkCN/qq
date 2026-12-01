@@ -25,7 +25,7 @@ constexpr int kLoginWidth = 420;
 constexpr int kLoginHeight = 540;
 constexpr int kMainWidth = 960;
 constexpr int kMainHeight = 640;
-constexpr int kSidebarWidth = 292;
+constexpr int kSidebarWidth = 360;
 constexpr unsigned long kBackground = 0x17212b;
 constexpr unsigned long kPanel = 0x242f3d;
 constexpr unsigned long kAccent = 0x2aabee;
@@ -34,7 +34,6 @@ constexpr unsigned long kMuted = 0xaeb9c4;
 constexpr unsigned long kMainBackground = 0x0e1621;
 constexpr unsigned long kMainPanel = 0x17212b;
 constexpr unsigned long kDivider = 0x101a24;
-constexpr unsigned long kSuccess = 0x4dcd5e;
 
 enum class Page
 {
@@ -52,7 +51,6 @@ struct App
     XftDraw *textDraw = nullptr;
     XftFont *titleFont = nullptr;
     XftFont *bodyFont = nullptr;
-    XftFont *heroFont = nullptr;
     XftColor textColor{};
     XftColor mutedColor{};
     XftColor buttonColor{};
@@ -196,29 +194,32 @@ void renderMain(App &app)
     XFillRectangle(app.display, app.window, app.gc,
                    kSidebarWidth - 1, 0, 1, kMainHeight);
 
-    fillCircle(app, 34, 34, 18, kAccent);
-    drawText(app, app.titleFont, app.buttonColor, 60, 41, "QQ");
-    drawText(app, app.bodyFont, app.mutedColor, 16, 82, "当前账号");
+    fillCircle(app, 34, 31, 20, kAccent);
+    drawText(app, app.titleFont, app.buttonColor, 27, 39, "Q");
+    drawText(app, app.titleFont, app.textColor, 64, 36, "消息");
+    drawText(app, app.bodyFont, app.mutedColor, 64, 56,
+             app.accountUin.empty() ? "QQ" : "QQ号  " + app.accountUin);
 
-    fillRoundedRect(app, 16, 96, kSidebarWidth - 32, 78, 14, kPanel);
-    fillCircle(app, 50, 135, 24, kAccent);
-    drawText(app, app.titleFont, app.buttonColor, 42, 142, "Q");
-    drawText(app, app.titleFont, app.textColor, 86, 128, "QQ 用户");
-    drawText(app, app.bodyFont, app.mutedColor, 86,
-             151, app.accountUin.empty() ? "账号已登录" : "UIN  " + app.accountUin);
+    fillRoundedRect(app, 16, 76, kSidebarWidth - 32, 40, 20, kPanel);
+    drawText(app, app.bodyFont, app.mutedColor, 36, 102, "搜索");
+    XSetForeground(app.display, app.gc, rgb(kMuted));
+    XDrawLine(app.display, app.window, app.gc, 24, 116, kSidebarWidth - 24, 116);
 
-    drawText(app, app.bodyFont, app.mutedColor, 20, 208, "导航");
-    fillRoundedRect(app, 16, 224, kSidebarWidth - 32, 48, 12, kAccent);
-    drawText(app, app.titleFont, app.buttonColor, 34, 255, "消息");
+    fillRoundedRect(app, 8, 128, kSidebarWidth - 16, 82, 12, 0x213140);
+    XSetForeground(app.display, app.gc, rgb(kAccent));
+    XFillRectangle(app.display, app.window, app.gc, 8, 144, 3, 50);
+    fillCircle(app, 52, 169, 25, kAccent);
+    drawText(app, app.titleFont, app.buttonColor, 44, 178, "Q");
+    drawText(app, app.titleFont, app.textColor, 92, 157, "QQ 服务通知");
+    drawText(app, app.bodyFont, app.mutedColor, 92, 180, "登录成功，登录票据已安全保存");
+    drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth - 62, 151, "刚刚");
+    fillCircle(app, kSidebarWidth - 27, 179, 11, kAccent);
+    drawText(app, app.bodyFont, app.buttonColor, kSidebarWidth - 31, 184, "1");
 
-    drawText(app, app.bodyFont, app.mutedColor, 34, 305, "联系人");
-    drawText(app, app.bodyFont, app.mutedColor, 34, 351, "设置");
-
-    fillRoundedRect(app, 16, kMainHeight - 100, kSidebarWidth - 32, 76, 14, kPanel);
-    fillCircle(app, 39, kMainHeight - 62, 7, kSuccess);
-    drawText(app, app.bodyFont, app.textColor, 55, kMainHeight - 57, "登录票据已保存");
-    drawText(app, app.bodyFont, app.mutedColor, 31, kMainHeight - 34,
-             "等待同步联系人与消息");
+    XSetForeground(app.display, app.gc, rgb(kDivider));
+    XDrawLine(app.display, app.window, app.gc, 92, 210, kSidebarWidth - 16, 210);
+    drawText(app, app.bodyFont, app.mutedColor, 24, 254,
+             "联系人、群聊和最近会话将在这里显示");
 
     XSetForeground(app.display, app.gc, rgb(kMainPanel));
     XFillRectangle(app.display, app.window, app.gc,
@@ -226,57 +227,50 @@ void renderMain(App &app)
     XSetForeground(app.display, app.gc, rgb(kDivider));
     XFillRectangle(app.display, app.window, app.gc,
                    kSidebarWidth, 63, kMainWidth - kSidebarWidth, 1);
-    drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 40, "消息");
-    drawText(app, app.bodyFont, app.mutedColor, kMainWidth - 260, 39,
-             "设备 " + (app.deviceName.empty() ? std::string("QQ Linux")
-                                               : app.deviceName));
+    drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 37,
+             "QQ 服务通知");
+    drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 28, 56,
+             "系统会话");
+    drawText(app, app.bodyFont, app.mutedColor, kMainWidth - 238, 39,
+             "QQ号  " + (app.accountUin.empty() ? std::string("未知")
+                                                : app.accountUin));
 
-    const int panelX = kSidebarWidth + 28;
-    const int panelY = 92;
-    const int panelWidth = kMainWidth - panelX - 28;
-    const int panelHeight = kMainHeight - panelY - 28;
-    fillRoundedRect(app, panelX, panelY, panelWidth, panelHeight, 18, kMainPanel);
-
-    const int centerX = panelX + panelWidth / 2;
-    fillCircle(app, centerX, panelY + 150, 54, kAccent);
-    drawText(app, app.heroFont, app.buttonColor,
-             centerX - 16, panelY + 168, "Q");
-
-    const std::string welcome = "登录完成";
+    const std::string today = "今天";
     XGlyphInfo extents{};
-    XftTextExtentsUtf8(app.display, app.heroFont,
-                       reinterpret_cast<const FcChar8 *>(welcome.c_str()),
-                       static_cast<int>(welcome.size()), &extents);
-    drawText(app, app.heroFont, app.textColor,
-             centerX - extents.xOff / 2, panelY + 250, welcome);
-
-    const std::string accountText =
-        app.accountUin.empty() ? "QQ 账号已登录"
-                               : "QQ " + app.accountUin + " 已登录";
-    XftTextExtentsUtf8(app.display, app.titleFont,
-                       reinterpret_cast<const FcChar8 *>(accountText.c_str()),
-                       static_cast<int>(accountText.size()), &extents);
-    drawText(app, app.titleFont, app.textColor,
-             centerX - extents.xOff / 2, panelY + 290, accountText);
-
-    const std::string detail = "登录票据已持久化，主界面已就绪";
     XftTextExtentsUtf8(app.display, app.bodyFont,
-                       reinterpret_cast<const FcChar8 *>(detail.c_str()),
-                       static_cast<int>(detail.size()), &extents);
+                       reinterpret_cast<const FcChar8 *>(today.c_str()),
+                       static_cast<int>(today.size()), &extents);
+    fillRoundedRect(app, (kSidebarWidth + kMainWidth - extents.xOff) / 2 - 14,
+                    86, extents.xOff + 28, 26, 13, kMainPanel);
     drawText(app, app.bodyFont, app.mutedColor,
-             centerX - extents.xOff / 2, panelY + 324, detail);
+             (kSidebarWidth + kMainWidth - extents.xOff) / 2, 104, today);
 
-    fillRoundedRect(app, centerX - 92, panelY + 354, 184, 38, 19, 0x213140);
-    const std::string badge = "安全会话已建立";
-    XftTextExtentsUtf8(app.display, app.bodyFont,
-                       reinterpret_cast<const FcChar8 *>(badge.c_str()),
-                       static_cast<int>(badge.size()), &extents);
-    drawText(app, app.bodyFont, app.successColor,
-             centerX - extents.xOff / 2, panelY + 378, badge);
+    const int bubbleX = kSidebarWidth + 32;
+    const int bubbleWidth = 456;
+    fillRoundedRect(app, bubbleX, 134, bubbleWidth, 106, 16, kMainPanel);
+    drawText(app, app.titleFont, app.textColor, bubbleX + 22, 170, "登录成功");
+    drawText(app, app.bodyFont, app.mutedColor, bubbleX + 22, 198,
+             app.accountUin.empty() ? "QQ 账号已完成授权"
+                                    : "QQ号 " + app.accountUin + " 已完成授权");
+    drawText(app, app.bodyFont, app.mutedColor, bubbleX + 22, 222,
+             "登录票据已保存，安全会话已建立");
 
-    drawText(app, app.bodyFont, app.mutedColor,
-             panelX + 28, panelY + panelHeight - 28,
-             "联系人、会话和消息同步将在协议层接入后显示在这里");
+    fillRoundedRect(app, bubbleX, 260, bubbleWidth, 82, 16, kMainPanel);
+    drawText(app, app.bodyFont, app.textColor, bubbleX + 22, 291,
+             "联系人、群聊和消息同步接入后，会话会显示在左侧列表。");
+    drawText(app, app.bodyFont, app.successColor, bubbleX + 22, 318,
+             "当前设备：" +
+                 (app.deviceName.empty() ? std::string("QQ Linux")
+                                         : app.deviceName));
+
+    XSetForeground(app.display, app.gc, rgb(kDivider));
+    XFillRectangle(app.display, app.window, app.gc,
+                   kSidebarWidth, kMainHeight - 74,
+                   kMainWidth - kSidebarWidth, 1);
+    fillRoundedRect(app, kSidebarWidth + 28, kMainHeight - 58,
+                    kMainWidth - kSidebarWidth - 56, 42, 21, kMainPanel);
+    drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 48,
+             kMainHeight - 32, "输入消息（等待消息协议同步）");
     XFlush(app.display);
 }
 
@@ -392,15 +386,11 @@ bool initX11(App &app)
     app.textDraw = XftDrawCreate(app.display, app.window, app.visual, app.colormap);
     app.titleFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=18:weight=bold");
     app.bodyFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=11");
-    app.heroFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=28:weight=bold");
     if (!app.titleFont) {
         app.titleFont = XftFontOpenName(app.display, screen, "sans:size=18:weight=bold");
     }
     if (!app.bodyFont) {
         app.bodyFont = XftFontOpenName(app.display, screen, "sans:size=11");
-    }
-    if (!app.heroFont) {
-        app.heroFont = XftFontOpenName(app.display, screen, "sans:size=28:weight=bold");
     }
     XftColorAllocName(app.display, app.visual, app.colormap, "#f5f5f5", &app.textColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#aeb9c4", &app.mutedColor);
