@@ -12,6 +12,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <unistd.h>
@@ -738,6 +739,18 @@ std::vector<ProtoField> parseProtoFields(const Bytes &data)
         result.push_back(std::move(field));
     }
     return result;
+}
+
+std::string readProtoStringAt(const Bytes &data, std::span<const int> path)
+{
+    for (const auto &field : parseProtoFields(data)) {
+        if (field.number != path.front() || field.wire != 2
+            || field.data.empty()) continue;
+        if (path.size() == 1) return {field.data.begin(), field.data.end()};
+        auto value = readProtoStringAt(field.data, path.subspan(1));
+        if (!value.empty()) return value;
+    }
+    return {};
 }
 
 Bytes buildInfoSyncRequest(const AppInfo &appInfo, const SessionState &state)
@@ -1779,13 +1792,14 @@ std::vector<IncomingMessage> Session::fetchRecentDirectMessages(
     return messages;
 }
 
-std::vector<IncomingMessage> Session::fetchGroupMessages(
+Bytes buildGroupHistoryRequest(
     std::uint64_t groupUin, std::uint64_t endSequence, std::uint32_t count)
 {
     if (groupUin == 0 || endSequence == 0 || count == 0) return {};
-    const std::uint64_t span =
-        std::min<std::uint64_t>(count * 3ULL, endSequence - 1);
-    const std::uint64_t startSequence = endSequence - span;
+    // Both endpoints are inclusive; keep each request to one 30-sequence page.
+    const std::uint64_t pageSize = std::min<std::uint64_t>(
+        {count, endSequence, 30});
+    const std::uint64_t startSequence = endSequence - (pageSize - 1);
     BinaryWriter info;
     writeProtoUInt(info, 1, groupUin);
     writeProtoUInt(info, 2, startSequence);
@@ -1793,10 +1807,12 @@ std::vector<IncomingMessage> Session::fetchGroupMessages(
     BinaryWriter request;
     writeProtoMessage(request, 1, info.data());
     writeProtoUInt(request, 2, 1);
-    const Bytes response = requestService(
-        "trpc.msg.register_proxy.RegisterProxy.SsoGetGroupMsg",
-        request.take());
+    return request.take();
+}
 
+std::vector<IncomingMessage> parseGroupHistoryResponse(
+    const Bytes &response, std::uint64_t selfUin)
+{
     Bytes body;
     for (const auto &field : parseProtoFields(response)) {
         if (field.number == 3 && field.wire == 2) body = field.data;
@@ -1814,7 +1830,7 @@ std::vector<IncomingMessage> Session::fetchGroupMessages(
         } else if (field.number == 6 && field.wire == 2) {
             BinaryWriter wrapper;
             writeProtoMessage(wrapper, 1, field.data);
-            auto message = parseMessagePush(wrapper.data(), state_.uin);
+            auto message = Session::parseMessagePush(wrapper.data(), selfUin);
             if (message.chatUin != 0) messages.push_back(std::move(message));
         }
     }
@@ -1830,6 +1846,16 @@ std::vector<IncomingMessage> Session::fetchGroupMessages(
                          return left.time < right.time;
                      });
     return messages;
+}
+
+std::vector<IncomingMessage> Session::fetchGroupMessages(
+    std::uint64_t groupUin, std::uint64_t endSequence, std::uint32_t count)
+{
+    const Bytes request = buildGroupHistoryRequest(groupUin, endSequence, count);
+    if (request.empty()) return {};
+    const Bytes response = requestService(
+        "trpc.msg.register_proxy.RegisterProxy.SsoGetGroupMsg", request);
+    return parseGroupHistoryResponse(response, state_.uin);
 }
 
 bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload)
@@ -1925,6 +1951,101 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
                 }
             }
             if (!result.text.empty()) break;
+        }
+        if (result.text.empty()) {
+            for (const auto &field : parseProtoFields(richText)) {
+                if (field.number != 2 || field.wire != 2) continue;
+                for (const auto &element : parseProtoFields(field.data)) {
+                    if (element.number == 2) {
+                        result.text = "[表情]";
+                    } else if (element.number == 4) {
+                        result.text = "[图片]";
+                    } else if (element.number == 6) {
+                        for (const auto &face :
+                             parseProtoFields(element.data)) {
+                            if (face.number == 1 && face.wire == 2) {
+                                const std::string summary(
+                                    face.data.begin(), face.data.end());
+                                if (!summary.empty()) result.text = summary;
+                            }
+                        }
+                        if (result.text.empty()) result.text = "[表情]";
+                    } else if (element.number == 8) {
+                        result.text = "[动画表情]";
+                    } else if (element.number == 12) {
+                        result.text = "[卡片消息]";
+                    } else if (element.number == 19) {
+                        result.text = "[视频]";
+                    } else if (element.number == 45) {
+                        result.text = "[回复消息]";
+                    } else if (element.number == 51) {
+                        result.text = "[链接]";
+                    } else if (element.number == 53) {
+                        std::uint64_t serviceType = 0;
+                        for (const auto &common :
+                             parseProtoFields(element.data)) {
+                            if (common.number == 1 && common.wire == 0) {
+                                serviceType = common.value;
+                            }
+                        }
+                        result.text = serviceType == 48
+                            ? "[视频]" : "[卡片消息]";
+                    }
+                    if (!result.text.empty()) break;
+                }
+                if (!result.text.empty()) break;
+            }
+        }
+        for (const auto &field : parseProtoFields(richText)) {
+            if (field.number != 2 || field.wire != 2) continue;
+            for (const auto &element : parseProtoFields(field.data)) {
+                auto firstUrl = [](const Bytes &data,
+                                   const std::vector<int> &numbers) {
+                    for (const auto &entry : parseProtoFields(data)) {
+                        if (std::find(numbers.begin(), numbers.end(),
+                                      entry.number) != numbers.end()
+                            && entry.wire == 2 && !entry.data.empty()) {
+                            return std::string(entry.data.begin(),
+                                               entry.data.end());
+                        }
+                    }
+                    return std::string();
+                };
+                if (element.number == 4 || element.number == 8) {
+                    std::string path =
+                        firstUrl(element.data, {15, 16, 14, 12, 2});
+                    if (!path.empty()) {
+                        result.mediaType =
+                            element.number == 8 ? 2 : 1;
+                        result.mediaUrl = path.rfind("http", 0) == 0
+                            ? path : "https://gchat.qpic.cn" + path;
+                    }
+                } else if (element.number == 53 && element.wire == 2) {
+                    // Only descend into known media submessages. Strings and
+                    // opaque fields (file hashes, for example) are not messages.
+                    constexpr std::array downloadPath{2, 1, 2, 1};
+                    constexpr std::array downloadHost{2, 1, 2, 3};
+                    constexpr std::array downloadKey{2, 2, 1, 12, 30};
+                    try {
+                        const auto path = readProtoStringAt(element.data, downloadPath);
+                        const auto host = readProtoStringAt(element.data, downloadHost);
+                        if (path.empty() || host.empty()) continue;
+                        const auto rkey = readProtoStringAt(element.data, downloadKey);
+                        std::string url = "https://" + host + path;
+                        url += path.find('?') == std::string::npos ? "?" : "&";
+                        url += "spec=198";
+                        if (rkey.starts_with("&rkey=")) url += rkey;
+                        result.mediaUrl = std::move(url);
+                        result.mediaType = 3;
+                    } catch (const std::out_of_range &) {
+                        // Keep the text/placeholder if media metadata is truncated.
+                    } catch (const std::runtime_error &) {
+                        // An unrecognized media payload must not abort history.
+                    }
+                }
+                if (result.mediaType != 0) break;
+            }
+            if (result.mediaType != 0) break;
         }
     }
 

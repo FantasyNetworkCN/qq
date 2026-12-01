@@ -112,6 +112,8 @@ struct IncomingMessage
     std::uint64_t sequence = 0;
     std::string senderName;
     std::string text;
+    int mediaType = 0;
+    std::string mediaUrl;
     std::string chatName;
     std::int64_t time = 0;
     bool outgoing = false;
@@ -206,6 +208,10 @@ std::vector<std::uint8_t> buildSendTextRequest(
     std::uint64_t peerUin, const std::string &peerUid,
     const std::string &text, std::uint64_t clientSequence,
     std::uint32_t random, bool group = false);
+std::vector<std::uint8_t> buildGroupHistoryRequest(
+    std::uint64_t groupUin, std::uint64_t endSequence, std::uint32_t count);
+std::vector<IncomingMessage> parseGroupHistoryResponse(
+    const std::vector<std::uint8_t> &response, std::uint64_t selfUin);
 std::vector<std::uint8_t> buildPollRequest(const AppInfo &appInfo,
                                            const SessionState &state);
 std::vector<std::uint8_t> buildLoginRequest(const AppInfo &appInfo,

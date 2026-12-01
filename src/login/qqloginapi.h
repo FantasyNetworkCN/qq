@@ -10,6 +10,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace qq::wtlogin {
@@ -43,7 +44,9 @@ public:
     using MessageCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, std::int64_t,
         const std::string &, const std::string &, const std::string &,
-        bool, bool)>;
+        bool, bool, int, std::vector<std::uint8_t>)>;
+    using HistoryDoneCallback =
+        std::function<void(std::uint64_t, int, const std::string &)>;
     using RecentCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &,
         std::int64_t, std::uint64_t)>;
@@ -72,6 +75,7 @@ public:
     AvatarCallback onAvatar;
     ContactsDoneCallback onContactsDone;
     MessageCallback onMessage;
+    HistoryDoneCallback onHistoryDone;
     RecentCallback onRecent;
     PinnedCallback onPinned;
 
@@ -84,6 +88,7 @@ private:
     void syncContacts(std::uint64_t uin);
     void messageLoop();
     void requestAvatar(std::uint64_t uin, int type);
+    void fetchNextAvatar();
     void saveSession();
     void setState(State state, const std::string &message);
     void fail(const std::string &message);
@@ -116,6 +121,7 @@ private:
     std::mutex historyMutex_;
     std::deque<HistoryRequest> historyRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;
+    std::deque<std::pair<std::uint64_t, int>> avatarRequests_;
     std::unordered_set<std::uint64_t> requestedUserAvatars_;
     std::unordered_set<std::uint64_t> requestedGroupAvatars_;
     std::unordered_set<std::string> emittedPinned_;

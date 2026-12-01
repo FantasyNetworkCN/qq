@@ -15,6 +15,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 using Bytes = std::vector<std::uint8_t>;
@@ -220,6 +221,32 @@ std::vector<std::uint8_t> fetchGroupPng(std::uint64_t groupUin, int size)
         httpsGet("p.qlogo.cn", path);
     if (response.empty()) return {};
 
+    try {
+        if (response.size() >= 3 && response[0] == 0xff
+            && response[1] == 0xd8 && response[2] == 0xff) {
+            return decodeJpeg(response);
+        }
+        if (response.size() >= 8 && response[0] == 0x89
+            && response[1] == 'P' && response[2] == 'N'
+            && response[3] == 'G') {
+            return response;
+        }
+    } catch (const std::exception &) {
+    }
+    return {};
+}
+
+std::vector<std::uint8_t> fetchMediaPng(const std::string &url)
+{
+    constexpr std::string_view prefix = "https://";
+    if (url.rfind(prefix, 0) != 0) return {};
+    const std::string remainder = url.substr(prefix.size());
+    const std::size_t slash = remainder.find('/');
+    if (slash == std::string::npos || slash == 0) return {};
+    const std::string host = remainder.substr(0, slash);
+    const std::string path = remainder.substr(slash);
+    const std::vector<std::uint8_t> response = httpsGet(host, path);
+    if (response.empty()) return {};
     try {
         if (response.size() >= 3 && response[0] == 0xff
             && response[1] == 0xd8 && response[2] == 0xff) {

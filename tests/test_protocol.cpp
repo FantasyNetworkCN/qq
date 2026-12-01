@@ -597,6 +597,104 @@ void testMessagePushParsing()
             "own group message was not marked outgoing");
 }
 
+void testGroupHistory()
+{
+    using qq::wtlogin::buildGroupHistoryRequest;
+    using qq::wtlogin::parseGroupHistoryResponse;
+    constexpr std::uint64_t groupUin = 123456789;
+    constexpr std::uint64_t selfUin = 223344556;
+    constexpr std::uint64_t senderUin = 334455667;
+    auto checkRange = [&](std::uint64_t end, std::uint32_t count,
+                          std::uint64_t expectedStart) {
+        const auto request = parseProto(buildGroupHistoryRequest(groupUin, end, count));
+        const auto range = parseProto(protoField(request, 1, 2).data);
+        require(protoField(range, 1, 0).value == groupUin
+                    && protoField(range, 2, 0).value == expectedStart
+                    && protoField(range, 3, 0).value == end
+                    && protoField(request, 2, 0).value == 1,
+                "group history request has an incorrect inclusive range");
+    };
+    checkRange(1000, 30, 971);
+    checkRange(1000, 100, 971);
+    checkRange(1000, 1, 1000);
+    checkRange(8, 30, 1);
+    require(buildGroupHistoryRequest(groupUin, 0, 30).empty()
+                && buildGroupHistoryRequest(groupUin, 1000, 0).empty(),
+            "invalid group history page should not issue a request");
+
+    qq::BinaryWriter body;
+    writeProtoUInt(body, 3, groupUin);
+    writeProtoUInt(body, 4, 971);
+    writeProtoUInt(body, 5, 1000);
+    auto parseBody = [&] {
+        qq::BinaryWriter response;
+        writeProtoMessage(response, 3, body.data());
+        return parseGroupHistoryResponse(response.data(), selfUin);
+    };
+    require(parseBody().empty(), "valid empty group history should succeed");
+
+    writeProtoMessage(body, 6, messageCommon(selfUin, 0, groupUin, 82,
+                                              "newer", 200, 1000));
+    writeProtoMessage(body, 6, messageCommon(senderUin, 0, groupUin, 82,
+                                              "older", 100, 999));
+    const auto messages = parseBody();
+    require(messages.size() == 2 && messages[0].chatUin == groupUin
+                && messages[0].text == "older" && messages[0].sequence == 999
+                && messages[1].sequence == 1000 && messages[1].outgoing,
+            "group history responses should be decoded in chronological order");
+
+    auto addVideo = [&](const Bytes &media, std::uint64_t sequence) {
+        const auto base = parseProto(messageCommon(senderUin, 0, groupUin, 82, "",
+                                                   sequence - 850, sequence));
+        qq::BinaryWriter commonElement;
+        writeProtoUInt(commonElement, 1, 48);
+        writeProtoMessage(commonElement, 2, media);
+        qq::BinaryWriter element;
+        writeProtoMessage(element, 53, commonElement.data());
+        qq::BinaryWriter richText;
+        writeProtoMessage(richText, 2, element.data());
+        qq::BinaryWriter videoBody;
+        writeProtoMessage(videoBody, 1, richText.data());
+        qq::BinaryWriter common;
+        writeProtoMessage(common, 1, protoField(base, 1, 2).data);
+        writeProtoMessage(common, 2, protoField(base, 2, 2).data);
+        writeProtoMessage(common, 3, videoBody.data());
+        writeProtoMessage(body, 6, common.data());
+    };
+    qq::BinaryWriter download;
+    writeProtoString(download, 1, "/preview");
+    writeProtoMessage(download, 2, {0xff, 0x00}); // Opaque data, not a protobuf.
+    writeProtoString(download, 3, "example.test");
+    qq::BinaryWriter index;
+    writeProtoMessage(index, 2, download.data());
+    qq::BinaryWriter downloadKey;
+    writeProtoString(downloadKey, 30, "&rkey=test");
+    qq::BinaryWriter downloadMeta;
+    writeProtoMessage(downloadMeta, 12, downloadKey.data());
+    qq::BinaryWriter extension;
+    writeProtoMessage(extension, 1, downloadMeta.data());
+    qq::BinaryWriter media;
+    writeProtoMessage(media, 1, index.data());
+    writeProtoMessage(media, 2, extension.data());
+    addVideo(media.data(), 998);
+
+    qq::BinaryWriter malformedMedia;
+    writeProtoMessage(malformedMedia, 1, {0x0f});
+    addVideo(malformedMedia.data(), 997);
+    const auto mixedMessages = parseBody();
+    require(mixedMessages.size() == 4 && mixedMessages.front().text == "older"
+                && mixedMessages.back().text == "newer"
+                && mixedMessages[1].text == "[视频]" && mixedMessages[1].mediaUrl.empty()
+                && mixedMessages[2].text == "[视频]"
+                && mixedMessages[2].mediaUrl == "https://example.test/preview?spec=198&rkey=test",
+            "opaque or malformed video metadata discarded group history");
+
+    writeProtoUInt(body, 1, 1);
+    requireThrows([&] { parseBody(); }, "group history service error was ignored");
+    requireThrows([&] { parseGroupHistoryResponse({}, selfUin); },
+                  "missing group history response was treated as an empty page");
+}
+
 void testInfoSyncParsing()
 {
     qq::BinaryWriter groupNode;
@@ -850,6 +948,7 @@ int main(int argc, char **argv)
         testServiceRequest();
         testSendMessagePayload();
         testMessagePushParsing();
+        testGroupHistory();
         testInfoSyncParsing();
         testPinnedChatParsing();
         testCode2dResponse();
