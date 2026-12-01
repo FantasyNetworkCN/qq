@@ -4,6 +4,7 @@
 #include "qqsign.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <unistd.h>
 
 namespace qq::wtlogin {
 namespace {
@@ -33,6 +35,17 @@ const Bytes kServerPublicKey = {
 };
 
 const Bytes kEmptyTeaKey(16, 0);
+
+std::string localDeviceName()
+{
+    std::array<char, 256> hostname{};
+    if (::gethostname(hostname.data(), hostname.size() - 1) == 0) {
+        hostname.back() = '\0';
+        std::string name(hostname.data());
+        if (!name.empty()) return name;
+    }
+    return "Linux";
+}
 
 void debugDump(const char *label, const Bytes &data)
 {
@@ -143,7 +156,7 @@ Bytes buildQrExtInfo(const AppInfo &appInfo, const std::string &deviceName)
 }
 
 Bytes buildSsoReserved(const AppInfo &appInfo, const SessionState &state,
-                      const security::Signature &signature)
+                      const security::Signature *signature)
 {
     const Bytes machineId = hexLower(state.guid);
     BinaryWriter writer;
@@ -156,23 +169,22 @@ Bytes buildSsoReserved(const AppInfo &appInfo, const SessionState &state,
     writeProtoString(transportInfo, 1, "client_conn_seq");
     writeProtoString(transportInfo, 2, std::to_string(state.connectionSequence));
     writeProtoMessage(writer, 23, transportInfo.data());
-    BinaryWriter secureInfo;
-    writeProtoMessage(secureInfo, 1, signature.sign);
-    if (!signature.token.empty()) writeProtoMessage(secureInfo, 2, signature.token);
-    if (!signature.extra.empty()) writeProtoMessage(secureInfo, 3, signature.extra);
-    writeProtoMessage(writer, 24, secureInfo.data());
+    if (signature) {
+        BinaryWriter secureInfo;
+        writeProtoMessage(secureInfo, 1, signature->sign);
+        if (!signature->token.empty()) writeProtoMessage(secureInfo, 2, signature->token);
+        if (!signature->extra.empty()) writeProtoMessage(secureInfo, 3, signature->extra);
+        writeProtoMessage(writer, 24, secureInfo.data());
+    }
     writeProtoUInt(writer, 26, appInfo.ntCoreVersion);
     return writer.take();
 }
 
 Bytes buildSsoPacket(const AppInfo &appInfo, const SessionState &state,
                      const std::string &command,
-                     const Bytes &payload, int sequence)
+                     const Bytes &payload, int sequence,
+                     const security::Signature *signature)
 {
-    const Bytes machineId = hexLower(state.guid);
-    const auto signature = security::signRequest(
-        std::string(machineId.begin(), machineId.end()), state.uin,
-        command, static_cast<std::uint32_t>(sequence), payload);
     BinaryWriter head;
     head.writeU32(static_cast<std::uint32_t>(sequence));
     head.writeU32(appInfo.platformAppId);
@@ -198,9 +210,23 @@ Bytes buildSsoPacket(const AppInfo &appInfo, const SessionState &state,
 
 Bytes buildServiceRequest(const AppInfo &appInfo, const SessionState &state,
                           const std::string &command,
-                          const Bytes &payload, int sequence)
+                          const Bytes &payload, int sequence,
+                          const security::Signature *signature, bool includeSignature)
 {
-    const Bytes sso = buildSsoPacket(appInfo, state, command, payload, sequence);
+    security::Signature generated;
+    const security::Signature *effective = signature;
+    if (!effective && includeSignature) {
+        const Bytes machineId = hexLower(state.guid);
+        auto result = security::trySignRequest(
+            std::string(machineId.begin(), machineId.end()), state.uin,
+            command, static_cast<std::uint32_t>(sequence), payload);
+        if (result) {
+            generated = std::move(*result);
+            effective = &generated;
+        }
+    }
+    const Bytes sso =
+        buildSsoPacket(appInfo, state, command, payload, sequence, effective);
     const Bytes cipher = crypto::teaEncrypt(sso, kEmptyTeaKey);
 
     BinaryWriter writer;
@@ -631,7 +657,7 @@ Session::Session(AppInfo appInfo)
     state_.keyPair = crypto::generateSecp192K1();
     state_.shareKey = crypto::secp192K1SharedKey(state_.keyPair.privateKey,
                                                  kServerPublicKey);
-    state_.deviceName = "linux";
+    state_.deviceName = localDeviceName();
     state_.connectionSequence = unixTime();
 }
 

@@ -253,7 +253,7 @@ void testLoginRequest()
     const auto deviceFields = readTlvs(deviceReader);
     require(deviceFields.size() == 4 && deviceReader.remaining() == 0,
             "encrypted device TLVs mismatch");
-    require(deviceFields.at(0x16e) == Bytes({'l', 'i', 'n', 'u', 'x'}),
+    require(deviceFields.at(0x16e) == Bytes(state.deviceName.begin(), state.deviceName.end()),
             "encrypted device name mismatch");
 
     poll.state = qq::wtlogin::PollState::WaitingForConfirm;
@@ -348,17 +348,19 @@ void testServiceRequest()
         require(std::string(value.begin(), value.end()) == "1796106582"
                     && connectionInfo.remaining() == 0,
                 "connection sequence value mismatch");
-        require(extension.readU8() == 0xc2 && extension.readU8() == 1,
-                "SSO security signature is missing");
-        const auto secure = extension.readLengthPrefixedU8();
-        qq::BinaryReader secureInfo(secure);
-        require(secureInfo.readU8() == 0x0a, "SSO security signature tag mismatch");
-        const auto sign = secureInfo.readLengthPrefixedU8();
-        require(sign.size() == 48, "SSO security signature length mismatch");
-        while (secureInfo.remaining() > 0) {
-            const auto tag = secureInfo.readU8();
-            require(tag == 0x12 || tag == 0x1a, "unknown SSO security signature field");
-            secureInfo.readLengthPrefixedU8();
+        if (qq::security::signingAvailable()) {
+            require(extension.readU8() == 0xc2 && extension.readU8() == 1,
+                    "SSO security signature is missing");
+            const auto secure = extension.readLengthPrefixedU8();
+            qq::BinaryReader secureInfo(secure);
+            require(secureInfo.readU8() == 0x0a, "SSO security signature tag mismatch");
+            const auto sign = secureInfo.readLengthPrefixedU8();
+            require(sign.size() == 48, "SSO security signature length mismatch");
+            while (secureInfo.remaining() > 0) {
+                const auto tag = secureInfo.readU8();
+                require(tag == 0x12 || tag == 0x1a, "unknown SSO security signature field");
+                secureInfo.readLengthPrefixedU8();
+            }
         }
         require(extension.readU8() == 0xd0 && extension.readU8() == 1
                     && extension.readU8() == 101 && extension.remaining() == 0,
@@ -387,6 +389,32 @@ void testSecuritySignature()
     requireThrows([&] {
         qq::security::signRequest(machineId, 0, "wtlogin.trans_emp", 1, {});
     }, "empty payload signing was accepted");
+
+    // Without a native module the request is still well formed, minus field 24.
+    qq::wtlogin::Session session;
+    auto state = session.state();
+    state.guid.assign(16, 0x12);
+    const auto frame = qq::wtlogin::buildServiceRequest(
+        session.appInfo(), state, "wtlogin.trans_emp", Bytes{1, 2, 3}, 7, nullptr, false);
+    qq::BinaryReader reader(frame);
+    reader.skip(4 + 4 + 1 + 4 + 1);
+    reader.readString(reader.readU32() - 4);
+    const auto plain = qq::crypto::teaDecrypt(reader.readBytes(reader.remaining()), Bytes(16, 0));
+    qq::BinaryReader sso(plain);
+    qq::BinaryReader header(sso.readBytes(sso.readU32() - 4));
+    header.skip(4 + 4 + 4 + 12);
+    header.readU32();
+    header.readString(header.readU32() - 4);
+    header.readU32();
+    header.readString(header.readU32() - 4);
+    header.readU32();
+    header.readU16();
+    const auto fields = header.readBytes(header.readU32() - 4);
+    bool hasSecurityInfo = false;
+    for (std::size_t i = 0; i + 1 < fields.size(); ++i) {
+        if (fields[i] == 0xc2 && fields[i + 1] == 0x01) hasSecurityInfo = true;
+    }
+    require(!hasSecurityInfo, "unsigned request still carries a security signature");
 }
 
 Bytes code2dResponse(const Bytes &payload, const Bytes &key, bool encrypted)
@@ -518,6 +546,7 @@ int main(int argc, char **argv)
         testPacket();
         testWtLoginShape();
         testLoginRequest();
+        testServiceRequest();
         testCode2dResponse();
         testLoginResponse();
         testQrPng();
