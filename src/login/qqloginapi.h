@@ -52,6 +52,8 @@ public:
         std::optional<qq::ReplyQuote>)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
+    using SendErrorCallback = std::function<void(
+        std::uint64_t, int, const std::string &, const std::string &)>;
     using RecentCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &,
         std::int64_t, std::uint64_t, int, bool, bool)>;
@@ -79,6 +81,7 @@ public:
     GroupCallback onGroup;
     ContactsDoneCallback onContactsDone;
     MessageCallback onMessage;
+    SendErrorCallback onSendError;
     HistoryDoneCallback onHistoryDone;
     RecentCallback onRecent;
     PinnedCallback onPinned;

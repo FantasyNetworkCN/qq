@@ -499,16 +499,14 @@ void QqLoginApi::readEvents()
                           true, false, qq::MediaKind::NoMedia, {}, {}, false,
                           false, 0, {}, {});
             }
-        } else if (kind == "message_send_error" && fields.size() >= 4) {
-            if (onMessage) {
-                onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
-                          static_cast<int>(
-                              std::strtol(std::string(fields[2]).c_str(),
-                                          nullptr, 10)),
-                          0, 0, "",
-                          "", "发送失败: " + std::string(fields[3]),
-                          true, false, qq::MediaKind::NoMedia, {}, {}, false,
-                          false, 0, {}, {});
+        } else if (kind == "message_send_error" && fields.size() >= 5) {
+            try {
+                onSendError(
+                    std::stoull(std::string(fields[1])),
+                    std::stoi(std::string(fields[2])),
+                    decodeText(std::string(fields[4])),
+                    std::string(fields[3]));
+            } catch (const std::exception &) {
             }
         } else if (kind == "recent" && fields.size() >= 6) {
             try {
@@ -720,12 +718,13 @@ void QqLoginApi::messageLoop()
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
                           + "\t1\t\t\t" + encodeText(outgoing.text)
-                          + "\t0\t\t0\t0\t\t");
+                          + "\t0\t\t\t0\t0\t0\t\t");
             } catch (const std::exception &error) {
                 emitEvent("message_send_error\t"
                           + std::to_string(outgoing.uin) + "\t"
                           + std::to_string(outgoing.type) + "\t"
-                          + cleanField(error.what()));
+                          + cleanField(error.what()) + "\t"
+                          + encodeText(outgoing.text));
             }
         }
 

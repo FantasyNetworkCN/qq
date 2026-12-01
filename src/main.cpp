@@ -169,6 +169,8 @@ struct ChatItem
         std::vector<qq::FaceSpan> faces;
         std::optional<qq::ReplyQuote> reply;
         bool pending = false;
+        bool failed = false;
+        bool statusVisible = false;
         std::size_t storageSize() const
         {
             return 2 * sizeof(Message) + senderName.capacity()
@@ -1552,6 +1554,7 @@ void renderMain(App &app)
                 bool photo = false;
                 std::vector<MessageLine> lines;
                 std::string sender;
+                int statusHeight = 0;
                 int width = 0;
                 int height = 0;
             };
@@ -1607,10 +1610,13 @@ void renderMain(App &app)
                 const int mediaHeight =
                     (bubble.photo ? kPhotoCardSide : bubble.media ? bubble.media->height : 0)
                     + (visual ? 20 : 0);
+                bubble.statusHeight =
+                    iterator->outgoing && iterator->statusVisible ? 16 : 0;
                 bubble.height = static_cast<int>(bubble.lines.size()) * 21
                     + (bubble.lines.empty() ? 0 : visual ? 10 : 22)
                     + mediaHeight + (iterator->reply ? kQuoteHeight : 0)
-                    + (bubble.sender.empty() ? 0 : 18);
+                    + (bubble.sender.empty() ? 0 : 18)
+                    + bubble.statusHeight;
                 const int consumed = bubble.height + 10;
                 if (!bubbles.empty()
                     && usedHeight + consumed > availableHeight) {
@@ -1660,7 +1666,8 @@ void renderMain(App &app)
                 }
                 const bool incoming = !message.outgoing;
                 const int senderHeight = bubble.sender.empty() ? 0 : 18;
-                const int bodyHeight = bubble.height - senderHeight;
+                const int bodyHeight =
+                    bubble.height - senderHeight - bubble.statusHeight;
                 const int bubbleX = incoming
                     ? kSidebarWidth + 56
                     : width - 56 - bubble.width;
@@ -1808,6 +1815,17 @@ void renderMain(App &app)
                         textX += run.width;
                     }
                     textY += 21;
+                }
+                if (!incoming && message.statusVisible) {
+                    const std::string status = message.failed
+                        ? "发送失败" : message.pending ? "发送中…" : "已发送";
+                    XftColor &statusColor = message.failed
+                        ? app.errorColor
+                        : message.pending ? app.mutedColor : app.successColor;
+                    drawText(app, app.bodyFont, statusColor,
+                             bubbleX + bubble.width
+                                 - textWidth(app, app.bodyFont, status),
+                             bubbleY + bodyHeight + 13, status);
                 }
                 y += bubble.height + 10;
             }
@@ -2322,6 +2340,7 @@ void sendComposer(App &app)
     optimistic.text = text;
     optimistic.time = now;
     optimistic.pending = true;
+    optimistic.statusVisible = true;
     const std::size_t previousSize = chat.messages.size();
     chat.history.inserted(previousSize, previousSize);
     chat.messages.push_back(optimistic);
@@ -2656,6 +2675,7 @@ int main()
                 });
         if (optimistic) {
             optimistic->pending = false;
+            optimistic->failed = false;
             if (sequence) optimistic->sequence = sequence;
         }
         if (!duplicate) {
@@ -2729,6 +2749,24 @@ int main()
             }
             app.mainDirty = true;
         }
+    };
+    app.api.onSendError = [&app](std::uint64_t uin, int type,
+                                 const std::string &text,
+                                 const std::string &) {
+        const auto chat = findChat(app, uin, type);
+        if (chat == app.chats.end()) return;
+        const auto pending = std::find_if(
+            chat->messages.rbegin(), chat->messages.rend(),
+            [&](const ChatItem::Message &message) {
+                return message.pending && message.outgoing
+                    && message.text == text;
+            });
+        if (pending != chat->messages.rend()) {
+            pending->pending = false;
+            pending->failed = true;
+        }
+        chat->preview = "发送失败：" + text;
+        app.mainDirty = true;
     };
     app.api.onHistoryDone = [&app](std::uint64_t uin, int type,
                                    qq::HistoryCursor next,
