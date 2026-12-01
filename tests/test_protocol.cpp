@@ -192,6 +192,37 @@ Bytes messagePush(const Bytes &common)
     return push.take();
 }
 
+Bytes richGroupMessage(std::uint64_t sender, std::uint64_t group,
+                       std::uint64_t sequence, const Bytes &rich)
+{
+    const auto base = parseProto(messageCommon(sender, 0, group, 82, "",
+                                               sequence, sequence));
+    qq::BinaryWriter body;
+    writeProtoMessage(body, 1, rich);
+    qq::BinaryWriter common;
+    writeProtoMessage(common, 1, protoField(base, 1, 2).data);
+    writeProtoMessage(common, 2, protoField(base, 2, 2).data);
+    writeProtoMessage(common, 3, body.data());
+    return common.take();
+}
+
+void addRichElement(qq::BinaryWriter &rich, int type, const Bytes &payload)
+{
+    qq::BinaryWriter elem;
+    writeProtoMessage(elem, type, payload);
+    writeProtoMessage(rich, 2, elem.data());
+}
+
+void addCommonElement(qq::BinaryWriter &rich, int service, int business,
+                      const Bytes &payload)
+{
+    qq::BinaryWriter common;
+    writeProtoUInt(common, 1, service);
+    writeProtoMessage(common, 2, payload);
+    writeProtoUInt(common, 3, business);
+    addRichElement(rich, 53, common.data());
+}
+
 Bytes decryptRequest(const Bytes &request, const qq::wtlogin::SessionState &state,
                      std::uint16_t command)
 {
@@ -597,6 +628,38 @@ void testMessagePushParsing()
             "own group message was not marked outgoing");
 }
 
+void testMixedRichText()
+{
+    qq::BinaryWriter rich;
+    qq::BinaryWriter mention;
+    writeProtoString(mention, 1, "@某人");
+    writeProtoMessage(mention, 12, {0x18, 0x02});
+    addRichElement(rich, 1, mention.data());
+    qq::BinaryWriter body;
+    writeProtoString(body, 1, " 你好\n请看");
+    addRichElement(rich, 1, body.data());
+    addRichElement(rich, 2, {}); // Face index zero is valid.
+    qq::BinaryWriter modernFace;
+    writeProtoUInt(modernFace, 1, 297);
+    addCommonElement(rich, 33, 1, modernFace.data());
+    qq::BinaryWriter bigFace;
+    writeProtoUInt(bigFace, 3, 178);
+    addCommonElement(rich, 37, 1, bigFace.data());
+    qq::BinaryWriter tail;
+    writeProtoString(tail, 1, "正文");
+    addRichElement(rich, 1, tail.data());
+    const auto message = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(100, 200, 42, rich.data())), 0);
+    const std::string prefix = "@某人 你好\n请看";
+    const auto faceSize = qq::facePlaceholder.size();
+    require(message.text == prefix + "[表情][表情][表情]正文",
+            "mention, text after it, and faces must preserve their wire order");
+    require(message.faces == std::vector<qq::FaceSpan>{
+                {prefix.size(), 0}, {prefix.size() + faceSize, 297},
+                {prefix.size() + 2 * faceSize, 178}},
+            "classic and NT face IDs must remain attached to their text positions");
+}
+
 void testGroupHistory()
 {
     using qq::wtlogin::buildGroupHistoryRequest;
@@ -655,23 +718,10 @@ void testGroupHistory()
     require(protoField(range, 2, 0).value == 969 && protoField(range, 3, 0).value == 998,
             "rolling up must request the next older group page without overlap");
 
-    auto addVideo = [&](const Bytes &media, std::uint64_t sequence) {
-        const auto base = parseProto(messageCommon(senderUin, 0, groupUin, 82, "",
-                                                   sequence - 850, sequence));
-        qq::BinaryWriter commonElement;
-        writeProtoUInt(commonElement, 1, 48);
-        writeProtoMessage(commonElement, 2, media);
-        qq::BinaryWriter element;
-        writeProtoMessage(element, 53, commonElement.data());
+    auto mediaMessage = [&](const Bytes &media, std::uint64_t sequence, int business) {
         qq::BinaryWriter richText;
-        writeProtoMessage(richText, 2, element.data());
-        qq::BinaryWriter videoBody;
-        writeProtoMessage(videoBody, 1, richText.data());
-        qq::BinaryWriter common;
-        writeProtoMessage(common, 1, protoField(base, 1, 2).data);
-        writeProtoMessage(common, 2, protoField(base, 2, 2).data);
-        writeProtoMessage(common, 3, videoBody.data());
-        writeProtoMessage(body, 6, common.data());
+        addCommonElement(richText, 48, business, media);
+        return richGroupMessage(senderUin, groupUin, sequence, richText.data());
     };
     qq::BinaryWriter download;
     writeProtoString(download, 1, "/preview");
@@ -688,18 +738,39 @@ void testGroupHistory()
     qq::BinaryWriter media;
     writeProtoMessage(media, 1, index.data());
     writeProtoMessage(media, 2, extension.data());
-    addVideo(media.data(), 998);
+    const auto video = qq::wtlogin::Session::parseMessagePush(
+        messagePush(mediaMessage(media.data(), 998, 21)), selfUin);
+    require(video.mediaKind == qq::MediaKind::Video && video.mediaOnly
+                && video.text == "[视频]"
+                && video.mediaUrl == "https://example.test/preview?spec=198&rkey=test",
+            "only the video business type should render a video cover");
+    const auto image = qq::wtlogin::Session::parseMessagePush(
+        messagePush(mediaMessage(media.data(), 998, 20)), selfUin);
+    require(image.mediaKind == qq::MediaKind::Image && image.mediaOnly
+                && image.text == "[图片]" && image.mediaUrl == video.mediaUrl,
+            "an image must not inherit the video flag from the common media envelope");
+
+    qq::BinaryWriter caption;
+    writeProtoString(caption, 1, "@某人 正文");
+    qq::BinaryWriter captioned;
+    addRichElement(captioned, 1, caption.data());
+    addCommonElement(captioned, 48, 20, media.data());
+    const auto photo = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(senderUin, groupUin, 998, captioned.data())), selfUin);
+    require(photo.mediaKind == qq::MediaKind::Image && !photo.mediaOnly
+                && photo.text == "@某人 正文",
+            "a loaded thumbnail must not replace the message caption");
 
     qq::BinaryWriter malformedMedia;
     writeProtoMessage(malformedMedia, 1, {0x0f});
-    addVideo(malformedMedia.data(), 997);
+    writeProtoMessage(body, 6, mediaMessage(media.data(), 998, 21));
+    writeProtoMessage(body, 6, mediaMessage(malformedMedia.data(), 997, 21));
     const auto mixedPage = parseBody();
     const auto &mixedMessages = mixedPage.messages;
     require(mixedMessages.size() == 4 && mixedMessages.front().text == "older"
-                && mixedMessages.back().text == "newer"
-                && mixedMessages[1].text == "[视频]" && mixedMessages[1].mediaUrl.empty()
-                && mixedMessages[2].text == "[视频]"
-                && mixedMessages[2].mediaUrl == "https://example.test/preview?spec=198&rkey=test",
+                && mixedMessages[1].text == "newer"
+                && mixedMessages[2].text == "[视频]" && mixedMessages[2].mediaUrl.empty()
+                && mixedMessages[3].mediaKind == qq::MediaKind::Video,
             "opaque or malformed video metadata discarded group history");
     require(mixedPage.next.position == 996, "next cursor ignored older media records");
 
@@ -998,6 +1069,7 @@ int main(int argc, char **argv)
         testServiceRequest();
         testSendMessagePayload();
         testMessagePushParsing();
+        testMixedRichText();
         testGroupHistory();
         testDirectHistory();
         testInfoSyncParsing();

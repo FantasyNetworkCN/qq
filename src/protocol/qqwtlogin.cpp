@@ -754,6 +754,139 @@ std::string readProtoStringAt(const Bytes &data, std::span<const int> path)
     return {};
 }
 
+void parseRichText(const Bytes &richText, IncomingMessage &message)
+{
+    std::string fallback;
+    MediaKind fallbackKind = MediaKind::NoMedia;
+    bool modernMedia = false;
+    auto remember = [&](std::string label, MediaKind kind = MediaKind::NoMedia) {
+        if (fallback.empty() || (fallbackKind == MediaKind::NoMedia && kind != MediaKind::NoMedia)) {
+            fallback = std::move(label);
+            fallbackKind = kind;
+        }
+    };
+    auto addFace = [&](std::uint64_t id) {
+        if (id <= std::numeric_limits<std::uint32_t>::max()) {
+            message.faces.push_back({message.text.size(), static_cast<std::uint32_t>(id)});
+        }
+        message.text += facePlaceholder;
+    };
+    auto setMedia = [&](MediaKind kind, std::string url, bool modern) {
+        if (url.empty() || (!message.mediaUrl.empty() && (!modern || modernMedia))) return;
+        message.mediaKind = kind;
+        message.mediaUrl = std::move(url);
+        modernMedia = modern;
+    };
+    auto imageUrl = [](const std::vector<ProtoField> &fields, std::array<int, 4> order) {
+        for (const int number : order) {
+            for (const auto &field : fields) {
+                if (field.number != number || field.wire != 2 || field.data.empty()) continue;
+                std::string value(field.data.begin(), field.data.end());
+                if (value.starts_with("https://")) return value;
+                if (value.starts_with("http://")) return "https://" + value.substr(7);
+                if (value.starts_with('/')) return "https://gchat.qpic.cn" + value;
+            }
+        }
+        return std::string{};
+    };
+
+    for (const auto &field : parseProtoFields(richText)) {
+        if (field.number != 2 || field.wire != 2) continue;
+        try {
+            for (const auto &element : parseProtoFields(field.data)) {
+                if (element.wire != 2) continue;
+                switch (element.number) {
+                case 1: // The mention display and its following text are separate runs.
+                    message.text += readProtoStringAt(element.data, std::array{1});
+                    break;
+                case 2: {
+                    std::uint64_t id = 0; // Face 0 is the protobuf default.
+                    for (const auto &face : parseProtoFields(element.data)) {
+                        if (face.number == 1 && face.wire == 0) id = face.value;
+                    }
+                    addFace(id);
+                    break;
+                }
+                case 4:
+                case 8: {
+                    remember("[图片]", MediaKind::Image);
+                    setMedia(MediaKind::Image,
+                             imageUrl(parseProtoFields(element.data),
+                                      element.number == 4 ? std::array{12, 14, 15, 3}
+                                                          : std::array{14, 15, 16, 2}),
+                             false);
+                    break;
+                }
+                case 6: {
+                    auto summary = readProtoStringAt(element.data, std::array{1});
+                    remember(summary.empty() ? "[动画表情]" : std::move(summary), MediaKind::Sticker);
+                    break;
+                }
+                case 12: remember("[卡片消息]"); break;
+                case 19: remember("[视频]", MediaKind::Video); break;
+                case 45: remember("[回复消息]"); break;
+                case 51: remember("[链接]"); break;
+                case 53: {
+                    std::uint64_t service = 0, business = 0;
+                    Bytes payload;
+                    for (const auto &common : parseProtoFields(element.data)) {
+                        if (common.number == 1 && common.wire == 0) service = common.value;
+                        if (common.number == 2 && common.wire == 2) payload = common.data;
+                        if (common.number == 3 && common.wire == 0) business = common.value;
+                    }
+                    if (service == 33 || service == 37) {
+                        const int idField = service == 33 ? 1 : 3;
+                        const auto face = parseProtoFields(payload);
+                        const auto id = std::find_if(face.begin(), face.end(), [idField](const auto &entry) {
+                            return entry.number == idField && entry.wire == 0;
+                        });
+                        if (id != face.end()) addFace(id->value);
+                        else if (service == 33 && !face.empty()) addFace(0);
+                        else message.text += facePlaceholder;
+                        break;
+                    }
+                    if (service != 48) {
+                        remember("[卡片消息]");
+                        break;
+                    }
+                    if (business == 12 || business == 22) {
+                        remember("[语音]");
+                        break;
+                    }
+                    const bool video = business == 11 || business == 21;
+                    if (!video && business != 10 && business != 20) {
+                        remember("[附件]");
+                        break;
+                    }
+                    const auto kind = video ? MediaKind::Video : MediaKind::Image;
+                    remember(video ? "[视频]" : "[图片]", kind);
+                    // Images and video covers use the same thumbnail envelope.
+                    const auto path = readProtoStringAt(payload, std::array{1, 2, 1});
+                    const auto host = readProtoStringAt(payload, std::array{1, 2, 3});
+                    if (host.empty() || !path.starts_with('/')) break;
+                    const auto rkey = readProtoStringAt(payload, std::array{2, 1, 12, 30});
+                    std::string url = "https://" + host + path;
+                    url += path.find('?') == std::string::npos ? "?" : "&";
+                    url += "spec=198";
+                    if (rkey.starts_with("&rkey=")) url += rkey;
+                    setMedia(kind, std::move(url), true);
+                    break;
+                }
+                default: break;
+                }
+            }
+        } catch (const std::out_of_range &) {
+            // An invalid optional element must not drop the adjacent text.
+        } catch (const std::runtime_error &) {
+        }
+    }
+    if (message.mediaKind == MediaKind::NoMedia) message.mediaKind = fallbackKind;
+    if (message.text.empty()) {
+        message.mediaOnly = message.mediaKind != MediaKind::NoMedia;
+        message.text = std::move(fallback);
+    }
+}
+
 Bytes buildInfoSyncRequest(const AppInfo &appInfo, const SessionState &state)
 {
     BinaryWriter cookie;
@@ -1981,121 +2114,7 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
     for (const auto &field : parseProtoFields(body)) {
         if (field.number == 1 && field.wire == 2) richText = field.data;
     }
-    if (!richText.empty()) {
-        for (const auto &field : parseProtoFields(richText)) {
-            if (field.number != 2 || field.wire != 2) continue;
-            Bytes textMessage;
-            for (const auto &element : parseProtoFields(field.data)) {
-                if (element.number == 1 && element.wire == 2) {
-                    textMessage = element.data;
-                    break;
-                }
-            }
-            if (textMessage.empty()) continue;
-            for (const auto &text : parseProtoFields(textMessage)) {
-                if (text.number == 1 && text.wire == 2) {
-                    result.text.assign(text.data.begin(), text.data.end());
-                    break;
-                }
-            }
-            if (!result.text.empty()) break;
-        }
-        if (result.text.empty()) {
-            for (const auto &field : parseProtoFields(richText)) {
-                if (field.number != 2 || field.wire != 2) continue;
-                for (const auto &element : parseProtoFields(field.data)) {
-                    if (element.number == 2) {
-                        result.text = "[表情]";
-                    } else if (element.number == 4) {
-                        result.text = "[图片]";
-                    } else if (element.number == 6) {
-                        for (const auto &face :
-                             parseProtoFields(element.data)) {
-                            if (face.number == 1 && face.wire == 2) {
-                                const std::string summary(
-                                    face.data.begin(), face.data.end());
-                                if (!summary.empty()) result.text = summary;
-                            }
-                        }
-                        if (result.text.empty()) result.text = "[表情]";
-                    } else if (element.number == 8) {
-                        result.text = "[动画表情]";
-                    } else if (element.number == 12) {
-                        result.text = "[卡片消息]";
-                    } else if (element.number == 19) {
-                        result.text = "[视频]";
-                    } else if (element.number == 45) {
-                        result.text = "[回复消息]";
-                    } else if (element.number == 51) {
-                        result.text = "[链接]";
-                    } else if (element.number == 53) {
-                        std::uint64_t serviceType = 0;
-                        for (const auto &common :
-                             parseProtoFields(element.data)) {
-                            if (common.number == 1 && common.wire == 0) {
-                                serviceType = common.value;
-                            }
-                        }
-                        result.text = serviceType == 48
-                            ? "[视频]" : "[卡片消息]";
-                    }
-                    if (!result.text.empty()) break;
-                }
-                if (!result.text.empty()) break;
-            }
-        }
-        for (const auto &field : parseProtoFields(richText)) {
-            if (field.number != 2 || field.wire != 2) continue;
-            for (const auto &element : parseProtoFields(field.data)) {
-                auto firstUrl = [](const Bytes &data,
-                                   const std::vector<int> &numbers) {
-                    for (const auto &entry : parseProtoFields(data)) {
-                        if (std::find(numbers.begin(), numbers.end(),
-                                      entry.number) != numbers.end()
-                            && entry.wire == 2 && !entry.data.empty()) {
-                            return std::string(entry.data.begin(),
-                                               entry.data.end());
-                        }
-                    }
-                    return std::string();
-                };
-                if (element.number == 4 || element.number == 8) {
-                    std::string path =
-                        firstUrl(element.data, {15, 16, 14, 12, 2});
-                    if (!path.empty()) {
-                        result.mediaType =
-                            element.number == 8 ? 2 : 1;
-                        result.mediaUrl = path.rfind("http", 0) == 0
-                            ? path : "https://gchat.qpic.cn" + path;
-                    }
-                } else if (element.number == 53 && element.wire == 2) {
-                    // Only descend into known media submessages. Strings and
-                    // opaque fields (file hashes, for example) are not messages.
-                    constexpr std::array downloadPath{2, 1, 2, 1};
-                    constexpr std::array downloadHost{2, 1, 2, 3};
-                    constexpr std::array downloadKey{2, 2, 1, 12, 30};
-                    try {
-                        const auto path = readProtoStringAt(element.data, downloadPath);
-                        const auto host = readProtoStringAt(element.data, downloadHost);
-                        if (path.empty() || host.empty()) continue;
-                        const auto rkey = readProtoStringAt(element.data, downloadKey);
-                        std::string url = "https://" + host + path;
-                        url += path.find('?') == std::string::npos ? "?" : "&";
-                        url += "spec=198";
-                        if (rkey.starts_with("&rkey=")) url += rkey;
-                        result.mediaUrl = std::move(url);
-                        result.mediaType = 3;
-                    } catch (const std::out_of_range &) {
-                        // Keep the text/placeholder if media metadata is truncated.
-                    } catch (const std::runtime_error &) {
-                        // An unrecognized media payload must not abort history.
-                    }
-                }
-                if (result.mediaType != 0) break;
-            }
-            if (result.mediaType != 0) break;
-        }
-    }
+    if (!richText.empty()) parseRichText(richText, result);
 
     result.fromUin = fromUin;
     result.outgoing =

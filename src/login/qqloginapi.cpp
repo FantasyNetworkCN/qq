@@ -111,6 +111,28 @@ std::string decodeText(const std::string &text)
     return std::string(bytes.begin(), bytes.end());
 }
 
+std::string encodeFaces(const std::vector<qq::FaceSpan> &faces)
+{
+    BinaryWriter writer;
+    for (const auto &face : faces) {
+        writer.writeU32(static_cast<std::uint32_t>(face.offset));
+        writer.writeU32(face.id);
+    }
+    return encodeBase64(writer.data());
+}
+
+std::vector<qq::FaceSpan> decodeFaces(const std::string_view field)
+{
+    const auto bytes = decodeBase64(std::string(field));
+    qq::BinaryReader reader(bytes);
+    std::vector<qq::FaceSpan> faces;
+    faces.reserve(bytes.size() / 8);
+    while (reader.remaining() >= 8) {
+        faces.push_back({reader.readU32(), reader.readU32()});
+    }
+    return faces;
+}
+
 std::string cleanField(std::string text)
 {
     for (char &character : text) {
@@ -412,7 +434,7 @@ void QqLoginApi::readEvents()
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
         } else if ((kind == "message" || kind == "history_message")
-                   && fields.size() >= 12) {
+                   && fields.size() == 14) {
             try {
                 const std::uint64_t chatUin =
                     std::stoull(std::string(fields[1]));
@@ -422,14 +444,17 @@ void QqLoginApi::readEvents()
                 const std::int64_t time =
                     std::stoll(std::string(fields[4]));
                 const bool outgoing = fields[5] == "1";
-                const int mediaType = std::stoi(std::string(fields[9]));
+                const auto mediaKind = static_cast<qq::MediaKind>(
+                    std::stoi(std::string(fields[9])));
                 if (onMessage) {
                     onMessage(chatUin, type, fromUin, time,
                               std::string(fields[6]), std::string(fields[7]),
                               decodeText(std::string(fields[8])),
-                              outgoing, kind == "history_message", mediaType,
+                              outgoing, kind == "history_message", mediaKind,
                               decodeText(std::string(fields[10])),
-                              std::stoull(std::string(fields[11])));
+                              fields[11] == "1",
+                              std::stoull(std::string(fields[12])),
+                              decodeFaces(fields[13]));
                 }
             } catch (const std::exception &) {
             }
@@ -448,7 +473,7 @@ void QqLoginApi::readEvents()
             if (onMessage) {
                 onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
                           166, 0, 0, "", "", std::string(fields[2]),
-                          true, false, 0, {}, 0);
+                          true, false, qq::MediaKind::NoMedia, {}, false, 0, {});
             }
         } else if (kind == "message_send_error" && fields.size() >= 4) {
             if (onMessage) {
@@ -458,7 +483,7 @@ void QqLoginApi::readEvents()
                                           nullptr, 10)),
                           0, 0, "",
                           "", "发送失败: " + std::string(fields[3]),
-                          true, false, 0, {}, 0);
+                          true, false, qq::MediaKind::NoMedia, {}, false, 0, {});
             }
         } else if (kind == "recent" && fields.size() >= 6) {
             try {
@@ -665,7 +690,7 @@ void QqLoginApi::messageLoop()
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
                           + "\t1\t\t\t" + encodeText(outgoing.text)
-                          + "\t0\t\t0");
+                          + "\t0\t\t0\t0\t");
             } catch (const std::exception &error) {
                 emitEvent("message_send_error\t"
                           + std::to_string(outgoing.uin) + "\t"
@@ -820,9 +845,11 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
               + cleanField(message.chatName) + "\t"
               + cleanField(message.senderName) + "\t"
               + encodeText(message.text) + "\t"
-              + std::to_string(message.mediaType) + "\t"
+              + std::to_string(static_cast<int>(message.mediaKind)) + "\t"
               + encodeText(message.mediaUrl) + "\t"
-              + std::to_string(message.sequence));
+              + (message.mediaOnly ? "1" : "0") + "\t"
+              + std::to_string(message.sequence) + "\t"
+              + encodeFaces(message.faces));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)

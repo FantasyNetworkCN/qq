@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qqhistory.h"
+#include "qqmessage.h"
 
 #include <cstdint>
 #include <atomic>
@@ -45,7 +46,8 @@ public:
     using MessageCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, std::int64_t,
         const std::string &, const std::string &, const std::string &,
-        bool, bool, int, const std::string &, std::uint64_t)>;
+        bool, bool, qq::MediaKind, const std::string &, bool, std::uint64_t,
+        std::vector<qq::FaceSpan>)>;
     using HistoryDoneCallback =
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using RecentCallback = std::function<void(

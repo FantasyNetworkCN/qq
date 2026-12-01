@@ -2,6 +2,7 @@
 
 #include "qqcrypto.h"
 #include "qqhistory.h"
+#include "qqmessage.h"
 #include "qqtcp.h"
 #include "qqsign.h"
 
@@ -113,8 +114,10 @@ struct IncomingMessage
     std::uint64_t sequence = 0;
     std::string senderName;
     std::string text;
-    int mediaType = 0;
+    MediaKind mediaKind = MediaKind::NoMedia;
     std::string mediaUrl;
+    bool mediaOnly = false;
+    std::vector<FaceSpan> faces;
     std::string chatName;
     std::int64_t time = 0;
     bool outgoing = false;

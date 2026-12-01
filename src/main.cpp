@@ -26,6 +26,9 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -117,6 +120,7 @@ using ImageLoader = qq::ui::ImageLoader;
 using ImageKind = ImageLoader::Kind;
 using ChatHistory = qq::ui::ChatHistory;
 using Clock = std::chrono::steady_clock;
+using qq::MediaKind;
 
 struct ChatItem
 {
@@ -132,14 +136,17 @@ struct ChatItem
         std::string senderName;
         std::string text;
         std::int64_t time = 0;
-        int mediaType = 0;
+        MediaKind mediaKind = MediaKind::NoMedia;
         std::uint64_t mediaId = 0;
         std::string mediaUrl;
+        bool mediaOnly = false;
         std::uint64_t sequence = 0;
+        std::vector<qq::FaceSpan> faces;
         std::size_t storageSize() const
         {
             return 2 * sizeof(Message) + senderName.capacity()
-                + text.capacity() + mediaUrl.capacity();
+                + text.capacity() + mediaUrl.capacity()
+                + faces.capacity() * sizeof(qq::FaceSpan);
         }
     };
     std::vector<Message> messages;
@@ -175,6 +182,7 @@ struct App
     ImageCache<AvatarImage, 128> userAvatars;
     ImageCache<AvatarImage, 128> groupAvatars;
     ImageCache<MediaImage, 96> thumbnails;
+    std::unordered_map<std::uint32_t, std::unique_ptr<AvatarImage>> faces;
     std::uint64_t nextMediaId = 0;
     std::size_t messageBytes = 0;
     Clock::time_point nextAvatarRetry = Clock::time_point::max();
@@ -418,32 +426,73 @@ int textWidth(App &app, XftFont *font, const std::string &text)
     return width;
 }
 
-std::vector<std::string> wrapMessageText(
-    App &app, const std::string &text, int maximumWidth)
+AvatarImage *faceFor(App &app, std::uint32_t id);
+
+struct MessageRun
 {
-    std::vector<std::string> lines;
-    std::string line;
+    std::string text;
+    AvatarImage *face = nullptr;
+    int width = 0;
+};
+
+using MessageLine = std::vector<MessageRun>;
+constexpr int kFaceSide = 18;
+
+std::vector<MessageLine> wrapMessageText(App &app, const ChatItem::Message &message,
+                                         int maximumWidth)
+{
+    std::vector<MessageLine> lines(1);
+    int lineWidth = 0;
+    std::size_t nextFace = 0;
     std::size_t offset = 0;
+    const auto &text = message.text;
     while (offset < text.size()) {
         const std::size_t start = offset;
+        while (nextFace < message.faces.size() && message.faces[nextFace].offset < start) {
+            ++nextFace;
+        }
+        if (nextFace < message.faces.size() && message.faces[nextFace].offset == start
+            && std::string_view(text).substr(start).starts_with(qq::facePlaceholder)) {
+            if (auto *face = faceFor(app, message.faces[nextFace].id)) {
+                if (lineWidth + kFaceSide > maximumWidth && lineWidth != 0) {
+                    lines.emplace_back();
+                    lineWidth = 0;
+                }
+                lines.back().push_back({{}, face, kFaceSide});
+                lineWidth += kFaceSide;
+                offset += qq::facePlaceholder.size();
+                ++nextFace;
+                continue;
+            }
+            ++nextFace;
+        }
         const std::uint32_t character = decodeUtf8(text, offset);
         if (character == '\n') {
-            lines.push_back(std::move(line));
-            line.clear();
+            lines.emplace_back();
+            lineWidth = 0;
             continue;
         }
-        const std::string next =
-            line + text.substr(start, offset - start);
-        if (!line.empty()
-            && textWidth(app, app.bodyFont, next) > maximumWidth) {
-            lines.push_back(std::move(line));
-            line = text.substr(start, offset - start);
-        } else {
-            line = next;
+        auto piece = text.substr(start, offset - start);
+        auto &line = lines.back();
+        if (!line.empty() && !line.back().face) {
+            const auto combined = line.back().text + piece;
+            const auto width = textWidth(app, app.bodyFont, combined);
+            if (lineWidth - line.back().width + width <= maximumWidth) {
+                lineWidth += width - line.back().width;
+                line.back() = {combined, nullptr, width};
+                continue;
+            }
+            lines.emplace_back();
+            lineWidth = 0;
         }
+        const auto width = textWidth(app, app.bodyFont, piece);
+        if (lineWidth != 0 && lineWidth + width > maximumWidth) {
+            lines.emplace_back();
+            lineWidth = 0;
+        }
+        lines.back().push_back({std::move(piece), nullptr, width});
+        lineWidth += width;
     }
-    lines.push_back(std::move(line));
-    if (lines.empty()) lines.emplace_back();
     return lines;
 }
 
@@ -559,7 +608,8 @@ std::unique_ptr<AvatarImage> makeAvatar(
             const std::uint32_t green = rgba[source + 1];
             const std::uint32_t blue = rgba[source + 2];
             result->pixels[static_cast<std::size_t>(y) * side + x] =
-                (red << 16) | (green << 8) | blue;
+                (static_cast<std::uint32_t>(rgba[source + 3]) << 24)
+                | (red << 16) | (green << 8) | blue;
         }
     }
     result->image = XCreateImage(app.display, app.visual,
@@ -575,6 +625,48 @@ std::unique_ptr<AvatarImage> makeAvatar(
     result->image->blue_mask = 0xff;
     png_image_free(&image);
     return result;
+}
+
+AvatarImage *faceFor(App &app, std::uint32_t id)
+{
+    if (id > 4095) return nullptr;
+    const auto [entry, inserted] = app.faces.try_emplace(id);
+    if (!inserted) return entry->second.get();
+    static const auto directory = [] {
+        std::error_code error;
+        const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+        return error ? std::filesystem::path{} : executable.parent_path() / "qq-faces";
+    }();
+    if (directory.empty()) return nullptr;
+    const auto path = directory / (std::to_string(id) + ".png");
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error || size == 0 || size > 64 * 1024) return nullptr;
+    std::ifstream file(path, std::ios::binary);
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(size));
+    if (file.read(reinterpret_cast<char *>(bytes.data()), bytes.size())) {
+        entry->second = makeAvatar(app, bytes, kFaceSide);
+    }
+    return entry->second.get();
+}
+
+void drawFace(App &app, const AvatarImage &face, int x, int y, unsigned long background)
+{
+    const auto bg = static_cast<std::uint32_t>(background);
+    std::array<std::uint32_t, kFaceSide * kFaceSide> blended{};
+    for (std::size_t i = 0; i < blended.size(); ++i) {
+        const auto foreground = face.pixels[i];
+        const auto factor = foreground >> 24;
+        const auto rest = 255 - factor;
+        for (const unsigned shift : {0, 8, 16}) {
+            const auto value = (((foreground >> shift) & 255) * factor
+                                + ((bg >> shift) & 255) * rest + 127) / 255;
+            blended[i] |= value << shift;
+        }
+    }
+    XImage image = *face.image;
+    image.data = reinterpret_cast<char *>(blended.data());
+    XPutImage(app.display, app.canvas, app.gc, &image, 0, 0, x, y, kFaceSide, kFaceSide);
 }
 
 std::unique_ptr<MediaImage> makeMediaImage(
@@ -845,7 +937,7 @@ void renderMain(App &app)
             {
                 const ChatItem::Message *message = nullptr;
                 MediaImage *media = nullptr;
-                std::vector<std::string> lines;
+                std::vector<MessageLine> lines;
                 std::string sender;
                 int width = 0;
                 int height = 0;
@@ -865,9 +957,8 @@ void renderMain(App &app)
                 BubbleLayout bubble;
                 bubble.message = &*iterator;
                 bubble.media = app.thumbnails.get(iterator->mediaId);
-                if (!bubble.media) {
-                    bubble.lines =
-                        wrapMessageText(app, iterator->text, 390);
+                if (!bubble.media || !iterator->mediaOnly) {
+                    bubble.lines = wrapMessageText(app, *iterator, 390);
                 }
                 if (!iterator->outgoing) {
                     bubble.sender = iterator->senderName;
@@ -881,18 +972,17 @@ void renderMain(App &app)
                 int maximumLineWidth =
                     bubble.media ? bubble.media->width : 0;
                 for (const auto &line : bubble.lines) {
-                    maximumLineWidth = std::max(
-                        maximumLineWidth,
-                        textWidth(app, app.bodyFont, line));
+                    int lineWidth = 0;
+                    for (const auto &run : line) lineWidth += run.width;
+                    maximumLineWidth = std::max(maximumLineWidth, lineWidth);
                 }
                 bubble.width =
                     std::clamp(maximumLineWidth + 32, 120, 430);
                 const int mediaHeight =
                     bubble.media ? bubble.media->height + 16 : 0;
-                bubble.height =
-                    std::max(static_cast<int>(bubble.lines.size()) * 20 + 20,
-                             mediaHeight)
-                    + (bubble.sender.empty() ? 0 : 18);
+                bubble.height = static_cast<int>(bubble.lines.size()) * 20
+                    + (bubble.lines.empty() ? 0 : bubble.media ? 10 : 20)
+                    + mediaHeight + (bubble.sender.empty() ? 0 : 18);
                 const int consumed = bubble.height + 10;
                 if (!bubbles.empty()
                     && usedHeight + consumed > availableHeight) {
@@ -948,15 +1038,15 @@ void renderMain(App &app)
                     drawAvatar(app, selfAvatar, kMainWidth - 24,
                                bubbleY + 24, 18, "我");
                 }
+                const auto bubbleColor = incoming ? kMainPanel : kAccent;
                 fillRoundedRect(app, bubbleX, bubbleY, bubble.width,
-                                bodyHeight, 14,
-                                incoming ? kMainPanel : kAccent);
+                                bodyHeight, 14, bubbleColor);
                 if (bubble.media && bubble.media->image) {
                     XPutImage(app.display, app.canvas, app.gc,
                               bubble.media->image, 0, 0,
                               bubbleX + 8, bubbleY + 8,
                               bubble.media->width, bubble.media->height);
-                    if (message.mediaType == 3) {
+                    if (message.mediaKind == MediaKind::Video) {
                         const int centerX =
                             bubbleX + 8 + bubble.media->width / 2;
                         const int centerY =
@@ -973,14 +1063,18 @@ void renderMain(App &app)
                         XFillPolygon(app.display, app.canvas, app.gc,
                                      triangle, 3, Convex, CoordModeOrigin);
                     }
-                } else {
-                    int textY = bubbleY + 24;
-                    for (const auto &line : bubble.lines) {
-                        drawText(app, app.bodyFont,
-                                 incoming ? app.textColor : app.buttonColor,
-                                 bubbleX + 16, textY, line);
-                        textY += 20;
+                }
+                int textY = bubbleY + (bubble.media ? bubble.media->height + 34 : 24);
+                for (const auto &line : bubble.lines) {
+                    int textX = bubbleX + 16;
+                    for (const auto &run : line) {
+                        if (run.face) drawFace(app, *run.face, textX, textY - 15, bubbleColor);
+                        else drawText(app, app.bodyFont,
+                                      incoming ? app.textColor : app.buttonColor,
+                                      textX, textY, run.text);
+                        textX += run.width;
                     }
+                    textY += 20;
                 }
                 y += bubble.height + 10;
             }
@@ -1281,8 +1375,9 @@ int main()
                                const std::string &chatName,
                                const std::string &senderName,
                                const std::string &text, bool outgoing,
-                               bool history, int mediaType,
-                               const std::string &mediaUrl, std::uint64_t sequence) {
+                               bool history, MediaKind mediaKind,
+                               const std::string &mediaUrl, bool mediaOnly,
+                               std::uint64_t sequence, std::vector<qq::FaceSpan> faces) {
         if (chatUin == 0) return;
         if (time <= 0) time = static_cast<std::int64_t>(std::time(nullptr));
         auto iterator = findChat(app, chatUin, type);
@@ -1324,7 +1419,8 @@ int main()
             near, until,
             [&](const ChatItem::Message &message) {
                 if (message.outgoing != outgoing || message.fromUin != fromUin
-                    || message.text != text || message.mediaUrl != mediaUrl) return false;
+                    || message.text != text || message.faces != faces
+                    || message.mediaUrl != mediaUrl) return false;
                 if (message.sequence && sequence) return message.sequence == sequence;
                 return true;
             });
@@ -1340,7 +1436,8 @@ int main()
                 }
             }
             ChatItem::Message message{outgoing, fromUin, std::move(sender), text, time,
-                 mediaType, mediaUrl.empty() ? 0 : ++app.nextMediaId, mediaUrl, sequence};
+                 mediaKind, mediaUrl.empty() ? 0 : ++app.nextMediaId, mediaUrl,
+                 mediaOnly, sequence, std::move(faces)};
             const auto size = message.storageSize();
             if (app.messageBytes + size > kMessageCacheBytes) {
                 if (history || iterator->history.scroll != 0) {

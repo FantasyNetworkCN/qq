@@ -56,6 +56,13 @@ else()
     message(STATUS "QQ signing files are not configured. Build is enabled; QR login requires scripts/import_qq_signing.py with the QQ 3.2.36-55123 amd64 deb.")
 endif()
 
+# The checked-in face icons ship independently of the native signing module.
+file(GLOB face_icons CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/qq-faces/*.png")
+foreach(face_icon IN LISTS face_icons)
+    get_filename_component(face_name "${face_icon}" NAME)
+    configure_file("${face_icon}" "${CMAKE_CURRENT_BINARY_DIR}/qq-faces/${face_name}" COPYONLY)
+endforeach()
+
 add_library(qq_composer STATIC src/ui/composer.cpp)
 target_include_directories(qq_composer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qq_composer PUBLIC PkgConfig::PANGO)
