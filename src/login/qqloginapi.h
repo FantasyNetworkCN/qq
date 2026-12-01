@@ -111,7 +111,8 @@ public:
                         const std::string &fileName,
                         std::uint64_t fileSize);
     void loadForwarded(std::uint64_t localId, const std::string &resId,
-                       bool group);
+                       std::uint64_t chatUin, int chatType,
+                       const std::string &peerUid);
     void shutdown();
     void readEvents();
     int eventFd() const;
@@ -204,7 +205,9 @@ private:
     {
         std::uint64_t localId = 0;
         std::string resId;
-        bool group = false;
+        std::uint64_t chatUin = 0;
+        int chatType = 0;
+        std::string peerUid;
     };
     std::mutex forwardMutex_;
     std::deque<ForwardRequest> forwardRequests_;

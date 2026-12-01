@@ -149,6 +149,10 @@ struct ImageAttachment
     std::uint32_t pictureFormat = 0;
 };
 
+IncomingMessage withForwardMediaContext(IncomingMessage message,
+                                       std::uint64_t chatUin, int chatType,
+                                       const std::string &peerUid);
+
 struct BatchUploadData
 {
     std::vector<std::vector<std::uint8_t>> messageInfos;

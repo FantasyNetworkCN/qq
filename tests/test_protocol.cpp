@@ -1,4 +1,5 @@
 #include "qqcrypto.h"
+#include "qqhttp.h"
 #include "qqpacket.h"
 #include "qqqrcode.h"
 #include "qqsign.h"
@@ -888,6 +889,65 @@ void testGenericFiles()
 
 void testForwardedChatRecord()
 {
+    require(qq::http::headerValue(
+                "HTTP/1.1 302 Found\r\nLoCaTiOn: https://cdn.test/MixedCase?sig=AbC123\r\n",
+                "location") == "https://cdn.test/MixedCase?sig=AbC123",
+            "image redirect changed the signed URL's case");
+    require(qq::http::headerValue("HTTP/1.1 200 OK\r\nX-Location: wrong\r\n",
+                                  "Location").empty(),
+            "image redirect accepted an unrelated header");
+    require(qq::http::replaceQueryParameter(
+                "https://cdn.test/download?fileid=AbC&rkey=old&spec=198#part",
+                "rkey", "&rkey=NeW")
+                == "https://cdn.test/download?fileid=AbC&spec=198&rkey=NeW#part",
+            "media refresh must replace an expired key");
+    qq::wtlogin::IncomingMessage missingContext;
+    missingContext.mediaKind = qq::MediaKind::Image;
+    const auto groupContext = qq::wtlogin::withForwardMediaContext(
+        missingContext, 1234, 82, {});
+    require(groupContext.type == 82 && groupContext.chatUin == 1234,
+            "forwarded image lost its group media context");
+    const auto friendContext = qq::wtlogin::withForwardMediaContext(
+        missingContext, 5678, 166, "peer");
+    require(friendContext.type == 166 && friendContext.chatUin == 5678
+                && friendContext.fromUid == "peer",
+            "forwarded image lost its friend media context");
+    missingContext.outgoing = true;
+    const auto outgoingContext = qq::wtlogin::withForwardMediaContext(
+        missingContext, 5678, 166, "peer");
+    require(outgoingContext.toUid == "peer",
+            "forwarded outgoing image lost its recipient UID");
+    missingContext.type = 82;
+    missingContext.chatUin = 9999;
+    const auto originalContext = qq::wtlogin::withForwardMediaContext(
+        missingContext, 1234, 82, {});
+    require(originalContext.chatUin == 9999,
+            "forwarded image original group was overwritten");
+    missingContext.mediaUrl =
+        "https://multimedia.nt.qq.com.cn/download?appid=1406&fileid=AbC";
+    missingContext.fromUid = "source-uid";
+    missingContext.outgoing = false;
+    const auto forwardedPrivateImage = qq::wtlogin::withForwardMediaContext(
+        missingContext, 1234, 82, {});
+    require(forwardedPrivateImage.type == 166
+                && forwardedPrivateImage.fromUid == "source-uid",
+            "private-origin forwarded image used the group media key");
+    missingContext.type = 166;
+    missingContext.mediaUrl =
+        "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=AbC";
+    const auto forwardedGroupImage = qq::wtlogin::withForwardMediaContext(
+        missingContext, 1234, 82, {});
+    require(forwardedGroupImage.type == 82,
+            "group-origin forwarded image used the private media key");
+    missingContext.mediaUrl.clear();
+    missingContext.type = 529;
+    missingContext.fromUid = "original";
+    missingContext.outgoing = false;
+    const auto transferredContext = qq::wtlogin::withForwardMediaContext(
+        missingContext, 1234, 82, "peer");
+    require(transferredContext.type == 166 && transferredContext.fromUid == "original",
+            "forwarded private transfer lost its original media route");
+
     const std::string xml =
         "<?xml version='1.0' encoding='UTF-8' standalone=\"yes\"?> "
         "<msg serviceID=\"35\" templateID=\"1\" action=\"viewMultiMsg\" "

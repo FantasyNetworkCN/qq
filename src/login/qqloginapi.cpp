@@ -448,11 +448,13 @@ void QqLoginApi::resolveFileUrl(
 }
 
 void QqLoginApi::loadForwarded(std::uint64_t localId,
-                               const std::string &resId, bool group)
+                               const std::string &resId,
+                               std::uint64_t chatUin, int chatType,
+                               const std::string &peerUid)
 {
     if (localId == 0 || resId.empty()) return;
     const std::lock_guard lock(forwardMutex_);
-    forwardRequests_.push_back({localId, resId, group});
+    forwardRequests_.push_back({localId, resId, chatUin, chatType, peerUid});
     wakeWorker();
 }
 
@@ -1033,22 +1035,58 @@ void QqLoginApi::messageLoop()
         if (hasForward) {
             try {
                 const auto messages = session_->fetchForwardedMessages(
-                    forward.resId, forward.group);
+                    forward.resId, forward.chatType == 82);
                 for (const auto &message : messages) {
-                    qq::wtlogin::IncomingMessage outgoing = message;
+                    auto outgoing = qq::wtlogin::withForwardMediaContext(
+                        message, forward.chatUin, forward.chatType, forward.peerUid);
                     if ((outgoing.mediaKind == qq::MediaKind::Video
                          || outgoing.mediaKind == qq::MediaKind::Image)
                         && !outgoing.mediaNode.empty()) {
+                        std::string refreshedUrl;
                         try {
-                            const auto url = session_->refreshMediaUrl(outgoing);
-                            if (!url.empty()) {
-                                if (outgoing.mediaKind == qq::MediaKind::Video) {
-                                    outgoing.mediaDownloadUrl = url;
-                                } else {
-                                    outgoing.mediaUrl = url;
+                            refreshedUrl = session_->refreshMediaUrl(outgoing);
+                        } catch (const std::exception &) {
+                        }
+                        if (std::getenv("QQ_MEDIA_DEBUG")) {
+                            std::fprintf(stderr,
+                                "forward media refresh kind=%d type=%d has_chat=%d "
+                                "has_uid=%d has_node=%d has_existing_url=%d refreshed=%d\n",
+                                static_cast<int>(outgoing.mediaKind), outgoing.type,
+                                outgoing.chatUin != 0,
+                                !outgoing.fromUid.empty() || !outgoing.toUid.empty(),
+                                !outgoing.mediaNode.empty(),
+                                !outgoing.mediaUrl.empty() || !outgoing.mediaDownloadUrl.empty(),
+                                !refreshedUrl.empty());
+                        }
+                        if (refreshedUrl.empty() && forward.chatUin != 0
+                            && (forward.chatType == 82 || !forward.peerUid.empty())) {
+                            auto fallback = outgoing;
+                            fallback.type = forward.chatType;
+                            fallback.chatUin = forward.chatUin;
+                            if (fallback.type == 166) {
+                                if (fallback.outgoing) fallback.toUid = forward.peerUid;
+                                else fallback.fromUid = forward.peerUid;
+                            }
+                            if (fallback.type != outgoing.type
+                                || fallback.chatUin != outgoing.chatUin
+                                || fallback.fromUid != outgoing.fromUid
+                                || fallback.toUid != outgoing.toUid) {
+                                try {
+                                    refreshedUrl = session_->refreshMediaUrl(fallback);
+                                } catch (const std::exception &) {
+                                }
+                                if (std::getenv("QQ_MEDIA_DEBUG")) {
+                                    std::fprintf(stderr, "forward media context_retry=%d\n",
+                                                 !refreshedUrl.empty());
                                 }
                             }
-                        } catch (const std::exception &) {
+                        }
+                        if (!refreshedUrl.empty()) {
+                            if (outgoing.mediaKind == qq::MediaKind::Video) {
+                                outgoing.mediaDownloadUrl = refreshedUrl;
+                            } else {
+                                outgoing.mediaUrl = refreshedUrl;
+                            }
                         }
                     }
                     const bool needsUrl =

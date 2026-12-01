@@ -1,11 +1,13 @@
 #include "qqavatar.h"
 
+#include "qqhttp.h"
 #include "qqtcp.h"
 
 #include <jpeglib.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <png.h>
+#include <json-c/json.h>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -391,12 +393,44 @@ Bytes httpsGet(const std::string &host, const std::string &path,
     if (headerEnd == response.end()) return {};
     const std::size_t bodyOffset =
         static_cast<std::size_t>(headerEnd - response.begin()) + marker.size();
-    std::string headers(response.begin(), headerEnd);
+    const std::string originalHeaders(response.begin(), headerEnd);
+    std::string headers = originalHeaders;
     std::transform(headers.begin(), headers.end(), headers.begin(),
                    [](unsigned char character) {
                        return static_cast<char>(std::tolower(character));
                    });
     if (headers.find(" 200 ") == std::string::npos) {
+        if (std::getenv("QQ_MEDIA_DEBUG")) {
+            const auto status = headers.find(' ');
+            std::fprintf(stderr, "media download http_status=%d redirect_depth=%d\n",
+                         status == std::string::npos ? 0
+                             : std::atoi(headers.c_str() + status + 1),
+                         redirectDepth);
+            if (response.size() > bodyOffset && response.size() - bodyOffset <= 4096) {
+                const std::string body(response.begin() + bodyOffset, response.end());
+                json_object *error = json_tokener_parse(body.c_str());
+                json_object *code = nullptr;
+                if (error && json_object_is_type(error, json_type_object)
+                    && json_object_object_get_ex(error, "retcode", &code)
+                    && json_object_is_type(code, json_type_int)) {
+                    std::fprintf(stderr, "media download retcode=%lld\n",
+                                 static_cast<long long>(json_object_get_int64(code)));
+                }
+                json_object *message = nullptr;
+                if (error && json_object_is_type(error, json_type_object)
+                    && json_object_object_get_ex(error, "retmsg", &message)
+                    && json_object_is_type(message, json_type_string)) {
+                    const std::string text = json_object_get_string(message);
+                    if (text.size() <= 96
+                        && std::all_of(text.begin(), text.end(), [](unsigned char c) {
+                            return std::isalnum(c) || c == ' ' || c == '-' || c == '_';
+                        })) {
+                        std::fprintf(stderr, "media download retmsg=%s\n", text.c_str());
+                    }
+                }
+                if (error) json_object_put(error);
+            }
+        }
         const bool redirect =
             headers.find(" 301 ") != std::string::npos
             || headers.find(" 302 ") != std::string::npos
@@ -404,31 +438,7 @@ Bytes httpsGet(const std::string &host, const std::string &path,
             || headers.find(" 307 ") != std::string::npos
             || headers.find(" 308 ") != std::string::npos;
         if (!redirect || redirectDepth >= 3) return {};
-        std::string location;
-        std::size_t locationOffset = 0;
-        while (locationOffset < headers.size()) {
-            const std::size_t end = headers.find('\n', locationOffset);
-            const std::string_view line(
-                headers.data() + locationOffset,
-                (end == std::string::npos ? headers.size() : end)
-                    - locationOffset);
-            constexpr std::string_view key = "location:";
-            if (line.starts_with(key)) {
-                location = std::string(line.substr(key.size()));
-                break;
-            }
-            if (end == std::string::npos) break;
-            locationOffset = end + 1;
-        }
-        while (!location.empty()
-               && (location.front() == ' ' || location.front() == '\t')) {
-            location.erase(location.begin());
-        }
-        while (!location.empty()
-               && (location.back() == '\r' || location.back() == ' '
-                   || location.back() == '\t')) {
-            location.pop_back();
-        }
+        const std::string location = qq::http::headerValue(originalHeaders, "location");
         if (location.rfind("https://", 0) == 0) {
             const std::string remainder = location.substr(8);
             const std::size_t slash = remainder.find('/');
@@ -682,6 +692,15 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
                 }
             }
         } catch (const std::exception &) {
+        }
+        if (std::getenv("QQ_MEDIA_DEBUG")) {
+            const char *format = response.empty() ? "empty"
+                : response.size() >= 12 && std::memcmp(response.data(), "RIFF", 4) == 0
+                    && std::memcmp(response.data() + 8, "WEBP", 4) == 0 ? "webp"
+                : response.size() >= 8 && response[0] == 0x89
+                    && response[1] == 'P' ? "png" : "other";
+            std::fprintf(stderr, "media decode failed format=%s bytes=%zu preview=%d\n",
+                         format, response.size(), preview ? 1 : 0);
         }
         return {};
     };

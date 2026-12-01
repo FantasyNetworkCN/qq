@@ -1,6 +1,7 @@
 #include "qqwtlogin.h"
 
 #include "qqpacket.h"
+#include "qqhttp.h"
 #include "qqsign.h"
 
 #include <algorithm>
@@ -3876,6 +3877,26 @@ HistoryPage Session::fetchGroupMessages(
     return parseGroupHistoryResponse(response, state_.uin, endSequence, count);
 }
 
+IncomingMessage withForwardMediaContext(IncomingMessage message,
+                                       std::uint64_t chatUin, int chatType,
+                                       const std::string &peerUid)
+{
+    if (message.type == 529) message.type = 166;
+    else if (message.type != 82 && message.type != 166) message.type = chatType;
+    if (message.mediaKind == MediaKind::Image
+        && message.mediaUrl.starts_with("https://multimedia.nt.qq.com.cn/")) {
+        const auto appId = qq::http::queryValue(message.mediaUrl, "appid");
+        if (appId == "1406") message.type = 166;
+        else if (appId == "1407") message.type = 82;
+    }
+    if (message.chatUin == 0) message.chatUin = chatUin;
+    if (message.type == 166 && !peerUid.empty()) {
+        auto &targetUid = message.outgoing ? message.toUid : message.fromUid;
+        if (targetUid.empty()) targetUid = peerUid;
+    }
+    return message;
+}
+
 std::string Session::refreshMediaUrl(const IncomingMessage &message)
 {
     if (message.mediaNode.empty()) return {};
@@ -4005,15 +4026,20 @@ std::string Session::refreshMediaUrl(const IncomingMessage &message)
     }
     if (domain.empty() || path.empty()) return {};
     std::string url = "https://" + domain + path;
-    const auto append = [&](std::string value) {
-        if (value.empty()) return;
-        if (value.front() != '?' && value.front() != '&') {
-            url += url.find('?') == std::string::npos ? "?" : "&";
-        }
-        url += value;
-    };
-    append(thumbnailParameter);
-    append(rkey);
+    if (!thumbnailParameter.empty()) {
+        url = qq::http::replaceQueryParameter(std::move(url), "spec", thumbnailParameter);
+    }
+    if (!rkey.empty()) {
+        url = qq::http::replaceQueryParameter(std::move(url), "rkey", rkey);
+    }
+    if (std::getenv("QQ_MEDIA_DEBUG")) {
+        const auto ttl = readProtoUIntAt(downloadResponse, std::array{2});
+        const auto created = readProtoUIntAt(downloadResponse, std::array{4});
+        std::fprintf(stderr, "media refresh has_key=%d ttl=%llu created=%llu now=%llu\n",
+                     !rkey.empty(), static_cast<unsigned long long>(ttl.value_or(0)),
+                     static_cast<unsigned long long>(created.value_or(0)),
+                     static_cast<unsigned long long>(std::time(nullptr)));
+    }
     return url;
 }
 
