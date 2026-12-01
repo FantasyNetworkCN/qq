@@ -27,8 +27,11 @@ namespace {
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::size_t kAvatarCacheLimit = 24 * 1024 * 1024;
 constexpr std::size_t kAvatarFileLimit = 64 * 1024;
+constexpr std::size_t kMediaCacheLimit = 32 * 1024 * 1024;
+constexpr std::size_t kMediaFileLimit = 4 * 1024 * 1024;
 std::mutex avatarCacheMutex;
 std::atomic_uint avatarCacheWrites{0};
+std::atomic_uint mediaCacheWrites{0};
 
 struct JpegError
 {
@@ -78,7 +81,8 @@ Bytes readAvatarCache(const std::string &key)
     return bytes;
 }
 
-void pruneAvatarCache(const std::filesystem::path &directory)
+void pruneImageCache(const std::filesystem::path &directory,
+                     std::size_t limit)
 {
     std::vector<std::filesystem::directory_entry> entries;
     std::uintmax_t total = 0;
@@ -92,13 +96,13 @@ void pruneAvatarCache(const std::filesystem::path &directory)
             entries.push_back(entry);
         }
     }
-    if (total <= kAvatarCacheLimit) return;
+    if (total <= limit) return;
     std::sort(entries.begin(), entries.end(), [](const auto &left,
                                                  const auto &right) {
         return left.last_write_time() < right.last_write_time();
     });
     for (const auto &entry : entries) {
-        if (total <= kAvatarCacheLimit) break;
+        if (total <= limit) break;
         const auto size = entry.file_size(error);
         if (!error && std::filesystem::remove(entry.path(), error)) {
             total -= std::min<std::uintmax_t>(total, size);
@@ -128,7 +132,70 @@ void writeAvatarCache(const std::string &key, const Bytes &bytes)
         std::filesystem::remove(temporary, error);
         return;
     }
-    if (++avatarCacheWrites % 32 == 0) pruneAvatarCache(path.parent_path());
+    if (++avatarCacheWrites % 32 == 0) {
+        pruneImageCache(path.parent_path(), kAvatarCacheLimit);
+    }
+}
+
+std::uint64_t stableHash(std::string_view value)
+{
+    std::uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char byte : value) {
+        hash ^= byte;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+std::filesystem::path mediaCachePath(const std::string &key)
+{
+    const char *home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    char suffix[17]{};
+    std::snprintf(suffix, sizeof(suffix), "%016llx",
+                  static_cast<unsigned long long>(stableHash(key)));
+    return std::filesystem::path(home) / ".cache" / "qq-login-api"
+        / "image-cache" / "media" / (std::string(suffix) + ".png");
+}
+
+Bytes readMediaCache(const std::string &key)
+{
+    const auto path = mediaCachePath(key);
+    if (path.empty()) return {};
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (error || size == 0 || size > kMediaFileLimit) return {};
+    std::ifstream stream(path, std::ios::binary);
+    Bytes bytes(static_cast<std::size_t>(size));
+    if (!stream.read(reinterpret_cast<char *>(bytes.data()), size)) return {};
+    return bytes;
+}
+
+void writeMediaCache(const std::string &key, const Bytes &bytes)
+{
+    if (bytes.size() <= 8 || bytes.size() > kMediaFileLimit) return;
+    const auto path = mediaCachePath(key);
+    if (path.empty()) return;
+    std::lock_guard lock(avatarCacheMutex);
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    if (error) return;
+    const auto temporary = path.string() + ".tmp";
+    {
+        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+        if (!stream.write(reinterpret_cast<const char *>(bytes.data()),
+                          static_cast<std::streamsize>(bytes.size()))) {
+            return;
+        }
+    }
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::filesystem::remove(temporary, error);
+        return;
+    }
+    if (++mediaCacheWrites % 16 == 0) {
+        pruneImageCache(path.parent_path(), kMediaCacheLimit);
+    }
 }
 
 void onJpegError(j_common_ptr context)
@@ -169,7 +236,8 @@ Bytes decodeChunked(const Bytes &body)
 }
 
 Bytes httpsGet(const std::string &host, const std::string &path,
-              std::size_t maxResponse = 2 * 1024 * 1024)
+              std::size_t maxResponse = 2 * 1024 * 1024,
+              int redirectDepth = 0)
 {
     qq::TcpSocket socket;
     if (!socket.connect(host, 443, 8000)) return {};
@@ -191,8 +259,10 @@ Bytes httpsGet(const std::string &host, const std::string &path,
     const std::string request =
         "GET " + path + " HTTP/1.1\r\n"
         "Host: " + host + "\r\n"
-        "User-Agent: QQ-Linux-Native/3.2.36\r\n"
-        "Accept: image/jpeg,image/png\r\n"
+        "User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)\r\n"
+        "Accept: */*\r\n"
+        "Accept-Encoding: identity\r\n"
+        "Referer: https://im.qq.com/\r\n"
         "Connection: close\r\n\r\n";
     std::size_t sent = 0;
     while (sent < request.size()) {
@@ -207,12 +277,50 @@ Bytes httpsGet(const std::string &host, const std::string &path,
 
     Bytes response;
     std::array<char, 8192> buffer{};
+    bool headerParsed = false;
+    std::size_t expectedBody = 0;
+    std::size_t bodyStart = 0;
     for (;;) {
         const int count = SSL_read(connection, buffer.data(), buffer.size());
         if (count <= 0) break;
         response.insert(response.end(), buffer.begin(), buffer.begin() + count);
+        if (!headerParsed) {
+            constexpr std::string_view marker = "\r\n\r\n";
+            const auto end = std::search(response.begin(), response.end(),
+                                          marker.begin(), marker.end());
+            if (end != response.end()) {
+                headerParsed = true;
+                bodyStart =
+                    static_cast<std::size_t>(end - response.begin())
+                    + marker.size();
+                std::string headers(response.begin(), end);
+                std::transform(headers.begin(), headers.end(), headers.begin(),
+                               [](unsigned char character) {
+                                   return static_cast<char>(
+                                       std::tolower(character));
+                               });
+                if (headers.find("transfer-encoding:") == std::string::npos
+                    || headers.find("chunked") == std::string::npos) {
+                    constexpr std::string_view key = "content-length:";
+                    const std::size_t keyOffset = headers.find(key);
+                    if (keyOffset != std::string::npos) {
+                        const std::size_t valueStart = keyOffset + key.size();
+                        const std::size_t valueEnd =
+                            headers.find('\r', valueStart);
+                        expectedBody = static_cast<std::size_t>(
+                            std::strtoull(
+                                headers.c_str() + valueStart, nullptr, 10));
+                        (void)valueEnd;
+                    }
+                }
+            }
+        }
+        if (expectedBody != 0 && response.size() >= bodyStart + expectedBody) {
+            break;
+        }
         if (response.size() > maxResponse) break;
     }
+    SSL_set_quiet_shutdown(connection, 1);
     SSL_shutdown(connection);
     SSL_free(connection);
     if (response.size() > maxResponse) return {};
@@ -228,7 +336,52 @@ Bytes httpsGet(const std::string &host, const std::string &path,
                    [](unsigned char character) {
                        return static_cast<char>(std::tolower(character));
                    });
-    if (headers.find(" 200 ") == std::string::npos) return {};
+    if (headers.find(" 200 ") == std::string::npos) {
+        const bool redirect =
+            headers.find(" 301 ") != std::string::npos
+            || headers.find(" 302 ") != std::string::npos
+            || headers.find(" 303 ") != std::string::npos
+            || headers.find(" 307 ") != std::string::npos
+            || headers.find(" 308 ") != std::string::npos;
+        if (!redirect || redirectDepth >= 3) return {};
+        std::string location;
+        std::size_t locationOffset = 0;
+        while (locationOffset < headers.size()) {
+            const std::size_t end = headers.find('\n', locationOffset);
+            const std::string_view line(
+                headers.data() + locationOffset,
+                (end == std::string::npos ? headers.size() : end)
+                    - locationOffset);
+            constexpr std::string_view key = "location:";
+            if (line.starts_with(key)) {
+                location = std::string(line.substr(key.size()));
+                break;
+            }
+            if (end == std::string::npos) break;
+            locationOffset = end + 1;
+        }
+        while (!location.empty()
+               && (location.front() == ' ' || location.front() == '\t')) {
+            location.erase(location.begin());
+        }
+        while (!location.empty()
+               && (location.back() == '\r' || location.back() == ' '
+                   || location.back() == '\t')) {
+            location.pop_back();
+        }
+        if (location.rfind("https://", 0) == 0) {
+            const std::string remainder = location.substr(8);
+            const std::size_t slash = remainder.find('/');
+            if (slash != std::string::npos) {
+                return httpsGet(remainder.substr(0, slash),
+                                remainder.substr(slash), maxResponse,
+                                redirectDepth + 1);
+            }
+        } else if (location.starts_with('/')) {
+            return httpsGet(host, location, maxResponse, redirectDepth + 1);
+        }
+        return {};
+    }
     Bytes body(response.begin() + bodyOffset, response.end());
     if (headers.find("transfer-encoding: chunked") != std::string::npos) {
         body = decodeChunked(body);
@@ -379,6 +532,12 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
     const std::string host = remainder.substr(0, slash);
     std::string path = remainder.substr(slash);
     auto original = path;
+    const std::string stablePath = path.substr(0, path.find('?'));
+    const std::string cacheKey =
+        std::string(preview ? "full:" : "thumb:") + stablePath;
+    if (auto cached = readMediaCache(cacheKey); !cached.empty()) {
+        return cached;
+    }
     if (preview) {
         // The NT media parser supplies a spec for the small cover. Let the
         // CDN select the full-size image first, retaining the signed query.
@@ -397,11 +556,13 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
         }
     }
     constexpr std::size_t previewLimit = 8 * 1024 * 1024;
-    const auto decode = [](Bytes response) -> Bytes {
+    const auto decode = [&](Bytes response) -> Bytes {
         try {
             if (response.size() >= 3 && response[0] == 0xff
                 && response[1] == 0xd8 && response[2] == 0xff) {
-                return decodeJpeg(response, 1600);
+                auto png = decodeJpeg(response, 1600);
+                writeMediaCache(cacheKey, png);
+                return png;
             }
             if (response.size() >= 8 && response[0] == 0x89
                 && response[1] == 'P' && response[2] == 'N'
@@ -412,7 +573,10 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
                 const bool fits =
                     static_cast<std::uint64_t>(png.width) * png.height <= 4 * 1024 * 1024;
                 png_image_free(&png);
-                if (fits) return response;
+                if (fits) {
+                    writeMediaCache(cacheKey, response);
+                    return response;
+                }
             }
         } catch (const std::exception &) {
         }
