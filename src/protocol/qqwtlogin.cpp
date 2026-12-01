@@ -1919,6 +1919,20 @@ struct UploadedImage
     Bytes compat;
 };
 
+struct PreparedImageUpload
+{
+    UploadedImage uploaded;
+    std::string ukey;
+    std::string fileUuid;
+    HighwayEndpoint endpoint;
+    Bytes extend;
+    Bytes data;
+    bool group = false;
+    std::uint64_t uin = 0;
+    Bytes a2;
+    std::uint32_t appId = 0;
+};
+
 Bytes buildOidbEnvelope(std::uint32_t command, std::uint32_t service,
                         const Bytes &body)
 {
@@ -1932,10 +1946,10 @@ Bytes buildOidbEnvelope(std::uint32_t command, std::uint32_t service,
     return oidb.take();
 }
 
-UploadedImage uploadImage(Session &session, std::uint64_t peerUin,
-                          const std::string &peerUid, const Bytes &image,
-                          int type, std::uint32_t width, std::uint32_t height,
-                          std::uint32_t pictureFormat)
+PreparedImageUpload prepareImageUpload(
+    Session &session, std::uint64_t peerUin, const std::string &peerUid,
+    const Bytes &image, int type, std::uint32_t width, std::uint32_t height,
+    std::uint32_t pictureFormat)
 {
     const bool group = type == 82;
     const std::string md5 = digestHex(image, EVP_md5());
@@ -2081,20 +2095,129 @@ UploadedImage uploadImage(Session &session, std::uint64_t peerUin,
     const auto compat = readProtoStringAt(upload, std::array{8});
     uploaded.compat.assign(compat.begin(), compat.end());
 
-    if (!ukey.empty()) {
-        const Bytes messageInfo(uploadInfoBytes.begin(), uploadInfoBytes.end());
-        const std::string fileUuid = readProtoStringAt(
-            messageInfo, std::array{1, 1, 2});
-        if (fileUuid.empty()
-            || !uploadHighway(session, ukey, messageInfo, fileUuid, upload,
-                              image, group)) {
-            throw std::runtime_error("QQ image highway upload failed");
-        }
-    }
     if (uploaded.messageInfo.empty()) {
         throw std::runtime_error("QQ image upload returned no message metadata");
     }
-    return uploaded;
+    PreparedImageUpload prepared;
+    prepared.uploaded = std::move(uploaded);
+    prepared.ukey = ukey;
+    prepared.data = image;
+    prepared.group = group;
+    prepared.uin = session.state().uin;
+    prepared.a2 = session.state().a2;
+    prepared.appId = session.appInfo().appId;
+    if (!prepared.ukey.empty()) {
+        const Bytes messageInfo(
+            prepared.uploaded.messageInfo.begin(),
+            prepared.uploaded.messageInfo.end());
+        prepared.fileUuid = readProtoStringAt(
+            messageInfo, std::array{1, 1, 2});
+        if (prepared.fileUuid.empty()) {
+            throw std::runtime_error("QQ image upload returned no file UUID");
+        }
+        prepared.endpoint = fetchHighwayEndpoint(session);
+        const Bytes fileSha1 = digest(prepared.data, EVP_sha1());
+        prepared.extend = buildHighwayExtend(
+            prepared.ukey, messageInfo, prepared.fileUuid, fileSha1, upload);
+    }
+    return prepared;
+}
+
+bool uploadPreparedImage(const PreparedImageUpload &prepared)
+{
+    if (prepared.ukey.empty()) return true;
+    const Bytes fileMd5 = digest(prepared.data, EVP_md5());
+    constexpr std::size_t chunkSize = 1024 * 1024;
+    std::uint32_t sequence = 0;
+    for (std::size_t offset = 0; offset < prepared.data.size();
+         offset += chunkSize) {
+        const std::size_t length =
+            std::min(chunkSize, prepared.data.size() - offset);
+        const Bytes chunk(prepared.data.begin() + offset,
+                          prepared.data.begin() + offset + length);
+        const Bytes chunkMd5 = digest(chunk, EVP_md5());
+        BinaryWriter base;
+        writeProtoUInt(base, 1, 1);
+        writeProtoString(base, 2, std::to_string(prepared.uin));
+        writeProtoString(base, 3, "PicUp.DataUp");
+        writeProtoUInt(base, 4, ++sequence);
+        writeProtoUInt(base, 6, prepared.appId);
+        writeProtoUInt(base, 7, 16);
+        writeProtoUInt(base, 8, prepared.group ? 1004 : 1003);
+        BinaryWriter segment;
+        writeProtoUInt(segment, 2, prepared.data.size());
+        writeProtoUInt(segment, 3, offset);
+        writeProtoUInt(segment, 4, length);
+        writeProtoString(
+            segment, 6,
+            std::string(prepared.endpoint.ticket.begin(),
+                        prepared.endpoint.ticket.end()));
+        writeProtoString(
+            segment, 8, std::string(chunkMd5.begin(), chunkMd5.end()));
+        writeProtoString(
+            segment, 9, std::string(fileMd5.begin(), fileMd5.end()));
+        BinaryWriter signature;
+        writeProtoUInt(signature, 1, 8);
+        writeProtoString(
+            signature, 2,
+            std::string(prepared.a2.begin(), prepared.a2.end()));
+        writeProtoUInt(signature, 3, prepared.appId);
+        BinaryWriter head;
+        writeProtoMessage(head, 1, base.data());
+        writeProtoMessage(head, 2, segment.data());
+        if (!prepared.extend.empty()) writeProtoMessage(head, 3, prepared.extend);
+        writeProtoUInt(head, 4, 0);
+        const Bytes headBytes = head.take();
+        Bytes request(9 + headBytes.size() + chunk.size() + 1);
+        std::size_t cursor = 0;
+        request[cursor++] = 0x28;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            request[cursor++] =
+                static_cast<std::uint8_t>((headBytes.size() >> shift) & 0xff);
+        }
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            request[cursor++] =
+                static_cast<std::uint8_t>((chunk.size() >> shift) & 0xff);
+        }
+        std::copy(headBytes.begin(), headBytes.end(), request.begin() + cursor);
+        cursor += headBytes.size();
+        std::copy(chunk.begin(), chunk.end(), request.begin() + cursor);
+        cursor += chunk.size();
+        request[cursor] = 0x29;
+        const std::string path =
+            "/cgi-bin/httpconn?htcmd=0x6FF0087&uin="
+            + std::to_string(prepared.uin);
+        const Bytes response = httpPostInsecure(
+            prepared.endpoint.host, prepared.endpoint.port, path, request,
+            nullptr);
+        if (response.size() < 10 || response.front() != 0x28
+            || response.back() != 0x29) {
+            return false;
+        }
+        const std::size_t headLength =
+            (static_cast<std::size_t>(response[1]) << 24)
+            | (static_cast<std::size_t>(response[2]) << 16)
+            | (static_cast<std::size_t>(response[3]) << 8) | response[4];
+        if (headLength == 0 || headLength + 10 > response.size()) return false;
+        const Bytes responseHead(response.begin() + 9,
+                                 response.begin() + 9 + headLength);
+        const auto errorCode = readProtoUIntAt(responseHead, std::array{3});
+        if (errorCode && *errorCode != 0) return false;
+    }
+    return true;
+}
+
+UploadedImage uploadImage(Session &session, std::uint64_t peerUin,
+                          const std::string &peerUid, const Bytes &image,
+                          int type, std::uint32_t width, std::uint32_t height,
+                          std::uint32_t pictureFormat)
+{
+    PreparedImageUpload prepared = prepareImageUpload(
+        session, peerUin, peerUid, image, type, width, height, pictureFormat);
+    if (!uploadPreparedImage(prepared)) {
+        throw std::runtime_error("QQ image highway upload failed");
+    }
+    return std::move(prepared.uploaded);
 }
 
 Bytes buildSendImagePayload(std::uint64_t peerUin, const std::string &peerUid,
@@ -2878,6 +3001,87 @@ std::uint64_t Session::sendBatchMessage(
     if (result != 0) {
         throw std::runtime_error(error.empty()
                                      ? "QQ batch send failed: "
+                                           + std::to_string(result)
+                                     : error);
+    }
+    return sequence;
+}
+
+std::future<BatchUploadData> Session::beginBatchImageUpload(
+    std::uint64_t peerUin, const std::string &peerUid,
+    const std::vector<ImageAttachment> &images, int type)
+{
+    std::vector<PreparedImageUpload> prepared;
+    prepared.reserve(images.size());
+    for (const auto &image : images) {
+        prepared.push_back(prepareImageUpload(
+            *this, peerUin, peerUid, image.bytes, type,
+            image.width, image.height, image.pictureFormat));
+    }
+    return std::async(
+        std::launch::async,
+        [prepared = std::move(prepared)]() mutable {
+            BatchUploadData data;
+            data.messageInfos.reserve(prepared.size());
+            data.compats.reserve(prepared.size());
+            for (auto &image : prepared) {
+                if (!uploadPreparedImage(image)) {
+                    throw std::runtime_error("QQ image highway upload failed");
+                }
+                data.messageInfos.push_back(
+                    std::move(image.uploaded.messageInfo));
+                data.compats.push_back(std::move(image.uploaded.compat));
+            }
+            return data;
+        });
+}
+
+std::uint64_t Session::sendPreparedBatchMessage(
+    std::uint64_t peerUin, const std::string &peerUid,
+    const std::string &text, const BatchUploadData &uploaded, int type)
+{
+    const bool group = type == 82;
+    if (peerUin == 0 || uploaded.messageInfos.empty()
+        || (!group && peerUid.empty())) {
+        throw std::invalid_argument("invalid QQ prepared batch message");
+    }
+    std::vector<UploadedImage> images;
+    images.reserve(uploaded.messageInfos.size());
+    for (std::size_t index = 0; index < uploaded.messageInfos.size(); ++index) {
+        images.push_back({
+            uploaded.messageInfos[index],
+            index < uploaded.compats.size()
+                ? uploaded.compats[index] : Bytes{},
+        });
+    }
+    const Bytes randomBytes = crypto::randomBytes(4);
+    const std::uint32_t random =
+        (static_cast<std::uint32_t>(randomBytes[0]) << 24)
+        | (static_cast<std::uint32_t>(randomBytes[1]) << 16)
+        | (static_cast<std::uint32_t>(randomBytes[2]) << 8) | randomBytes[3];
+    const std::uint64_t clientSequence =
+        (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
+    const Bytes payload = buildSendBatchPayload(
+        peerUin, peerUid, text, images, clientSequence, random, group);
+    const Bytes response =
+        requestService("MessageSvc.PbSendMsg", payload);
+    std::int32_t result = 0;
+    std::string error;
+    std::uint64_t sequence = clientSequence;
+    for (const auto &field : parseProtoFields(response)) {
+        if (field.number == 1 && field.wire == 0) {
+            result = static_cast<std::int32_t>(field.value);
+        } else if (field.number == 2 && field.wire == 2) {
+            error.assign(field.data.begin(), field.data.end());
+        } else if (field.number == 11 && field.wire == 0) {
+            sequence = field.value;
+        } else if (field.number == 14 && field.wire == 0 && field.value != 0) {
+            sequence = field.value;
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error(error.empty()
+                                     ? "QQ prepared batch send failed: "
                                            + std::to_string(result)
                                      : error);
     }

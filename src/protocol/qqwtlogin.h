@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <optional>
 #include <string>
@@ -140,6 +141,12 @@ struct ImageAttachment
     std::uint32_t pictureFormat = 0;
 };
 
+struct BatchUploadData
+{
+    std::vector<std::vector<std::uint8_t>> messageInfos;
+    std::vector<std::vector<std::uint8_t>> compats;
+};
+
 struct HistoryPage
 {
     std::vector<IncomingMessage> messages;
@@ -209,6 +216,12 @@ public:
         std::uint64_t peerUin, const std::string &peerUid,
         const std::string &text, const std::vector<ImageAttachment> &images,
         int type);
+    std::future<BatchUploadData> beginBatchImageUpload(
+        std::uint64_t peerUin, const std::string &peerUid,
+        const std::vector<ImageAttachment> &images, int type);
+    std::uint64_t sendPreparedBatchMessage(
+        std::uint64_t peerUin, const std::string &peerUid,
+        const std::string &text, const BatchUploadData &uploaded, int type);
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload);
     void pumpIncoming(int timeoutMs = 0);

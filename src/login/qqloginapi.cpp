@@ -756,15 +756,56 @@ void QqLoginApi::messageLoop()
     using Clock = std::chrono::steady_clock;
     constexpr auto historyInterval = std::chrono::milliseconds(300);
     auto nextHistoryAt = Clock::time_point::min();
+    struct PendingBatch
+    {
+        OutgoingMessage message;
+        std::future<qq::wtlogin::BatchUploadData> future;
+    };
+    std::optional<PendingBatch> pendingBatch;
     while (!stopRequested_ && !restartRequested_ && !cancelRequested_) {
+        if (pendingBatch
+            && pendingBatch->future.wait_for(std::chrono::milliseconds(0))
+                == std::future_status::ready) {
+            try {
+                const auto upload = pendingBatch->future.get();
+                const std::uint64_t sequence =
+                    session_->sendPreparedBatchMessage(
+                        pendingBatch->message.uin, pendingBatch->message.uid,
+                        pendingBatch->message.text, upload,
+                        pendingBatch->message.type);
+                emitEvent(
+                    "image_sent\t" + std::to_string(pendingBatch->message.uin)
+                    + "\t" + std::to_string(pendingBatch->message.type)
+                    + "\t" + std::to_string(pendingBatch->message.localId)
+                    + "\t" + std::to_string(sequence));
+            } catch (const std::exception &error) {
+                emitEvent(
+                    "image_send_error\t"
+                    + std::to_string(pendingBatch->message.uin) + "\t"
+                    + std::to_string(pendingBatch->message.type) + "\t"
+                    + std::to_string(pendingBatch->message.localId) + "\t"
+                    + cleanField(error.what()));
+            }
+            pendingBatch.reset();
+        }
         OutgoingMessage outgoing;
         bool hasOutgoing = false;
         {
             const std::lock_guard lock(outgoingMutex_);
             if (!outgoing_.empty()) {
-                outgoing = std::move(outgoing_.front());
-                outgoing_.pop_front();
-                hasOutgoing = true;
+                auto selected = outgoing_.begin();
+                if (pendingBatch) {
+                    selected = std::find_if(
+                        outgoing_.begin(), outgoing_.end(),
+                        [](const OutgoingMessage &message) {
+                            return !message.batchMessage;
+                        });
+                }
+                if (selected != outgoing_.end()) {
+                    outgoing = std::move(*selected);
+                    outgoing_.erase(selected);
+                    hasOutgoing = true;
+                }
             }
         }
         if (hasOutgoing) {
@@ -777,43 +818,10 @@ void QqLoginApi::messageLoop()
                             std::move(image.bytes), image.width, image.height,
                             image.pictureFormat});
                     }
-                    session_->setIncomingHandler(
-                        [this](const std::string &command,
-                               const std::vector<std::uint8_t> &payload) {
-                            if (command
-                                != "trpc.msg.olpush.OlPushService.MsgPush") {
-                                return false;
-                            }
-                            try {
-                                const auto message =
-                                    qq::wtlogin::Session::parseMessagePush(
-                                        payload, session_->state().uin);
-                                if (message.chatUin != 0
-                                    && (!message.text.empty() || message.reply)
-                                    && message.fromUin != 0
-                                    && message.text != "[已删除]") {
-                                    emitIncomingMessage(message, false);
-                                }
-                                return true;
-                            } catch (const std::exception &) {
-                                return false;
-                            }
-                        });
-                    std::uint64_t sequence = 0;
-                    try {
-                        sequence = session_->sendBatchMessage(
-                            outgoing.uin, outgoing.uid, outgoing.text,
-                            attachments, outgoing.type);
-                        session_->setIncomingHandler({});
-                    } catch (...) {
-                        session_->setIncomingHandler({});
-                        throw;
-                    }
-                    emitEvent("image_sent\t"
-                              + std::to_string(outgoing.uin) + "\t"
-                              + std::to_string(outgoing.type) + "\t"
-                              + std::to_string(outgoing.localId) + "\t"
-                              + std::to_string(sequence));
+                    auto uploadFuture = session_->beginBatchImageUpload(
+                        outgoing.uin, outgoing.uid, attachments, outgoing.type);
+                    pendingBatch.emplace(std::move(outgoing),
+                                         std::move(uploadFuture));
                 } else if (outgoing.imageMessage) {
                     const std::uint64_t sequence = outgoing.type == 82
                         ? session_->sendGroupImageMessage(
@@ -861,7 +869,7 @@ void QqLoginApi::messageLoop()
 
         HistoryRequest history;
         bool hasHistory = false;
-        int idleWait = 400;
+        int idleWait = pendingBatch ? 50 : 400;
         {
             const std::lock_guard lock(historyMutex_);
             if (!historyRequests_.empty()) {
