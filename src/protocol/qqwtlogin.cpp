@@ -1654,7 +1654,8 @@ Bytes buildSendTextPayload(std::uint64_t peerUin, const std::string &peerUid,
 }
 
 Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
-                       const std::string &path, const Bytes &body)
+                       const std::string &path, const Bytes &body,
+                       Session *session)
 {
     qq::TcpSocket socket;
     if (!socket.connect(host, port, 15000)) return {};
@@ -1670,9 +1671,15 @@ Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
     payload.insert(payload.end(), body.begin(), body.end());
     if (!socket.writeAll(payload)) return {};
     Bytes response;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;) {
+        if (session) session->pumpIncoming(0);
+        if (std::chrono::steady_clock::now() >= deadline) break;
         pollfd descriptor{socket.nativeHandle(), POLLIN, 0};
-        if (::poll(&descriptor, 1, 15000) <= 0) break;
+        const int ready = ::poll(&descriptor, 1, 100);
+        if (ready < 0) break;
+        if (ready == 0) continue;
         std::array<std::uint8_t, 16384> buffer{};
         const ssize_t count = ::read(socket.nativeHandle(), buffer.data(),
                                      buffer.size());
@@ -1888,7 +1895,7 @@ bool uploadHighway(Session &session, const std::string &ukey,
             "/cgi-bin/httpconn?htcmd=0x6FF0087&uin="
             + std::to_string(session.state().uin);
         const Bytes response = httpPostInsecure(
-            endpoint.host, endpoint.port, path, request);
+            endpoint.host, endpoint.port, path, request, &session);
         if (response.size() < 10 || response.front() != 0x28
             || response.back() != 0x29) {
             return false;
@@ -3191,6 +3198,24 @@ bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload)
     command = std::move(response.command);
     payload = std::move(response.payload);
     return true;
+}
+
+void Session::setIncomingHandler(
+    std::function<bool(const std::string &, const Bytes &)> handler)
+{
+    incomingHandler_ = std::move(handler);
+}
+
+void Session::pumpIncoming(int timeoutMs)
+{
+    if (!socket_.isOpen() || !socket_.waitReadable(timeoutMs)) return;
+    ServiceMessage response =
+        parseD2ServiceFrame(receiveServiceFrame(), state_);
+    if (incomingHandler_
+        && incomingHandler_(response.command, response.payload)) {
+        return;
+    }
+    queuePush(response.command, response.payload);
 }
 
 IncomingMessage Session::parseMessagePush(const Bytes &payload,

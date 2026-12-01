@@ -7,6 +7,7 @@
 #include "qqsign.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -210,6 +211,10 @@ public:
         int type);
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload);
+    void pumpIncoming(int timeoutMs = 0);
+    void setIncomingHandler(
+        std::function<bool(const std::string &,
+                           const std::vector<std::uint8_t> &)> handler);
     HistoryPage fetchDirectMessages(
         const std::string &peerUid, HistoryCursor cursor, std::uint32_t count = 30);
     HistoryPage fetchGroupMessages(
@@ -242,6 +247,8 @@ private:
     TcpSocket socket_;
     int sequence_ = 0;
     std::vector<std::pair<std::string, std::vector<std::uint8_t>>> pendingServices_;
+    std::function<bool(const std::string &,
+                       const std::vector<std::uint8_t> &)> incomingHandler_;
 };
 
 std::vector<std::uint8_t> buildQrRequest(const AppInfo &appInfo,

@@ -777,9 +777,38 @@ void QqLoginApi::messageLoop()
                             std::move(image.bytes), image.width, image.height,
                             image.pictureFormat});
                     }
-                    const std::uint64_t sequence = session_->sendBatchMessage(
-                        outgoing.uin, outgoing.uid, outgoing.text,
-                        attachments, outgoing.type);
+                    session_->setIncomingHandler(
+                        [this](const std::string &command,
+                               const std::vector<std::uint8_t> &payload) {
+                            if (command
+                                != "trpc.msg.olpush.OlPushService.MsgPush") {
+                                return false;
+                            }
+                            try {
+                                const auto message =
+                                    qq::wtlogin::Session::parseMessagePush(
+                                        payload, session_->state().uin);
+                                if (message.chatUin != 0
+                                    && (!message.text.empty() || message.reply)
+                                    && message.fromUin != 0
+                                    && message.text != "[已删除]") {
+                                    emitIncomingMessage(message, false);
+                                }
+                                return true;
+                            } catch (const std::exception &) {
+                                return false;
+                            }
+                        });
+                    std::uint64_t sequence = 0;
+                    try {
+                        sequence = session_->sendBatchMessage(
+                            outgoing.uin, outgoing.uid, outgoing.text,
+                            attachments, outgoing.type);
+                        session_->setIncomingHandler({});
+                    } catch (...) {
+                        session_->setIncomingHandler({});
+                        throw;
+                    }
                     emitEvent("image_sent\t"
                               + std::to_string(outgoing.uin) + "\t"
                               + std::to_string(outgoing.type) + "\t"
