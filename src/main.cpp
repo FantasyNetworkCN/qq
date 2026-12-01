@@ -832,20 +832,22 @@ bool initX11(App &app)
     app.selectionProperty =
         XInternAtom(app.display, "QQ_SELECTION", False);
     app.inputMethod = XOpenIM(app.display, nullptr, nullptr, nullptr);
-    unsigned long inputEvents = KeyPressMask | KeyReleaseMask;
+    unsigned long inputMethodEvents = 0;
     if (app.inputMethod) {
         app.inputContext = XCreateIC(
             app.inputMethod, XNInputStyle,
             XIMPreeditNothing | XIMStatusNothing, XNClientWindow,
             app.window, XNFocusWindow, app.window, nullptr);
         if (app.inputContext) {
-            XGetICValues(app.inputContext, XNFilterEvents, &inputEvents, nullptr);
+            XGetICValues(app.inputContext, XNFilterEvents, &inputMethodEvents,
+                         nullptr);
             XSetICFocus(app.inputContext);
         }
     }
     XSelectInput(app.display, app.window,
                  ExposureMask | ButtonPressMask | FocusChangeMask
-                     | StructureNotifyMask | inputEvents);
+                     | StructureNotifyMask | KeyPressMask | KeyReleaseMask
+                     | inputMethodEvents);
     app.gc = XCreateGC(app.display, app.window, 0, nullptr);
     app.textDraw = XftDrawCreate(app.display, app.window, app.visual, app.colormap);
     app.titleFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=18:weight=bold");
@@ -1104,8 +1106,8 @@ int main()
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
-            const Bool filtered = XFilterEvent(&event, app.window);
-            if (filtered) continue;
+            // XIM also receives protocol events on its own window.
+            if (XFilterEvent(&event, None)) continue;
             if (event.type == Expose && event.xexpose.count == 0) {
                 render(app);
             } else if (event.type == MapNotify) {
