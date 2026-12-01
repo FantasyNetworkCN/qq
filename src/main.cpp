@@ -389,10 +389,31 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
                 int radius, const std::string &fallback)
 {
     if (avatar && avatar->image) {
-        int side = radius * 2;
-        if (avatar->image->width < side || avatar->image->height < side) {
-            side = std::min(avatar->image->width, avatar->image->height);
+        const int side = radius * 2;
+        const int sourceWidth = avatar->image->width;
+        const int sourceHeight = avatar->image->height;
+        std::vector<std::uint32_t> scaled(
+            static_cast<std::size_t>(side) * side);
+        for (int y = 0; y < side; ++y) {
+            const int sourceY = y * sourceHeight / side;
+            for (int x = 0; x < side; ++x) {
+                const int sourceX = x * sourceWidth / side;
+                scaled[static_cast<std::size_t>(y) * side + x] =
+                    avatar->pixels[
+                        static_cast<std::size_t>(sourceY) * sourceWidth
+                        + sourceX];
+            }
         }
+        XImage *scaledImage = XCreateImage(
+            app.display, app.visual, DefaultDepth(app.display, 0), ZPixmap, 0,
+            reinterpret_cast<char *>(scaled.data()), side, side, 32, 0);
+        if (!scaledImage) {
+            fillCircle(app, centerX, centerY, radius, kAccent);
+            return;
+        }
+        scaledImage->red_mask = 0xff0000;
+        scaledImage->green_mask = 0xff00;
+        scaledImage->blue_mask = 0xff;
         const int x = centerX - side / 2;
         const int y = centerY - side / 2;
         auto maskEntry = app.avatarMasks.find(side);
@@ -407,14 +428,14 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
             XFreeGC(app.display, maskGc);
             maskEntry = app.avatarMasks.emplace(side, mask).first;
         }
-        const int sourceX = (avatar->image->width - side) / 2;
-        const int sourceY = (avatar->image->height - side) / 2;
         XSetClipMask(app.display, app.gc, maskEntry->second);
         XSetClipOrigin(app.display, app.gc, x, y);
-        XPutImage(app.display, app.window, app.gc, avatar->image,
-                  sourceX, sourceY, x, y, side, side);
+        XPutImage(app.display, app.window, app.gc, scaledImage,
+                  0, 0, x, y, side, side);
         XSetClipMask(app.display, app.gc, None);
         XSetClipOrigin(app.display, app.gc, 0, 0);
+        scaledImage->data = nullptr;
+        XDestroyImage(scaledImage);
         return;
     }
     fillCircle(app, centerX, centerY, radius, kAccent);
