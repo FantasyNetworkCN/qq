@@ -93,9 +93,9 @@ void testPacket()
 void testWtLoginShape()
 {
     qq::wtlogin::AppInfo app;
-    require(app.currentVersion == "3.2.35-54395", "Linux client version mismatch");
-    require(app.appClientVersion == 54395, "app client version mismatch");
-    require(app.platformAppId == 537391511, "Linux platform app id mismatch");
+    require(app.currentVersion == "3.2.36-55123", "Linux client version mismatch");
+    require(app.appClientVersion == 55123, "app client version mismatch");
+    require(app.platformAppId == 537404088, "Linux platform app id mismatch");
     qq::wtlogin::SessionState state;
     state.guid = qq::crypto::randomBytes(16);
     state.randomKey = qq::crypto::randomBytes(16);
@@ -170,9 +170,9 @@ void testWtLoginShape()
     }
     require(!qrExtInfo.empty(), "QR extension info is missing");
     const std::vector<std::uint8_t> versionMarker =
-        {0x10, 0xfb, 0xa8, 0x03};
+        {0x10, 0xd3, 0xae, 0x03};
     const std::vector<std::uint8_t> appIdMarker =
-        {0x18, 0x97, 0xe3, 0x9f, 0x80, 0x02};
+        {0x18, 0xb8, 0xc5, 0xa0, 0x80, 0x02};
     require(std::search(qrExtInfo.begin(), qrExtInfo.end(),
                         versionMarker.begin(), versionMarker.end()) != qrExtInfo.end(),
             "QR extension client version is missing");

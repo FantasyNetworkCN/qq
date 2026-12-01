@@ -13,17 +13,17 @@ namespace qq::wtlogin {
 struct AppInfo
 {
     std::string os = "Linux";
-    std::string currentVersion = "3.2.35-54395";
+    std::string currentVersion = "3.2.36-55123";
     std::string ptVersion = "2.0.0";
     std::string packageName = "com.tencent.qq";
     std::string sdkVersion = "nt.wtlogin.0.0.1";
     std::uint32_t appId = 1600001615;
     std::uint32_t subAppId = 537345891;
-    std::uint32_t platformAppId = 537391511;
+    std::uint32_t platformAppId = 537404088;
     std::uint32_t platformType = 7;
     std::uint32_t miscBitMap = 32764;
     std::uint32_t mainSigMap = 169742560;
-    std::uint16_t appClientVersion = 54395;
+    std::uint16_t appClientVersion = 55123;
     std::uint16_t ssoVersion = 19;
 };
 
