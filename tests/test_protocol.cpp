@@ -101,7 +101,7 @@ void testWtLoginShape()
     state.randomKey = qq::crypto::randomBytes(16);
     state.keyPair = qq::crypto::generateSecp192K1();
     state.shareKey = qq::crypto::randomBytes(16);
-    state.deviceName = "QQ-TEST";
+    state.deviceName = "linux";
 
     const auto request = qq::wtlogin::buildQrRequest(app, state);
     require(request.size() > 24, "QR request is too short");
@@ -169,16 +169,13 @@ void testWtLoginShape()
         if (tag == 0xd1) qrExtInfo = value;
     }
     require(!qrExtInfo.empty(), "QR extension info is missing");
-    const std::vector<std::uint8_t> versionMarker =
-        {0x10, 0xd3, 0xae, 0x03};
-    const std::vector<std::uint8_t> appIdMarker =
-        {0x18, 0xb8, 0xc5, 0xa0, 0x80, 0x02};
-    require(std::search(qrExtInfo.begin(), qrExtInfo.end(),
-                        versionMarker.begin(), versionMarker.end()) != qrExtInfo.end(),
-            "QR extension client version is missing");
-    require(std::search(qrExtInfo.begin(), qrExtInfo.end(),
-                        appIdMarker.begin(), appIdMarker.end()) != qrExtInfo.end(),
-            "QR extension platform app id is missing");
+    require(qrExtInfo
+                == std::vector<std::uint8_t>({
+                    0x0a, 0x0e, 0x0a, 0x05, 'L', 'i', 'n', 'u', 'x',
+                    0x12, 0x05, 'l', 'i', 'n', 'u', 'x',
+                    0x22, 0x02, 0x30, 0x01,
+                }),
+            "QR extension metadata mismatch");
 }
 
 void testQrPng()

@@ -133,9 +133,6 @@ Bytes buildQrExtInfo(const AppInfo &appInfo, const std::string &deviceName)
     writeProtoString(devInfo, 2, deviceName);
 
     BinaryWriter genInfo;
-    writeProtoUInt(genInfo, 1, appInfo.platformType);
-    writeProtoUInt(genInfo, 2, appInfo.appClientVersion);
-    writeProtoUInt(genInfo, 3, appInfo.platformAppId);
     writeProtoUInt(genInfo, 6, 1);
 
     BinaryWriter result;
@@ -183,18 +180,16 @@ Bytes buildSsoPacket(const AppInfo &appInfo, const SessionState &state,
 {
     BinaryWriter head;
     head.writeU32(static_cast<std::uint32_t>(sequence));
-    head.writeU32(appInfo.subAppId);
+    head.writeU32(appInfo.platformAppId);
     head.writeU32(kServiceFlag);
-    head.writeBytes({0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
-                     0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+    head.writeBytes({0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                     0x00, 0x00, 0x00, 0x00, 0x03, 0x00});
     writeLengthPrefixedU32(head, state.a2);
     writeLengthPrefixedU32(head, command);
     writeLengthPrefixedU32(head, Bytes{});
     writeLengthPrefixedU32(head, hexLower(state.guid));
     writeLengthPrefixedU32(head, Bytes{});
-    const Bytes version = ascii(appInfo.currentVersion);
-    head.writeU16(static_cast<std::uint16_t>(version.size() + 2));
-    head.writeBytes(version);
+    head.writeU16(2);
     const Bytes reserved = buildSsoReserved(state);
     writeLengthPrefixedU32(head, reserved);
 
@@ -239,9 +234,9 @@ Bytes buildWtPacket(const AppInfo &appInfo, const SessionState &state,
     writer.writeU8(3);
     writer.writeU8(method);
     writer.writeU32(0);
-    writer.writeU8(2);
+    writer.writeU8(static_cast<std::uint8_t>(appInfo.ssoVersion));
     writer.writeU16(0);
-    writer.writeU16(appInfo.appClientVersion);
+    writer.writeU16(appInfo.wtLoginClientVersion);
     writer.writeU32(0);
     writer.writeU8(1);
     writer.writeU8(1);
@@ -298,7 +293,7 @@ Bytes buildQrTlvs(const AppInfo &appInfo, const SessionState &state)
     BinaryWriter tlv16;
     tlv16.writeU32(0);
     tlv16.writeU32(appInfo.appId);
-    tlv16.writeU32(appInfo.subAppId);
+    tlv16.writeU32(appInfo.platformAppId);
     tlv16.writeBytes(state.guid);
     tlv16.writeLengthPrefixedU16(ascii(appInfo.packageName));
     tlv16.writeLengthPrefixedU16(ascii(appInfo.ptVersion));
@@ -317,10 +312,9 @@ Bytes buildQrTlvs(const AppInfo &appInfo, const SessionState &state)
     entries.push_back({0x1b, tlv1b.take()});
 
     BinaryWriter tlv1d;
-    tlv1d.writeU8(1);
+    tlv1d.writeU16(0);
     tlv1d.writeU32(appInfo.miscBitMap);
     tlv1d.writeU32(0);
-    tlv1d.writeU8(0);
     entries.push_back({0x1d, tlv1d.take()});
     entries.push_back({0x33, state.guid});
 
@@ -656,17 +650,6 @@ void applyTickets(SessionState &state,
     copy(0x106, state.a1);
 }
 
-std::string randomDeviceName()
-{
-    const Bytes random = crypto::randomBytes(3);
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string result = "QQ-";
-    for (const std::uint8_t byte : random) {
-        result.push_back(kHex[byte >> 4]);
-        result.push_back(kHex[byte & 0x0f]);
-    }
-    return result;
-}
 } // namespace
 
 Session::Session(AppInfo appInfo)
@@ -679,7 +662,7 @@ Session::Session(AppInfo appInfo)
     state_.keyPair = crypto::generateSecp192K1();
     state_.shareKey = crypto::secp192K1SharedKey(state_.keyPair.privateKey,
                                                  kServerPublicKey);
-    state_.deviceName = randomDeviceName();
+    state_.deviceName = "linux";
 }
 
 bool Session::connect(const std::string &host, std::uint16_t port, int timeoutMs)
