@@ -1,6 +1,7 @@
 #include "qqwtlogin.h"
 
 #include "qqpacket.h"
+#include "qqsign.h"
 
 #include <algorithm>
 #include <chrono>
@@ -141,43 +142,37 @@ Bytes buildQrExtInfo(const AppInfo &appInfo, const std::string &deviceName)
     return result.take();
 }
 
-Bytes buildTraceParent()
+Bytes buildSsoReserved(const AppInfo &appInfo, const SessionState &state,
+                      const security::Signature &signature)
 {
-    static constexpr char kHex[] = "0123456789abcdef";
-    const Bytes random = crypto::randomBytes(24);
-    Bytes trace;
-    trace.reserve(55);
-    trace.push_back('0');
-    trace.push_back('1');
-    trace.push_back('-');
-    for (int i = 0; i < 16; ++i) {
-        trace.push_back(static_cast<std::uint8_t>(kHex[random[i] >> 4]));
-        trace.push_back(static_cast<std::uint8_t>(kHex[random[i] & 0x0f]));
-    }
-    trace.push_back('-');
-    for (int i = 16; i < 24; ++i) {
-        trace.push_back(static_cast<std::uint8_t>(kHex[random[i] >> 4]));
-        trace.push_back(static_cast<std::uint8_t>(kHex[random[i] & 0x0f]));
-    }
-    trace.push_back('-');
-    trace.push_back('0');
-    trace.push_back('1');
-    return trace;
-}
-
-Bytes buildSsoReserved(const SessionState &state)
-{
-    const Bytes trace = buildTraceParent();
+    const Bytes machineId = hexLower(state.guid);
     BinaryWriter writer;
-    writeProtoString(writer, 15, std::string(trace.begin(), trace.end()));
-    writeProtoString(writer, 16, state.uid);
+    writeProtoMessage(writer, 12, machineId);
+    writeProtoMessage(writer, 13, Bytes{0});
+    writeProtoString(writer, 15,
+                     "00-00000000000000000000000000000000-0000000000000000-00");
+    if (!state.uid.empty()) writeProtoString(writer, 16, state.uid);
+    BinaryWriter transportInfo;
+    writeProtoString(transportInfo, 1, "client_conn_seq");
+    writeProtoString(transportInfo, 2, std::to_string(state.connectionSequence));
+    writeProtoMessage(writer, 23, transportInfo.data());
+    BinaryWriter secureInfo;
+    writeProtoMessage(secureInfo, 1, signature.sign);
+    if (!signature.token.empty()) writeProtoMessage(secureInfo, 2, signature.token);
+    if (!signature.extra.empty()) writeProtoMessage(secureInfo, 3, signature.extra);
+    writeProtoMessage(writer, 24, secureInfo.data());
+    writeProtoUInt(writer, 26, appInfo.ntCoreVersion);
     return writer.take();
 }
 
 Bytes buildSsoPacket(const AppInfo &appInfo, const SessionState &state,
-                     std::uint64_t uin, const std::string &command,
+                     const std::string &command,
                      const Bytes &payload, int sequence)
 {
+    const Bytes machineId = hexLower(state.guid);
+    const auto signature = security::signRequest(
+        std::string(machineId.begin(), machineId.end()), state.uin,
+        command, static_cast<std::uint32_t>(sequence), payload);
     BinaryWriter head;
     head.writeU32(static_cast<std::uint32_t>(sequence));
     head.writeU32(appInfo.platformAppId);
@@ -190,21 +185,22 @@ Bytes buildSsoPacket(const AppInfo &appInfo, const SessionState &state,
     writeLengthPrefixedU32(head, hexLower(state.guid));
     writeLengthPrefixedU32(head, Bytes{});
     head.writeU16(2);
-    const Bytes reserved = buildSsoReserved(state);
+    const Bytes reserved = buildSsoReserved(appInfo, state, signature);
     writeLengthPrefixedU32(head, reserved);
 
     BinaryWriter sso;
     writeLengthPrefixedU32(sso, head.data());
     writeLengthPrefixedU32(sso, payload);
-    (void)uin;
     return sso.take();
 }
 
-Bytes wrapService(const AppInfo &appInfo, const SessionState &state,
-                  std::uint64_t uin, const std::string &command,
-                  const Bytes &payload, int sequence)
+} // namespace
+
+Bytes buildServiceRequest(const AppInfo &appInfo, const SessionState &state,
+                          const std::string &command,
+                          const Bytes &payload, int sequence)
 {
-    const Bytes sso = buildSsoPacket(appInfo, state, uin, command, payload, sequence);
+    const Bytes sso = buildSsoPacket(appInfo, state, command, payload, sequence);
     const Bytes cipher = crypto::teaEncrypt(sso, kEmptyTeaKey);
 
     BinaryWriter writer;
@@ -213,11 +209,13 @@ Bytes wrapService(const AppInfo &appInfo, const SessionState &state,
     writer.writeU8(kServiceEncryptEmpty);
     writer.writeU32(4);
     writer.writeU8(0);
-    writeLengthPrefixedU32(writer, std::to_string(uin));
+    writeLengthPrefixedU32(writer, std::to_string(state.uin));
     writer.writeBytes(cipher);
     writer.patchU32(lengthOffset, static_cast<std::uint32_t>(writer.data().size()));
     return writer.take();
 }
+
+namespace {
 
 Bytes buildWtPacket(const AppInfo &appInfo, const SessionState &state,
                     std::uint16_t command, const Bytes &payload,
@@ -312,9 +310,10 @@ Bytes buildQrTlvs(const AppInfo &appInfo, const SessionState &state)
     entries.push_back({0x1b, tlv1b.take()});
 
     BinaryWriter tlv1d;
-    tlv1d.writeU16(0);
-    tlv1d.writeU32(appInfo.miscBitMap);
+    tlv1d.writeU8(0);
+    tlv1d.writeU32(appInfo.qrMiscBitMap);
     tlv1d.writeU32(0);
+    tlv1d.writeU8(0);
     entries.push_back({0x1d, tlv1d.take()});
     entries.push_back({0x33, state.guid});
 
@@ -370,7 +369,7 @@ Bytes buildLoginTlvs(const AppInfo &appInfo, const SessionState &state,
 
     BinaryWriter tlv116;
     tlv116.writeU8(0);
-    tlv116.writeU32(appInfo.miscBitMap);
+    tlv116.writeU32(appInfo.loginMiscBitMap);
     tlv116.writeU32(0);
     tlv116.writeU8(0);
     entries.push_back({0x116, tlv116.take()});
@@ -461,6 +460,9 @@ std::string parseProtoString(const Bytes &data, int wantedField)
         unsigned shift = 0;
         while (offset < data.size() && shift < 64) {
             const std::uint8_t byte = data[offset++];
+            if (shift == 63 && (byte & 0xfe) != 0) {
+                throw std::out_of_range("protobuf varint overflow");
+            }
             value |= static_cast<std::uint64_t>(byte & 0x7f) << shift;
             if ((byte & 0x80) == 0) return value;
             shift += 7;
@@ -470,22 +472,27 @@ std::string parseProtoString(const Bytes &data, int wantedField)
 
     while (offset < data.size()) {
         const std::uint64_t key = readVarint();
+        if ((key >> 3) == 0 || (key >> 3) > 0x1fffffff) {
+            throw std::runtime_error("invalid protobuf field number");
+        }
         const int field = static_cast<int>(key >> 3);
         const int wire = static_cast<int>(key & 7);
         if (wire == 0) {
             (void)readVarint();
         } else if (wire == 1) {
-            if (offset + 8 > data.size()) throw std::out_of_range("truncated protobuf");
+            if (data.size() - offset < 8) throw std::out_of_range("truncated protobuf");
             offset += 8;
         } else if (wire == 2) {
-            const std::size_t length = static_cast<std::size_t>(readVarint());
-            if (offset + length > data.size()) throw std::out_of_range("truncated protobuf");
+            const std::uint64_t length = readVarint();
+            if (length > data.size() - offset) {
+                throw std::out_of_range("truncated protobuf");
+            }
             if (field == wantedField) {
                 return std::string(data.begin() + offset, data.begin() + offset + length);
             }
             offset += length;
         } else if (wire == 5) {
-            if (offset + 4 > data.size()) throw std::out_of_range("truncated protobuf");
+            if (data.size() - offset < 4) throw std::out_of_range("truncated protobuf");
             offset += 4;
         } else {
             throw std::runtime_error("unsupported protobuf wire type");
@@ -583,55 +590,16 @@ Bytes parseWtPacket(const Bytes &packet, const SessionState &state,
     return crypto::teaDecrypt(encrypted, key);
 }
 
-Bytes extractCode2dPayload(const Bytes &plain, std::uint16_t expectedCommand,
-                           const SessionState &state)
-{
-    auto decode = [&](std::size_t start) -> Bytes {
-        if (start >= plain.size()) return {};
-        BinaryReader reader(plain.data() + start, plain.size() - start);
-        (void)reader.readU8();
-        (void)reader.readU16();
-        const std::uint16_t command = reader.readU16();
-        if (command != expectedCommand) return {};
-        reader.skip(21);
-        (void)reader.readU8();
-        (void)reader.readU16();
-        (void)reader.readU16();
-        (void)reader.readU32();
-        (void)reader.readU64();
-        return reader.readBytes(reader.remaining());
-    };
-
-    if (plain.size() >= 5) {
-        const std::int16_t layer =
-            static_cast<std::int16_t>((plain[2] << 8) | plain[3]);
-        if (layer > 0 && static_cast<std::size_t>(layer) <= plain.size() - 5) {
-            Bytes data(plain.begin() + 5, plain.begin() + 5 + layer);
-            if (plain[1] != 0) data = crypto::teaDecrypt(data, state.stKey);
-            try {
-                Bytes result = decode(0);
-                if (!result.empty()) return result;
-            } catch (const std::exception &) {
-            }
-        }
-    }
-
-    try {
-        Bytes result = decode(5);
-        if (!result.empty()) return result;
-    } catch (const std::exception &) {
-    }
-    try {
-        Bytes result = decode(7);
-        if (!result.empty()) return result;
-    } catch (const std::exception &) {
-    }
-    throw std::runtime_error("failed to parse code2d response");
-}
-
 void applyTickets(SessionState &state,
                   const std::map<std::uint16_t, Bytes> &tickets)
 {
+    std::string uid = state.uid;
+    if (const auto info = tickets.find(0x543); info != tickets.end()) {
+        const std::string account = parseProtoString(info->second, 9);
+        const std::string user = parseProtoString(ascii(account), 11);
+        const std::string value = parseProtoString(ascii(user), 1);
+        if (!value.empty()) uid = value;
+    }
     auto copy = [&](std::uint16_t tag, Bytes &destination) {
         const auto iterator = tickets.find(tag);
         if (iterator != tickets.end()) destination = iterator->second;
@@ -648,6 +616,7 @@ void applyTickets(SessionState &state,
     copy(0x134, state.wtSessionTicketKey);
     copy(0x305, state.d2Key);
     copy(0x106, state.a1);
+    state.uid = std::move(uid);
 }
 
 } // namespace
@@ -663,11 +632,14 @@ Session::Session(AppInfo appInfo)
     state_.shareKey = crypto::secp192K1SharedKey(state_.keyPair.privateKey,
                                                  kServerPublicKey);
     state_.deviceName = "linux";
+    state_.connectionSequence = unixTime();
 }
 
 bool Session::connect(const std::string &host, std::uint16_t port, int timeoutMs)
 {
-    return socket_.connect(host, port, timeoutMs);
+    const bool connected = socket_.connect(host, port, timeoutMs);
+    if (connected) state_.connectionSequence = unixTime();
+    return connected;
 }
 
 void Session::close()
@@ -722,7 +694,7 @@ Bytes Session::sendWtLogin(std::uint16_t command, const Bytes &payload,
     (void)method;
     sequence_ += 1;
     const Bytes frame =
-        wrapService(appInfo_, state_, state_.uin, "wtlogin.trans_emp",
+        buildServiceRequest(appInfo_, state_, "wtlogin.trans_emp",
                     buildWtPacket(appInfo_, state_, command, payload, kTeaMethodEcdhSt),
                     sequence_);
     if (!socket_.writeAll(frame)) {
@@ -767,7 +739,7 @@ QrCodeInfo Session::requestQrCode()
         buildCode2dRequest(appInfo_, state_, 0x31, transEmp, false);
 
     sequence_ += 1;
-    const Bytes frame = wrapService(appInfo_, state_, state_.uin,
+    const Bytes frame = buildServiceRequest(appInfo_, state_,
                                     "wtlogin.trans_emp", payload, sequence_);
     if (!socket_.writeAll(frame)) throw std::runtime_error("failed to send QR request");
 
@@ -775,7 +747,7 @@ QrCodeInfo Session::requestQrCode()
     const Bytes wtPacket = parseServiceFrame(response);
     std::uint16_t wtCommand = 0;
     const Bytes plain = parseWtPacket(wtPacket, state_, wtCommand);
-    const Bytes code2d = extractCode2dPayload(plain, 0x31, state_);
+    const Bytes code2d = parseCode2dResponse(plain, 0x31, state_);
 
     BinaryReader reader(code2d);
     (void)reader.readU16();
@@ -801,14 +773,14 @@ PollResult Session::poll()
         buildCode2dRequest(appInfo_, state_, 0x12, transEmp, false);
 
     sequence_ += 1;
-    const Bytes frame = wrapService(appInfo_, state_, state_.uin,
+    const Bytes frame = buildServiceRequest(appInfo_, state_,
                                     "wtlogin.trans_emp", payload, sequence_);
     if (!socket_.writeAll(frame)) throw std::runtime_error("failed to poll QR state");
     const Bytes response = receiveServiceFrame();
     const Bytes wtPacket = parseServiceFrame(response);
     std::uint16_t wtCommand = 0;
     const Bytes plain = parseWtPacket(wtPacket, state_, wtCommand);
-    const Bytes code2d = extractCode2dPayload(plain, 0x12, state_);
+    const Bytes code2d = parseCode2dResponse(plain, 0x12, state_);
 
     BinaryReader reader(code2d);
     (void)reader.readU16();
@@ -831,7 +803,6 @@ PollResult Session::poll()
     if (result.state == PollState::Confirmed) {
         result.uin = reader.readU64();
         (void)reader.readU32();
-        result.uin = result.uin;
         const auto tlvs = parseTlvMap(reader.readBytes(reader.remaining()));
         if (const auto it = tlvs.find(0x1e); it != tlvs.end()) result.tgtgtKey = it->second;
         if (const auto it = tlvs.find(0x19); it != tlvs.end()) result.noPicSig = it->second;
@@ -842,22 +813,27 @@ PollResult Session::poll()
 
 LoginResult Session::finishLogin(const PollResult &pollResult)
 {
-    state_.uin = pollResult.uin;
-    state_.tgtgtKey = pollResult.tgtgtKey;
-    state_.a1 = pollResult.tempPassword;
-
-    const Bytes loginBody = buildLoginTlvs(appInfo_, state_, pollResult);
-    const Bytes wtPacket =
-        buildWtPacket(appInfo_, state_, 0x0810, loginBody, kTeaMethodEcdhSt);
+    SessionState candidate = state_;
+    candidate.uin = pollResult.uin;
+    candidate.tgtgtKey = pollResult.tgtgtKey;
+    candidate.a1 = pollResult.tempPassword;
+    const Bytes wtPacket = buildLoginRequest(appInfo_, candidate, pollResult);
     sequence_ += 1;
-    const Bytes frame = wrapService(appInfo_, state_, state_.uin,
+    const Bytes frame = buildServiceRequest(appInfo_, candidate,
                                     "wtlogin.login", wtPacket, sequence_);
     if (!socket_.writeAll(frame)) throw std::runtime_error("failed to send login request");
     const Bytes response = receiveServiceFrame();
     const Bytes responsePacket = parseServiceFrame(response);
     std::uint16_t command = 0;
-    const Bytes plain = parseWtPacket(responsePacket, state_, command);
+    const Bytes plain = parseWtPacket(responsePacket, candidate, command);
+    if (command != 0x0810) throw std::runtime_error("login response command mismatch");
+    LoginResult result = parseLoginResponse(plain, candidate);
+    if (result.success) state_ = std::move(candidate);
+    return result;
+}
 
+LoginResult parseLoginResponse(const Bytes &plain, SessionState &session)
+{
     BinaryReader reader(plain);
     (void)reader.readU16();
     const std::uint8_t state = reader.readU8();
@@ -876,24 +852,85 @@ LoginResult Session::finishLogin(const PollResult &pollResult)
 
     if (const auto tgtgt = tickets.find(0x119); tgtgt != tickets.end()) {
         const Bytes decrypted =
-            crypto::teaDecrypt(tgtgt->second, state_.tgtgtKey);
-        tickets = parseTlvMap(decrypted);
+            crypto::teaDecrypt(tgtgt->second, session.tgtgtKey);
+        const auto innerTickets = parseTlvMap(decrypted);
+        tickets.erase(tgtgt);
+        for (const auto &[tag, value] : innerTickets) {
+            tickets.insert_or_assign(tag, value);
+        }
     }
     result.tickets = tickets;
     result.success = state == 0;
     if (result.success) {
-        applyTickets(state_, tickets);
+        applyTickets(session, tickets);
         if (result.message.empty()) result.message = "登录成功";
     } else {
-        if (state == 235) {
-            result.message = "客户端版本不被服务器接受（235）";
-        } else if (result.message.empty()) {
+        if (result.message.empty()) {
             result.message = "QQ 登录失败，状态码 " + std::to_string(state);
         } else {
             result.message += "（状态码 " + std::to_string(state) + "）";
         }
     }
     return result;
+}
+
+Bytes parseCode2dResponse(const Bytes &plain, std::uint16_t expectedCommand,
+                         const SessionState &state)
+{
+    BinaryReader envelope(plain);
+    const auto returnCode = envelope.readU8();
+    const auto encryptType = envelope.readU8();
+    const auto length = envelope.readU16();
+    const auto reservedLength = envelope.readU8();
+    if (returnCode != 0) {
+        throw std::runtime_error("code2d transport error " + std::to_string(returnCode));
+    }
+    if (length != envelope.remaining() || reservedLength > length) {
+        throw std::runtime_error("invalid code2d transport length");
+    }
+    Bytes data = envelope.readBytes(length - reservedLength);
+    if (encryptType == 1) {
+        data = crypto::teaDecrypt(data, state.stKey);
+    } else if (encryptType != 0) {
+        throw std::runtime_error("unsupported code2d transport encryption");
+    }
+
+    BinaryReader reader(data);
+    if (reader.readU8() != 2) throw std::runtime_error("invalid code2d header");
+    if (reader.readU16() != data.size()) {
+        throw std::runtime_error("invalid code2d packet length");
+    }
+    if (reader.readU16() != expectedCommand) {
+        throw std::runtime_error("code2d response command mismatch");
+    }
+    reader.skip(21);
+    (void)reader.readU8();
+    (void)reader.readU16();
+    (void)reader.readU16();
+    (void)reader.readU32();
+    (void)reader.readU64();
+    Bytes payload = reader.readBytes(reader.remaining());
+    if (payload.empty() || payload.back() != 3) {
+        throw std::runtime_error("invalid code2d trailer");
+    }
+    payload.pop_back();
+    return payload;
+}
+
+Bytes buildLoginRequest(const AppInfo &appInfo, const SessionState &state,
+                        const PollResult &pollResult)
+{
+    if (pollResult.state != PollState::Confirmed || pollResult.uin == 0
+        || pollResult.tgtgtKey.size() != 16 || pollResult.tempPassword.empty()
+        || pollResult.noPicSig.empty()) {
+        throw std::invalid_argument("incomplete confirmed QR login credentials");
+    }
+    if (state.uin != pollResult.uin || state.tgtgtKey != pollResult.tgtgtKey
+        || state.a1 != pollResult.tempPassword) {
+        throw std::invalid_argument("QR login credentials do not match session");
+    }
+    return buildWtPacket(appInfo, state, 0x0810,
+                         buildLoginTlvs(appInfo, state, pollResult), kTeaMethodEcdhSt);
 }
 
 Bytes buildQrRequest(const AppInfo &appInfo, const SessionState &state)

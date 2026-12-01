@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <filesystem>
 #include <stdexcept>
 #include <string_view>
 
@@ -139,25 +140,33 @@ bool writeSessionFile(const qq::wtlogin::SessionState &state)
     writeBlob(writer, state.wtSessionTicketKey);
     writeBlob(writer, state.uid);
 
+    constexpr std::size_t kMaxSessionFileBytes = 100 * 1024 * 1024;
+    if (writer.data().size() > kMaxSessionFileBytes) return false;
     const std::string path = cachePath();
-    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    std::error_code directoryError;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(),
+                                        directoryError);
+    if (directoryError) return false;
+    std::string temporaryPath = path + ".XXXXXX";
+    const int fd = ::mkostemp(temporaryPath.data(), O_CLOEXEC);
     if (fd < 0) return false;
-    ::fchmod(fd, 0600);
-    const std::string bytes(writer.data().begin(), writer.data().end());
+    const auto &bytes = writer.data();
     std::size_t offset = 0;
     bool success = true;
     while (offset < bytes.size()) {
         const ssize_t count =
             ::write(fd, bytes.data() + offset, bytes.size() - offset);
-        if (count < 0) {
-            if (errno == EINTR) continue;
+        if (count <= 0) {
+            if (count < 0 && errno == EINTR) continue;
             success = false;
             break;
         }
         offset += static_cast<std::size_t>(count);
     }
     if (success) success = ::fsync(fd) == 0;
-    ::close(fd);
+    if (::close(fd) != 0) success = false;
+    if (success) success = ::rename(temporaryPath.c_str(), path.c_str()) == 0;
+    if (!success) ::unlink(temporaryPath.c_str());
     return success;
 }
 

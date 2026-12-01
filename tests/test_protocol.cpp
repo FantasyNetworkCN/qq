@@ -1,6 +1,7 @@
 #include "qqcrypto.h"
 #include "qqpacket.h"
 #include "qqqrcode.h"
+#include "qqsign.h"
 #include "qqwtlogin.h"
 
 #include <algorithm>
@@ -8,14 +9,72 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
+using Bytes = std::vector<std::uint8_t>;
+using TlvMap = std::map<std::uint16_t, Bytes>;
+
 void require(bool condition, const char *message)
 {
     if (!condition) throw std::runtime_error(message);
+}
+
+template <typename Action>
+void requireThrows(Action action, const char *message)
+{
+    try {
+        action();
+    } catch (const std::exception &) {
+        return;
+    }
+    throw std::runtime_error(message);
+}
+
+TlvMap readTlvs(qq::BinaryReader &reader)
+{
+    TlvMap result;
+    const auto count = reader.readU16();
+    for (unsigned i = 0; i < count; ++i) {
+        const auto tag = reader.readU16();
+        result.emplace(tag, reader.readLengthPrefixedU16());
+    }
+    return result;
+}
+
+Bytes writeTlvs(const TlvMap &tlvs)
+{
+    qq::BinaryWriter writer;
+    writer.writeU16(static_cast<std::uint16_t>(tlvs.size()));
+    for (const auto &[tag, value] : tlvs) {
+        writer.writeU16(tag);
+        writer.writeLengthPrefixedU16(value);
+    }
+    return writer.take();
+}
+
+Bytes decryptRequest(const Bytes &request, const qq::wtlogin::SessionState &state,
+                     std::uint16_t command)
+{
+    qq::BinaryReader reader(request);
+    require(reader.readU8() == 2, "WTLogin packet header mismatch");
+    require(reader.readU16() == request.size(), "WTLogin packet length mismatch");
+    require(reader.readU16() == 8001, "WTLogin packet version mismatch");
+    require(reader.readU16() == command, "WTLogin command mismatch");
+    reader.skip(2 + 4 + 1 + 1 + 4);
+    require(reader.readU8() == 19, "WTLogin SSO version mismatch");
+    reader.skip(2);
+    require(reader.readU16() == 13172, "WTLogin client protocol version mismatch");
+    reader.skip(4 + 1 + 1 + 16 + 2);
+    require(reader.readLengthPrefixedU16() == state.keyPair.compressedPublicKey,
+            "WTLogin ECDH public key mismatch");
+    auto encrypted = reader.readBytes(reader.remaining() - 1);
+    require(reader.readU8() == 3, "WTLogin packet trailer mismatch");
+    return qq::crypto::teaDecrypt(encrypted, state.shareKey);
 }
 
 std::string hex(const std::vector<std::uint8_t> &value)
@@ -94,8 +153,9 @@ void testWtLoginShape()
 {
     qq::wtlogin::AppInfo app;
     require(app.currentVersion == "3.2.36-55123", "Linux client version mismatch");
-    require(app.appClientVersion == 55123, "app client version mismatch");
+    require(app.appClientVersion == 13172, "app client version mismatch");
     require(app.platformAppId == 537404088, "Linux platform app id mismatch");
+    require(app.subAppId == app.platformAppId, "login application IDs differ");
     qq::wtlogin::SessionState state;
     state.guid = qq::crypto::randomBytes(16);
     state.randomKey = qq::crypto::randomBytes(16);
@@ -104,37 +164,7 @@ void testWtLoginShape()
     state.deviceName = "linux";
 
     const auto request = qq::wtlogin::buildQrRequest(app, state);
-    require(request.size() > 24, "QR request is too short");
-    require(request[0] == 2, "WTLogin packet header mismatch");
-    require(((request[1] << 8) | request[2]) == request.size(),
-            "WTLogin packet length mismatch");
-    require(((request[3] << 8) | request[4]) == 8001,
-            "WTLogin version mismatch");
-    require(((request[5] << 8) | request[6]) == 0x0812,
-            "WTLogin command mismatch");
-
-    qq::BinaryReader reader(request);
-    reader.readU8();
-    reader.readU16();
-    reader.readU16();
-    reader.readU16();
-    reader.readU16();
-    reader.readU32();
-    reader.readU8();
-    reader.readU8();
-    reader.readU32();
-    reader.readU8();
-    reader.readU16();
-    reader.readU16();
-    reader.readU32();
-    reader.readU8();
-    reader.readU8();
-    reader.skip(16);
-    reader.readU16();
-    reader.readBytes(reader.readU16());
-    auto encrypted = reader.readBytes(reader.remaining());
-    encrypted.pop_back();
-    const auto inner = qq::crypto::teaDecrypt(encrypted, state.shareKey);
+    const auto inner = decryptRequest(request, state, 0x0812);
     qq::BinaryReader innerReader(inner);
     innerReader.readU8();
     innerReader.readU16();
@@ -161,21 +191,307 @@ void testWtLoginShape()
     bodyReader.readBytes(bodyReader.readU16());
     const auto tlvs = bodyReader.readBytes(bodyReader.remaining());
     qq::BinaryReader tlvReader(tlvs);
-    const std::uint16_t count = tlvReader.readU16();
-    std::vector<std::uint8_t> qrExtInfo;
-    for (std::uint16_t i = 0; i < count; ++i) {
-        const std::uint16_t tag = tlvReader.readU16();
-        const auto value = tlvReader.readBytes(tlvReader.readU16());
-        if (tag == 0xd1) qrExtInfo = value;
-    }
-    require(!qrExtInfo.empty(), "QR extension info is missing");
-    require(qrExtInfo
+    const auto fields = readTlvs(tlvReader);
+    require(fields.size() == 7, "QR TLV count mismatch");
+    require(tlvReader.readU8() == 3 && tlvReader.remaining() == 0,
+            "QR body trailer mismatch");
+    require(hex(fields.at(0x1d)) == "0000007ffc0000000000",
+            "QR capability field layout mismatch");
+    qq::BinaryReader appInfo(fields.at(0x16));
+    require(appInfo.readU32() == 0 && appInfo.readU32() == 1600001615
+                && appInfo.readU32() == 537404088,
+            "QR application identity mismatch");
+    require(fields.at(0x33) == state.guid, "QR device GUID mismatch");
+    require(hex(fields.at(0x35)) == "00000013"
+                && fields.at(0x35) == fields.at(0x66),
+            "QR protocol metadata mismatch");
+    require(fields.at(0xd1)
                 == std::vector<std::uint8_t>({
                     0x0a, 0x0e, 0x0a, 0x05, 'L', 'i', 'n', 'u', 'x',
                     0x12, 0x05, 'l', 'i', 'n', 'u', 'x',
                     0x22, 0x02, 0x30, 0x01,
                 }),
             "QR extension metadata mismatch");
+}
+
+void testLoginRequest()
+{
+    qq::wtlogin::Session session;
+    const auto &app = session.appInfo();
+    auto state = session.state();
+    qq::wtlogin::PollResult poll;
+    poll.state = qq::wtlogin::PollState::Confirmed;
+    poll.uin = 123456789;
+    poll.tgtgtKey.assign(16, 0x12);
+    poll.tempPassword.assign(32, 0x34);
+    poll.noPicSig.assign(24, 0x56);
+    state.uin = poll.uin;
+    state.tgtgtKey = poll.tgtgtKey;
+    state.a1 = poll.tempPassword;
+
+    const auto request = qq::wtlogin::buildLoginRequest(app, state, poll);
+    const auto plain = decryptRequest(request, state, 0x0810);
+    qq::BinaryReader reader(plain);
+    require(reader.readU16() == 9, "QR login subcommand mismatch");
+    const auto fields = readTlvs(reader);
+    require(fields.size() == 15 && reader.remaining() == 0,
+            "QR login TLV count mismatch");
+    require(fields.at(0x106) == poll.tempPassword, "QR A1 ticket mismatch");
+    require(fields.at(0x16a) == poll.noPicSig, "QR authorization ticket mismatch");
+    require(hex(fields.at(0x116)) == "0000b7fffc0000000000",
+            "login capability bitmap mismatch");
+    qq::BinaryReader application(fields.at(0x100));
+    require(application.readU16() == 0 && application.readU32() == 5
+                && application.readU32() == 1600001615
+                && application.readU32() == 537404088
+                && application.readU32() == 13172
+                && application.readU32() == 169742560
+                && application.remaining() == 0,
+            "login application fields mismatch");
+    const auto device = qq::crypto::teaDecrypt(fields.at(0x144), poll.tgtgtKey);
+    qq::BinaryReader deviceReader(device);
+    const auto deviceFields = readTlvs(deviceReader);
+    require(deviceFields.size() == 4 && deviceReader.remaining() == 0,
+            "encrypted device TLVs mismatch");
+    require(deviceFields.at(0x16e) == Bytes({'l', 'i', 'n', 'u', 'x'}),
+            "encrypted device name mismatch");
+
+    poll.state = qq::wtlogin::PollState::WaitingForConfirm;
+    requireThrows([&] { session.finishLogin(poll); },
+                  "unconfirmed QR login was accepted");
+    require(session.state().uin == 0 && session.state().a1.empty(),
+            "rejected QR login changed the session");
+    poll.state = qq::wtlogin::PollState::Confirmed;
+    poll.tgtgtKey.clear();
+    requireThrows([&] { qq::wtlogin::buildLoginRequest(app, state, poll); },
+                  "missing QR key was accepted");
+    poll.tgtgtKey = state.tgtgtKey;
+    poll.tempPassword.clear();
+    requireThrows([&] { qq::wtlogin::buildLoginRequest(app, state, poll); },
+                  "missing QR A1 ticket was accepted");
+    poll.tempPassword = state.a1;
+    poll.noPicSig.clear();
+    requireThrows([&] { qq::wtlogin::buildLoginRequest(app, state, poll); },
+                  "missing QR authorization ticket was accepted");
+}
+
+void testServiceRequest()
+{
+    qq::wtlogin::Session session;
+    auto state = session.state();
+    state.guid.assign(16, 0x12);
+    state.connectionSequence = 1796106582;
+    const Bytes payload{1, 2, 3};
+    for (const auto &uid : {std::string(), std::string("u_test1234")}) {
+        state.uid = uid;
+        const auto frame = qq::wtlogin::buildServiceRequest(
+            session.appInfo(), state, "wtlogin.trans_emp", payload, 12345);
+        qq::BinaryReader reader(frame);
+        require(reader.readU32() == frame.size() && reader.readU32() == 12
+                    && reader.readU8() == 2 && reader.readU32() == 4
+                    && reader.readU8() == 0,
+                "service request envelope mismatch");
+        const auto uinLength = reader.readU32();
+        require(reader.readString(uinLength - 4) == "0",
+                "service request UIN mismatch");
+        const auto plain = qq::crypto::teaDecrypt(
+            reader.readBytes(reader.remaining()), Bytes(16, 0));
+        qq::BinaryReader sso(plain);
+        const auto headLength = sso.readU32();
+        const auto head = sso.readBytes(headLength - 4);
+        qq::BinaryReader header(head);
+        require(header.readU32() == 12345 && header.readU32() == 537404088
+                    && header.readU32() == 2052,
+                "SSO request identifiers mismatch");
+        require(hex(header.readBytes(12)) == "000000000000000000000300",
+                "SSO fixed metadata mismatch");
+        require(header.readU32() == 4, "SSO empty A2 ticket mismatch");
+        const auto commandLength = header.readU32();
+        require(header.readString(commandLength - 4) == "wtlogin.trans_emp",
+                "SSO command mismatch");
+        require(header.readU32() == 4, "SSO empty cookie mismatch");
+        const auto deviceLength = header.readU32();
+        const auto machineId = header.readString(deviceLength - 4);
+        require(machineId == hex(state.guid), "SSO device identifier mismatch");
+        require(header.readU32() == 4 && header.readU16() == 2,
+                "SSO fixed fields mismatch");
+        const auto reservedLength = header.readU32();
+        const auto reserved = header.readBytes(reservedLength - 4);
+        require(header.remaining() == 0, "SSO header has trailing data");
+        qq::BinaryReader extension(reserved);
+        require(extension.readU8() == 0x62
+                    && extension.readLengthPrefixedU8() == Bytes(machineId.begin(), machineId.end()),
+                "SSO QIMEI differs from device identifier");
+        require(extension.readU8() == 0x6a
+                    && extension.readLengthPrefixedU8() == Bytes{0},
+                "SSO environment metadata mismatch");
+        require(extension.readU8() == 0x7a, "SSO trace field is missing");
+        const auto trace = extension.readLengthPrefixedU8();
+        require(std::string(trace.begin(), trace.end())
+                    == "00-00000000000000000000000000000000-0000000000000000-00",
+                "SSO prelogin trace metadata mismatch");
+        if (!uid.empty()) {
+            require(extension.readU8() == 0x82 && extension.readU8() == 1
+                        && extension.readLengthPrefixedU8() == Bytes(uid.begin(), uid.end()),
+                    "SSO UID metadata mismatch");
+        }
+        require(extension.readU8() == 0xba && extension.readU8() == 1,
+                "SSO connection metadata is missing");
+        const auto connection = extension.readLengthPrefixedU8();
+        qq::BinaryReader connectionInfo(connection);
+        require(connectionInfo.readU8() == 0x0a, "connection sequence key is missing");
+        const auto key = connectionInfo.readLengthPrefixedU8();
+        require(std::string(key.begin(), key.end()) == "client_conn_seq",
+                "connection sequence key mismatch");
+        require(connectionInfo.readU8() == 0x12, "connection sequence value is missing");
+        const auto value = connectionInfo.readLengthPrefixedU8();
+        require(std::string(value.begin(), value.end()) == "1796106582"
+                    && connectionInfo.remaining() == 0,
+                "connection sequence value mismatch");
+        require(extension.readU8() == 0xc2 && extension.readU8() == 1,
+                "SSO security signature is missing");
+        const auto secure = extension.readLengthPrefixedU8();
+        qq::BinaryReader secureInfo(secure);
+        require(secureInfo.readU8() == 0x0a, "SSO security signature tag mismatch");
+        const auto sign = secureInfo.readLengthPrefixedU8();
+        require(sign.size() == 48, "SSO security signature length mismatch");
+        while (secureInfo.remaining() > 0) {
+            const auto tag = secureInfo.readU8();
+            require(tag == 0x12 || tag == 0x1a, "unknown SSO security signature field");
+            secureInfo.readLengthPrefixedU8();
+        }
+        require(extension.readU8() == 0xd0 && extension.readU8() == 1
+                    && extension.readU8() == 101 && extension.remaining() == 0,
+                "SSO NT core version mismatch");
+        const auto payloadLength = sso.readU32();
+        require(sso.readBytes(payloadLength - 4) == payload && sso.remaining() == 0,
+                "SSO payload mismatch");
+    }
+}
+
+void testSecuritySignature()
+{
+    const std::string machineId(32, '1');
+    const Bytes payload(64, 0x23);
+    const auto first = qq::security::signRequest(
+        machineId, 0, "wtlogin.trans_emp", 12345, payload);
+    require(first.sign.size() == 48, "native QR signature is missing");
+    const auto login = qq::security::signRequest(
+        machineId, 123456789, "wtlogin.login", 12346, payload);
+    require(login.sign.size() == 48 && first.sign != login.sign,
+            "native login signature was not updated");
+    const auto next = qq::security::signRequest(
+        std::string(32, '2'), 0, "wtlogin.trans_emp", 12347, Bytes(64, 0x45));
+    require(next.sign.size() == 48 && next.sign != first.sign,
+            "native signature was reused across requests");
+    requireThrows([&] {
+        qq::security::signRequest(machineId, 0, "wtlogin.trans_emp", 1, {});
+    }, "empty payload signing was accepted");
+}
+
+Bytes code2dResponse(const Bytes &payload, const Bytes &key, bool encrypted)
+{
+    qq::BinaryWriter body;
+    body.writeU8(2);
+    const auto lengthOffset = body.reserveU16();
+    body.writeU16(0x31);
+    body.skip(21);
+    body.writeU8(3);
+    body.writeU16(0);
+    body.writeU16(0x32);
+    body.writeU32(0);
+    body.writeU64(0);
+    body.writeBytes(payload);
+    body.writeU8(3);
+    body.patchU16(lengthOffset, static_cast<std::uint16_t>(body.data().size()));
+    const auto data = encrypted ? qq::crypto::teaEncrypt(body.data(), key) : body.data();
+    qq::BinaryWriter envelope;
+    envelope.writeU8(0);
+    envelope.writeU8(encrypted ? 1 : 0);
+    envelope.writeU16(static_cast<std::uint16_t>(data.size() + 2));
+    envelope.writeU8(2);
+    envelope.writeBytes(data);
+    envelope.writeBytes({0xaa, 0xbb});
+    return envelope.take();
+}
+
+void testCode2dResponse()
+{
+    qq::wtlogin::SessionState state;
+    state.stKey.assign(16, 0x23);
+    const Bytes payload{0x12, 0x34, 0x56};
+    for (const bool encrypted : {false, true}) {
+        auto response = code2dResponse(payload, state.stKey, encrypted);
+        require(qq::wtlogin::parseCode2dResponse(response, 0x31, state) == payload,
+                "code2d response payload mismatch");
+        requireThrows([&] { qq::wtlogin::parseCode2dResponse(response, 0x12, state); },
+                      "wrong code2d command was accepted");
+        response.pop_back();
+        requireThrows([&] { qq::wtlogin::parseCode2dResponse(response, 0x31, state); },
+                      "truncated code2d response was accepted");
+    }
+    auto response = code2dResponse(payload, state.stKey, false);
+    response[0] = 1;
+    requireThrows([&] { qq::wtlogin::parseCode2dResponse(response, 0x31, state); },
+                  "code2d transport error was ignored");
+    response[0] = 0;
+    response[1] = 2;
+    requireThrows([&] { qq::wtlogin::parseCode2dResponse(response, 0x31, state); },
+                  "unknown code2d transport encryption was accepted");
+    response[1] = 0;
+    response[4] = 0xff;
+    requireThrows([&] { qq::wtlogin::parseCode2dResponse(response, 0x31, state); },
+                  "invalid code2d reserved length was accepted");
+}
+
+Bytes loginResponse(std::uint8_t code, const TlvMap &fields)
+{
+    qq::BinaryWriter writer;
+    writer.writeU16(9);
+    writer.writeU8(code);
+    writer.writeBytes(writeTlvs(fields));
+    return writer.take();
+}
+
+void testLoginResponse()
+{
+    qq::wtlogin::SessionState state;
+    state.tgtgtKey.assign(16, 0x67);
+    // Official TLV 0x543 stores the UID in protobuf fields 9 -> 11 -> 1.
+    const Bytes userInfo{0x4a, 0x0e, 0x5a, 0x0c, 0x0a, 0x0a,
+                         'u', '_', 't', 'e', 's', 't', '1', '2', '3', '4'};
+    const Bytes d2{1, 2, 3, 4};
+    const Bytes d2Key(16, 0x89);
+    const auto encrypted = qq::crypto::teaEncrypt(
+        writeTlvs({{0x143, d2}, {0x305, d2Key}}), state.tgtgtKey);
+    const auto success = loginResponse(0, {{0x119, encrypted}, {0x543, userInfo}});
+    const auto result = qq::wtlogin::parseLoginResponse(success, state);
+    require(result.success && result.code == 0, "successful login was rejected");
+    require(state.uid == "u_test1234", "login UID was not extracted");
+    require(state.d2 == d2 && state.d2Key == d2Key, "login tickets were not applied");
+    require(result.tickets.at(0x543) == userInfo,
+            "outer login metadata was lost during ticket decryption");
+
+    qq::BinaryWriter error;
+    error.writeU32(0);
+    error.writeLengthPrefixedU16({'t', 'i', 't', 'l', 'e'});
+    error.writeLengthPrefixedU16({'s', 'e', 'r', 'v', 'e', 'r', ' ', 'd', 'e', 't', 'a', 'i', 'l'});
+    const auto failed = qq::wtlogin::parseLoginResponse(
+        loginResponse(235, {{0x146, error.take()}, {0x143, {9}}}), state);
+    require(!failed.success && failed.code == 235, "failed login was accepted");
+    require(failed.message == "server detail（状态码 235）",
+            "server login error was overwritten");
+    require(state.d2 == d2 && state.uid == "u_test1234",
+            "failed login changed session tickets");
+    const auto fallback = qq::wtlogin::parseLoginResponse(loginResponse(235, {}), state);
+    require(fallback.message == "QQ 登录失败，状态码 235",
+            "login error fallback mismatch");
+    requireThrows([&] {
+        qq::wtlogin::parseLoginResponse(
+            loginResponse(0, {{0x543, {0x4a, 0xff}}}), state);
+    }, "truncated login UID protobuf was accepted");
+    require(state.d2 == d2 && state.uid == "u_test1234",
+            "malformed login metadata changed the session");
 }
 
 void testQrPng()
@@ -187,14 +503,23 @@ void testQrPng()
 }
 } // namespace
 
-int main()
+int main(int argc, char **argv)
 {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--native-signing") {
+            testServiceRequest();
+            testSecuritySignature();
+            std::cout << "native signing tests passed\n";
+            return 0;
+        }
         testHash();
         testTea();
         testKeyExchange();
         testPacket();
         testWtLoginShape();
+        testLoginRequest();
+        testCode2dResponse();
+        testLoginResponse();
         testQrPng();
         std::cout << "protocol tests passed\n";
         return 0;

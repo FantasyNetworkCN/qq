@@ -1,3 +1,5 @@
 .idea/
 cmake-build-*/
 build/
+/vendor/qq-signing/*
+!/vendor/qq-signing/SHA256SUMS

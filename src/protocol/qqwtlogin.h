@@ -18,13 +18,15 @@ struct AppInfo
     std::string packageName = "com.tencent.qq";
     std::string sdkVersion = "nt.wtlogin.0.0.1";
     std::uint32_t appId = 1600001615;
-    std::uint32_t subAppId = 537345891;
+    std::uint32_t subAppId = 537404088;
     std::uint32_t platformAppId = 537404088;
-    std::uint32_t miscBitMap = 32764;
+    std::uint32_t qrMiscBitMap = 0x00007ffc;
+    std::uint32_t loginMiscBitMap = 0x00b7fffc;
     std::uint32_t mainSigMap = 169742560;
-    std::uint16_t appClientVersion = 55123;
+    std::uint16_t appClientVersion = 13172;
     std::uint16_t wtLoginClientVersion = 13172;
     std::uint16_t ssoVersion = 19;
+    std::uint32_t ntCoreVersion = 101;
 };
 
 struct SessionState
@@ -34,6 +36,7 @@ struct SessionState
     crypto::Secp192KeyPair keyPair;
     std::vector<std::uint8_t> shareKey;
     std::string deviceName;
+    std::uint32_t connectionSequence = 0;
 
     std::vector<std::uint8_t> qrSig;
     std::vector<std::uint8_t> st;
@@ -124,5 +127,16 @@ std::vector<std::uint8_t> buildQrRequest(const AppInfo &appInfo,
                                          const SessionState &state);
 std::vector<std::uint8_t> buildPollRequest(const AppInfo &appInfo,
                                            const SessionState &state);
+std::vector<std::uint8_t> buildLoginRequest(const AppInfo &appInfo,
+                                          const SessionState &state,
+                                          const PollResult &pollResult);
+std::vector<std::uint8_t> buildServiceRequest(
+    const AppInfo &appInfo, const SessionState &state, const std::string &command,
+    const std::vector<std::uint8_t> &payload, int sequence);
+std::vector<std::uint8_t> parseCode2dResponse(
+    const std::vector<std::uint8_t> &plain, std::uint16_t expectedCommand,
+    const SessionState &state);
+LoginResult parseLoginResponse(const std::vector<std::uint8_t> &plain,
+                               SessionState &state);
 
 } // namespace qq::wtlogin

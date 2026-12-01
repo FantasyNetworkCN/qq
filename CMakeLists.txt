@@ -15,6 +15,43 @@ if(NOT QRENCODE_LIBRARY)
             PATHS /usr/lib/x86_64-linux-gnu /usr/lib)
 endif()
 
+set(QQ_SIGNING_APP_DIR "" CACHE PATH "QQ 3.2.36-55123 resources/app directory")
+set(qq_signing_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/vendor/qq-signing")
+set(qq_signing_source "${QQ_SIGNING_APP_DIR}")
+if(NOT qq_signing_source)
+    # Reconfigure an existing build when the local bundle is first imported.
+    file(GLOB qq_signing_module CONFIGURE_DEPENDS "${qq_signing_vendor_dir}/wrapper.node")
+    if(qq_signing_module)
+        set(qq_signing_source "${qq_signing_vendor_dir}")
+    endif()
+endif()
+if(qq_signing_source)
+    file(STRINGS "${qq_signing_vendor_dir}/SHA256SUMS" qq_signing_manifest)
+    foreach(entry IN LISTS qq_signing_manifest)
+        string(REGEX MATCH "^([0-9a-f]+)  (.+)$" entry_match "${entry}")
+        if(NOT entry_match)
+            message(FATAL_ERROR "Invalid QQ signing checksum entry: ${entry}")
+        endif()
+        set(expected_hash "${CMAKE_MATCH_1}")
+        set(relative_path "${CMAKE_MATCH_2}")
+        set(signing_file "${qq_signing_source}/${relative_path}")
+        if(NOT EXISTS "${signing_file}")
+            message(FATAL_ERROR "Missing QQ signing file: ${signing_file}. Import QQ 3.2.36-55123 amd64 or correct QQ_SIGNING_APP_DIR.")
+        endif()
+        file(SHA256 "${signing_file}" actual_hash)
+        if(NOT actual_hash STREQUAL expected_hash)
+            message(FATAL_ERROR "Incorrect QQ signing file: ${signing_file}. Expected QQ 3.2.36-55123 amd64.")
+        endif()
+        list(APPEND qq_signing_files "${relative_path}")
+    endforeach()
+    foreach(relative_path IN LISTS qq_signing_files)
+        configure_file("${qq_signing_source}/${relative_path}"
+                "${CMAKE_CURRENT_BINARY_DIR}/qq-signing/${relative_path}" COPYONLY)
+    endforeach()
+else()
+    message(STATUS "QQ signing files are not configured. Build is enabled; QR login requires scripts/import_qq_signing.py with the QQ 3.2.36-55123 amd64 deb.")
+endif()
+
 add_executable(qq
         src/main.cpp
         src/login/qqloginapi.cpp
@@ -25,11 +62,14 @@ add_executable(qq
         src/protocol/qqpacket.h
         src/protocol/qqqrcode.cpp
         src/protocol/qqqrcode.h
+        src/protocol/qqsign.cpp
+        src/protocol/qqsign.h
         src/protocol/qqtcp.cpp
         src/protocol/qqtcp.h
         src/protocol/qqwtlogin.cpp
         src/protocol/qqwtlogin.h
 )
+set_target_properties(qq PROPERTIES ENABLE_EXPORTS ON)
 target_include_directories(qq PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/src/login
@@ -52,9 +92,11 @@ if(BUILD_TESTING)
             src/protocol/qqcrypto.cpp
             src/protocol/qqpacket.cpp
             src/protocol/qqqrcode.cpp
+            src/protocol/qqsign.cpp
             src/protocol/qqwtlogin.cpp
             src/protocol/qqtcp.cpp
     )
+    set_target_properties(qq_protocol_tests PROPERTIES ENABLE_EXPORTS ON)
     target_include_directories(qq_protocol_tests PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol
     )
@@ -62,6 +104,11 @@ if(BUILD_TESTING)
             OpenSSL::Crypto
             ${QRENCODE_LIBRARY}
             ${PNG_LIBRARIES}
+            ${CMAKE_DL_LIBS}
+            Threads::Threads
     )
     add_test(NAME qq_protocol_tests COMMAND qq_protocol_tests)
+    if(qq_signing_source)
+        add_test(NAME qq_native_signing_tests COMMAND qq_protocol_tests --native-signing)
+    endif()
 endif()
