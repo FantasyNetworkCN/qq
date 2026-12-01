@@ -14,6 +14,7 @@ pkg_check_modules(PNG REQUIRED libpng)
 pkg_check_modules(ICU REQUIRED icu-i18n icu-uc)
 pkg_check_modules(PANGO REQUIRED IMPORTED_TARGET pangoxft)
 pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
+pkg_check_modules(JSONC REQUIRED IMPORTED_TARGET json-c)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
 pkg_check_modules(AVFORMAT REQUIRED IMPORTED_TARGET
         libavformat libavcodec libavutil libswscale)
@@ -129,6 +130,7 @@ target_link_libraries(qq PRIVATE
         qq_gif
         qq_file_downloader
         PkgConfig::DBUS
+        PkgConfig::JSONC
         PkgConfig::MPV
         PkgConfig::AVFORMAT
         ${X11_LIBRARIES}
@@ -191,6 +193,7 @@ if(BUILD_TESTING)
             ${ICU_LIBRARIES}
             ${PNG_LIBRARIES}
             PkgConfig::AVFORMAT
+            PkgConfig::JSONC
             ${CMAKE_DL_LIBS}
             Threads::Threads
     )
@@ -210,7 +213,7 @@ if(BUILD_TESTING)
     target_link_libraries(qq_image_upload_tests PRIVATE
             OpenSSL::Crypto OpenSSL::SSL ZLIB::ZLIB JPEG::JPEG
             ${QRENCODE_LIBRARY} ${ICU_LIBRARIES} ${PNG_LIBRARIES}
-            PkgConfig::AVFORMAT ${CMAKE_DL_LIBS} Threads::Threads
+            PkgConfig::AVFORMAT PkgConfig::JSONC ${CMAKE_DL_LIBS} Threads::Threads
     )
     add_test(NAME qq_image_upload_tests COMMAND qq_image_upload_tests)
     if(qq_signing_source)

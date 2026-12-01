@@ -911,6 +911,49 @@ void testForwardedChatRecord()
             "forwarded chat record label was not decoded");
     require(message.forwardResId == "forward-token",
             "forwarded chat record resource id was not retained");
+
+    const std::string json =
+        R"({"app":"com.tencent.multimsg","meta":{"detail":{"resid":"nested-token","source":"群聊的聊天记录"}}})";
+    Bytes lightCompressed{0x01};
+    const auto lightData = zlibCompressed(json);
+    lightCompressed.insert(lightCompressed.end(), lightData.begin(), lightData.end());
+    qq::BinaryWriter light;
+    writeProtoMessage(light, 1, lightCompressed);
+    qq::BinaryWriter lightRich;
+    addRichElement(lightRich, 51, light.data());
+    const auto modern = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(200, 300, 400, lightRich.data())), 0);
+    require(modern.forwardResId == "nested-token"
+                && modern.text == "[聊天记录] 群聊的聊天记录",
+            "JSON forwarded chat record was not decoded");
+    qq::BinaryWriter other;
+    writeProtoString(other, 1, R"({"app":"other","meta":{"detail":{"resid":"wrong"}}})");
+    qq::BinaryWriter otherRich;
+    addRichElement(otherRich, 51, other.data());
+    const auto unrelated = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(200, 300, 400, otherRich.data())), 0);
+    require(unrelated.forwardResId.empty() && unrelated.text == "[链接]",
+            "unrelated light app was treated as a chat record");
+    const std::string nestedXml =
+        R"(<msg action="viewMultiMsg" brief="[聊天记录]" m_resid="" m_fileName="nested-part"><item><title>聊天记录</title></item></msg>)";
+    qq::BinaryWriter nestedTemplate;
+    writeProtoString(nestedTemplate, 1, nestedXml);
+    qq::BinaryWriter nestedRich;
+    addRichElement(nestedRich, 12, nestedTemplate.data());
+    const auto nested = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(200, 300, 400, nestedRich.data())), 0);
+    require(nested.forwardResId.empty() && nested.forwardFileName == "nested-part",
+            "nested chat record filename was not retained");
+    const std::string nestedJson =
+        R"({"app":"com.tencent.multimsg","meta":{"detail":{"uniseq":"embedded","source":"聊天记录"}}})";
+    qq::BinaryWriter nestedLight;
+    writeProtoString(nestedLight, 1, nestedJson);
+    qq::BinaryWriter nestedLightRich;
+    addRichElement(nestedLightRich, 51, nestedLight.data());
+    const auto nestedModern = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(200, 300, 400, nestedLightRich.data())), 0);
+    require(nestedModern.forwardFileName == "embedded",
+            "nested JSON chat record filename was not retained");
 }
 
 void testGroupHistory()

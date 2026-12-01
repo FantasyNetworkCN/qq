@@ -131,6 +131,7 @@ struct IncomingMessage
     std::string fileHash;
     std::string fileMd5;
     std::string forwardResId;
+    std::string forwardFileName;
     bool mediaOnly = false;
     bool mediaAnimated = false;
     std::vector<FaceSpan> faces;

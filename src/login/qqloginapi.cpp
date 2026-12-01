@@ -1036,6 +1036,21 @@ void QqLoginApi::messageLoop()
                     forward.resId, forward.group);
                 for (const auto &message : messages) {
                     qq::wtlogin::IncomingMessage outgoing = message;
+                    if ((outgoing.mediaKind == qq::MediaKind::Video
+                         || outgoing.mediaKind == qq::MediaKind::Image)
+                        && !outgoing.mediaNode.empty()) {
+                        try {
+                            const auto url = session_->refreshMediaUrl(outgoing);
+                            if (!url.empty()) {
+                                if (outgoing.mediaKind == qq::MediaKind::Video) {
+                                    outgoing.mediaDownloadUrl = url;
+                                } else {
+                                    outgoing.mediaUrl = url;
+                                }
+                            }
+                        } catch (const std::exception &) {
+                        }
+                    }
                     const bool needsUrl =
                         !outgoing.fileUuid.empty()
                         && ((outgoing.mediaKind == qq::MediaKind::Image

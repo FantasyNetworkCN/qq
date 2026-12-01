@@ -294,6 +294,7 @@ struct App
         int height = 700;
         std::string error;
         std::uint64_t id = 0;
+        int chatType = 0;
         std::string title;
         int scroll = 0;
         struct Item
@@ -1603,7 +1604,6 @@ void drawForwardWindow(App &app, App::ForwardViewer &viewer)
     XftDrawChange(app.textDraw, app.canvas);
     viewer.photoCards.clear();
     viewer.fileCards.clear();
-    viewer.nestedCards.clear();
     viewer.nestedCards.clear();
 
     XSetForeground(app.display, app.gc, rgb(kSurface));
@@ -3275,7 +3275,8 @@ void openForwardViewer(App &app, const App::ForwardCard &card)
                      | ButtonPressMask);
     viewer.open = true;
     viewer.loading = true;
-    viewer.id = card.id;
+    viewer.id = ++app.nextMediaId;
+    viewer.chatType = card.chatType;
     viewer.title = card.title.empty() ? "聊天记录" : card.title;
     const std::string windowTitle = "QQ - " + viewer.title;
     XStoreName(app.display, viewer.window, windowTitle.c_str());
@@ -3287,7 +3288,7 @@ void openForwardViewer(App &app, const App::ForwardCard &card)
         static_cast<int>(windowTitle.size()));
     XMapRaised(app.display, viewer.window);
     app.forwardViewers.push_back(std::move(viewer));
-    app.api.loadForwarded(card.id, card.resId, card.chatType == 82);
+    app.api.loadForwarded(app.forwardViewers.back().id, card.resId, card.chatType == 82);
     drawForwardWindow(app, app.forwardViewers.back());
 }
 
@@ -3373,7 +3374,7 @@ bool handleForwardWindowEvent(App &app, const XEvent &event)
         openForwardViewer(
             app, App::ForwardCard{
                 nested.bounds, nested.id, nested.resId,
-                0, 0, nested.title});
+                0, viewer.chatType, nested.title});
         return true;
     }
     for (const auto &photo : viewer.photoCards) {

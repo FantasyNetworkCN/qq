@@ -25,6 +25,7 @@
 #include <unicode/uchar.h>
 #include <unicode/ustring.h>
 #include <zlib.h>
+#include <json-c/json.h>
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -1113,7 +1114,7 @@ std::string decodeRichTemplate(Bytes data)
         && static_cast<unsigned char>(data[1]) == 0x78) {
         data.erase(data.begin());
     }
-    if (!data.empty() && data.front() == '<') {
+    if (!data.empty() && (data.front() == '<' || data.front() == '{')) {
         return std::string(data.begin(), data.end());
     }
 
@@ -1164,8 +1165,57 @@ struct RichMessageMeta
 {
     std::string label;
     std::string resId;
+    std::string fileName;
     bool forwarded = false;
 };
+
+RichMessageMeta lightAppMeta(const Bytes &data)
+{
+    const auto encoded = readProtoStringAt(data, std::array{1});
+    if (encoded.empty()) return {};
+    const std::string json = decodeRichTemplate(Bytes(encoded.begin(), encoded.end()));
+    if (json.empty()) return {};
+    json_tokener *tokener = json_tokener_new();
+    if (!tokener) return {};
+    json_object *root = json_tokener_parse_ex(tokener, json.data(), json.size());
+    const auto error = json_tokener_get_error(tokener);
+    json_tokener_free(tokener);
+    if (error != json_tokener_success || !root) {
+        if (root) json_object_put(root);
+        return {};
+    }
+    RichMessageMeta result;
+    json_object *app = nullptr;
+    json_object *meta = nullptr;
+    json_object *detail = nullptr;
+    json_object *resId = nullptr;
+    if (json_object_is_type(root, json_type_object)
+        && json_object_object_get_ex(root, "app", &app)
+        && json_object_is_type(app, json_type_string)
+        && std::string_view(json_object_get_string(app)) == "com.tencent.multimsg"
+        && json_object_object_get_ex(root, "meta", &meta)
+        && json_object_object_get_ex(meta, "detail", &detail)) {
+        if (json_object_object_get_ex(detail, "resid", &resId)
+            && json_object_is_type(resId, json_type_string)) {
+            result.resId = json_object_get_string(resId);
+        }
+        json_object *fileName = nullptr;
+        if (json_object_object_get_ex(detail, "uniseq", &fileName)
+            && json_object_is_type(fileName, json_type_string)) {
+            result.fileName = json_object_get_string(fileName);
+        }
+        result.forwarded = !result.resId.empty() || !result.fileName.empty();
+        result.label = "[聊天记录]";
+        json_object *title = nullptr;
+        if (json_object_object_get_ex(detail, "source", &title)
+            && json_object_is_type(title, json_type_string)) {
+            const std::string value = json_object_get_string(title);
+            if (!value.empty() && value != "聊天记录") result.label += " " + value;
+        }
+    }
+    json_object_put(root);
+    return result;
+}
 
 RichMessageMeta richMessageMeta(const Bytes &data)
 {
@@ -1188,6 +1238,7 @@ RichMessageMeta richMessageMeta(const Bytes &data)
     if (action == "viewMultiMsg" || brief.find("聊天记录") != std::string::npos) {
         result.forwarded = true;
         result.resId = xmlAttribute(xml, "m_resid");
+        result.fileName = xmlAttribute(xml, "m_fileName");
         if (!title.empty() && title != "聊天记录") {
             result.label = "[聊天记录] " + title;
         } else {
@@ -1500,6 +1551,7 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     auto meta = richMessageMeta(element.data);
                     if (meta.forwarded) {
                         message.forwardResId = std::move(meta.resId);
+                        message.forwardFileName = std::move(meta.fileName);
                     }
                     remember(meta.label.empty()
                                  ? "[卡片消息]" : std::move(meta.label));
@@ -1543,7 +1595,17 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     replyPrefix = ReplyPrefix::Leading;
                     break;
                 }
-                case 51: remember("[链接]"); break;
+                case 51: {
+                    const auto meta = lightAppMeta(element.data);
+                    if (meta.forwarded) {
+                        message.forwardResId = meta.resId;
+                        message.forwardFileName = meta.fileName;
+                        remember(meta.label);
+                    } else {
+                        remember("[链接]");
+                    }
+                    break;
+                }
                 case 53: {
                     std::uint64_t service = 0, business = 0;
                     Bytes payload;
@@ -4145,11 +4207,15 @@ std::vector<IncomingMessage> Session::fetchForwardedMessages(
     const std::string &resId, bool group)
 {
     if (resId.empty()) return {};
+    const auto separator = resId.find('\n');
+    const std::string resource = resId.substr(0, separator);
+    const std::string itemName = separator == std::string::npos
+        ? "MultiMsg" : resId.substr(separator + 1);
     BinaryWriter peerInfo;
     writeProtoString(peerInfo, 2, state_.uid);
     BinaryWriter receive;
     writeProtoMessage(receive, 1, peerInfo.data());
-    writeProtoString(receive, 2, resId);
+    writeProtoString(receive, 2, resource);
     writeProtoUInt(receive, 3, group ? 1 : 3);
 
     BinaryWriter attr;
@@ -4179,6 +4245,7 @@ std::vector<IncomingMessage> Session::fetchForwardedMessages(
     }
 
     std::vector<IncomingMessage> messages;
+    bool foundItem = false;
     for (const auto &item : parseProtoFields(decoded)) {
         if (item.number != 2 || item.wire != 2) continue;
         std::string fileName;
@@ -4190,19 +4257,24 @@ std::vector<IncomingMessage> Session::fetchForwardedMessages(
                 buffer = entry.data;
             }
         }
-        if (!fileName.empty() && fileName != "MultiMsg") continue;
+        if (fileName != itemName && !(fileName.empty() && itemName == "MultiMsg")) continue;
+        foundItem = true;
         for (const auto &entry : parseProtoFields(buffer)) {
             if (entry.number != 1 || entry.wire != 2) continue;
             BinaryWriter wrapped;
             writeProtoMessage(wrapped, 1, entry.data);
             try {
-                messages.push_back(
-                    parseMessagePush(wrapped.data(), state_.uin));
+                auto message = parseMessagePush(wrapped.data(), state_.uin);
+                if (message.forwardResId.empty() && !message.forwardFileName.empty()) {
+                    message.forwardResId = resource + "\n" + message.forwardFileName;
+                }
+                messages.push_back(std::move(message));
             } catch (const std::exception &) {
             }
         }
-        if (!messages.empty()) break;
+        break;
     }
+    if (!foundItem) throw std::runtime_error("QQ forwarded chat record item is unavailable");
     return messages;
 }
 
