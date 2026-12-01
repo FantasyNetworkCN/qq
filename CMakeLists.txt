@@ -12,6 +12,7 @@ find_package(JPEG REQUIRED)
 pkg_check_modules(X11 REQUIRED x11 xft libpng)
 pkg_check_modules(PNG REQUIRED libpng)
 pkg_check_modules(ICU REQUIRED icu-i18n icu-uc)
+pkg_check_modules(PANGO REQUIRED IMPORTED_TARGET pangoxft)
 find_library(QRENCODE_LIBRARY NAMES qrencode)
 if(NOT QRENCODE_LIBRARY)
     find_file(QRENCODE_LIBRARY NAMES libqrencode.so.4 REQUIRED
@@ -55,8 +56,13 @@ else()
     message(STATUS "QQ signing files are not configured. Build is enabled; QR login requires scripts/import_qq_signing.py with the QQ 3.2.36-55123 amd64 deb.")
 endif()
 
+add_library(qq_composer STATIC src/ui/composer.cpp)
+target_include_directories(qq_composer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qq_composer PUBLIC PkgConfig::PANGO)
+
 add_executable(qq
         src/main.cpp
+        src/ui/x11composer.cpp
         src/login/qqloginapi.cpp
         src/login/qqloginapi.h
         src/protocol/qqcrypto.cpp
@@ -84,6 +90,7 @@ target_include_directories(qq PRIVATE
 )
 target_link_directories(qq PRIVATE ${X11_LIBRARY_DIRS})
 target_link_libraries(qq PRIVATE
+        qq_composer
         ${X11_LIBRARIES}
         OpenSSL::Crypto
         OpenSSL::SSL
@@ -97,6 +104,10 @@ target_link_libraries(qq PRIVATE
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(qq_composer_tests tests/test_composer.cpp)
+    target_link_libraries(qq_composer_tests PRIVATE qq_composer)
+    add_test(NAME qq_composer_tests COMMAND qq_composer_tests)
+
     add_executable(qq_protocol_tests
             tests/test_protocol.cpp
             src/protocol/qqcrypto.cpp

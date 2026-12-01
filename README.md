@@ -34,6 +34,13 @@ ctest --test-dir build --output-on-failure
 构建时校验所有签名依赖的 SHA-256，运行时再校验原生模块本身。
 分发或移动程序时，将 `qq-signing/` 与可执行文件放在同一目录。
 
-构建依赖包括 OpenSSL、X11/Xft、libpng、libqrencode。
+构建依赖包括 OpenSSL、X11/Xft、Pango（`pangoxft`）、libpng、libqrencode。
 签名运行时还使用 libgnutls、GLib/GObject/GIO、libuv、NSS 和 NSPR。
 签名状态缓存在进程内，容量上限为 1MiB。`qq-signing/` 属于程序运行依赖。
+
+### 消息输入框
+
+- 点击定位光标，拖动选字，双击选词，三击选段落；`Shift` 加方向键或点击可扩展选区。
+- `Ctrl+A / C / X / V` 全选、复制、剪切、粘贴；`Ctrl+Z` 撤销，`Ctrl+Shift+Z` 或 `Ctrl+Y` 重做。也可用右键菜单操作。
+- `Ctrl+←/→` 按词移动，`Home/End` 跳到当前段落首尾，`Ctrl+Home/End` 跳到草稿首尾。
+- `Enter` 发送，`Shift+Enter` 换行。长文本自动折行，可用滚轮查看；切换会话时保留当前运行期间的草稿。

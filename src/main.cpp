@@ -1,5 +1,6 @@
 #include "qqloginapi.h"
 #include "qqsign.h"
+#include "ui/x11composer.h"
 
 #include <X11/Xlib.h>
 #include <X11/Xatom.h>
@@ -14,6 +15,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <clocale>
 #include <cstdint>
 #include <cstdlib>
@@ -31,6 +33,10 @@ constexpr int kLoginHeight = 540;
 constexpr int kMainWidth = 960;
 constexpr int kMainHeight = 640;
 constexpr int kSidebarWidth = 360;
+constexpr int kComposerLeft = kSidebarWidth + 28;
+constexpr int kComposerWidth = kMainWidth - kSidebarWidth - 154;
+constexpr int kComposerBottom = kMainHeight - 16;
+constexpr qq::ui::ComposerBox kSendButton{kMainWidth - 112, kMainHeight - 58, 84, 42};
 constexpr unsigned long kBackground = 0x17212b;
 constexpr unsigned long kPanel = 0x242f3d;
 constexpr unsigned long kAccent = 0x2aabee;
@@ -71,18 +77,19 @@ struct ChatItem
     std::int64_t lastActivity = 0;
     bool pinned = false;
     int pinnedRank = 0;
+    std::string draft;
 };
 
 struct App
 {
     Display *display = nullptr;
     Window window{};
+    Drawable canvas{};
+    Pixmap mainBuffer{};
     GC gc{};
     Visual *visual = nullptr;
     Colormap colormap{};
     XftDraw *textDraw = nullptr;
-    XIM inputMethod = nullptr;
-    XIC inputContext = nullptr;
     XftFont *titleFont = nullptr;
     XftFont *bodyFont = nullptr;
     XftFont *emojiTitleFont = nullptr;
@@ -110,19 +117,13 @@ struct App
     int chatScroll = 0;
     bool contactsLoaded = false;
     std::string syncMessage = "正在同步会话…";
-    std::string composer;
-    std::string clipboardText;
-    bool clipboardPasteFallback = false;
+    qq::ui::X11Composer composer;
     std::string title = "QQ 客户端扫码登录";
     std::string status = "正在加载客户端二维码…";
     std::string accountUin;
     std::uint64_t selfUin = 0;
     std::string deviceName;
     Atom wmDeleteWindow = None;
-    Atom clipboardAtom = None;
-    Atom primaryAtom = None;
-    Atom utf8StringAtom = None;
-    Atom selectionProperty = None;
     Page page = Page::Login;
     QqLoginApi api;
 };
@@ -271,66 +272,6 @@ void drawText(App &app, XftFont *font, XftColor &color, int x, int y, const std:
     flush(text.size());
 }
 
-void eraseLastUtf8(std::string &text)
-{
-    if (text.empty()) return;
-    std::size_t offset = text.size() - 1;
-    while (offset > 0
-           && (static_cast<std::uint8_t>(text[offset]) & 0xc0) == 0x80) {
-        --offset;
-    }
-    text.erase(offset);
-}
-
-void copyComposerToClipboard(App &app)
-{
-    if (app.composer.empty()) return;
-    app.clipboardText = app.composer;
-    XSetSelectionOwner(app.display, app.clipboardAtom, app.window, CurrentTime);
-}
-
-void handleSelectionRequest(App &app, const XSelectionRequestEvent &request)
-{
-    XSelectionEvent response{};
-    response.type = SelectionNotify;
-    response.display = request.display;
-    response.requestor = request.requestor;
-    response.selection = request.selection;
-    response.target = request.target;
-    response.property = None;
-    response.time = request.time;
-
-    Atom property = request.property;
-    if (property == None) property = request.target;
-    if (request.target == XA_STRING || request.target == app.utf8StringAtom) {
-        const Atom type =
-            request.target == app.utf8StringAtom ? app.utf8StringAtom : XA_STRING;
-        XChangeProperty(app.display, request.requestor, property, type, 8,
-                        PropModeReplace,
-                        reinterpret_cast<const unsigned char *>(
-                            app.clipboardText.data()),
-                        static_cast<int>(app.clipboardText.size()));
-        response.property = property;
-    } else {
-        const Atom supported[] = {app.utf8StringAtom, XA_STRING};
-        XChangeProperty(app.display, request.requestor, property, XA_ATOM, 32,
-                        PropModeReplace,
-                        reinterpret_cast<const unsigned char *>(supported), 2);
-        response.property = property;
-    }
-    XSendEvent(app.display, request.requestor, False, NoEventMask,
-               reinterpret_cast<XEvent *>(&response));
-    XFlush(app.display);
-}
-
-void requestClipboardPaste(App &app)
-{
-    app.clipboardPasteFallback = false;
-    XConvertSelection(app.display, app.clipboardAtom, app.utf8StringAtom,
-                      app.selectionProperty, app.window, CurrentTime);
-    XFlush(app.display);
-}
-
 void drawCenteredText(App &app, XftFont *font, XftColor &color, int y, const std::string &text)
 {
     XGlyphInfo extents{};
@@ -344,17 +285,17 @@ void fillRoundedRect(App &app, int x, int y, int width, int height,
                      int radius, unsigned long color)
 {
     XSetForeground(app.display, app.gc, color);
-    XFillRectangle(app.display, app.window, app.gc,
+    XFillRectangle(app.display, app.canvas, app.gc,
                    x + radius, y, width - radius * 2, height);
-    XFillRectangle(app.display, app.window, app.gc,
+    XFillRectangle(app.display, app.canvas, app.gc,
                    x, y + radius, width, height - radius * 2);
-    XFillArc(app.display, app.window, app.gc, x, y,
+    XFillArc(app.display, app.canvas, app.gc, x, y,
              radius * 2, radius * 2, 90 * 64, 90 * 64);
-    XFillArc(app.display, app.window, app.gc, x + width - radius * 2, y,
+    XFillArc(app.display, app.canvas, app.gc, x + width - radius * 2, y,
              radius * 2, radius * 2, 0, 90 * 64);
-    XFillArc(app.display, app.window, app.gc, x, y + height - radius * 2,
+    XFillArc(app.display, app.canvas, app.gc, x, y + height - radius * 2,
              radius * 2, radius * 2, 180 * 64, 90 * 64);
-    XFillArc(app.display, app.window, app.gc,
+    XFillArc(app.display, app.canvas, app.gc,
              x + width - radius * 2, y + height - radius * 2,
              radius * 2, radius * 2, 270 * 64, 90 * 64);
 }
@@ -363,7 +304,7 @@ void fillCircle(App &app, int centerX, int centerY, int radius,
                 unsigned long color)
 {
     XSetForeground(app.display, app.gc, color);
-    XFillArc(app.display, app.window, app.gc,
+    XFillArc(app.display, app.canvas, app.gc,
              centerX - radius, centerY - radius,
              radius * 2, radius * 2, 0, 360 * 64);
 }
@@ -504,7 +445,7 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
         }
         XSetClipMask(app.display, app.gc, maskEntry->second);
         XSetClipOrigin(app.display, app.gc, x, y);
-        XPutImage(app.display, app.window, app.gc, scaledImage,
+        XPutImage(app.display, app.canvas, app.gc, scaledImage,
                   0, 0, x, y, side, side);
         XSetClipMask(app.display, app.gc, None);
         XSetClipOrigin(app.display, app.gc, 0, 0);
@@ -528,16 +469,16 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
 void renderLogin(App &app)
 {
     XSetForeground(app.display, app.gc, rgb(kBackground));
-    XFillRectangle(app.display, app.window, app.gc, 0, 0, kLoginWidth, kLoginHeight);
+    XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kLoginWidth, kLoginHeight);
 
     XSetForeground(app.display, app.gc, rgb(kPanel));
-    XFillRectangle(app.display, app.window, app.gc, 36, 84, 348, 352);
+    XFillRectangle(app.display, app.canvas, app.gc, 36, 84, 348, 352);
     drawCenteredText(app, app.titleFont, app.textColor, 52, app.title);
 
     if (app.qrImage) {
         XSetForeground(app.display, app.gc, 0xffffff);
-        XFillRectangle(app.display, app.window, app.gc, 60, 100, 300, 300);
-        XPutImage(app.display, app.window, app.gc, app.qrImage,
+        XFillRectangle(app.display, app.canvas, app.gc, 60, 100, 300, 300);
+        XPutImage(app.display, app.canvas, app.gc, app.qrImage,
                   0, 0, 60, 100, 300, 300);
     } else {
         drawCenteredText(app, app.bodyFont, app.mutedColor, 255, "正在加载二维码…");
@@ -546,7 +487,7 @@ void renderLogin(App &app)
     drawCenteredText(app, app.bodyFont, app.mutedColor, 428, app.status);
 
     XSetForeground(app.display, app.gc, rgb(kAccent));
-    XFillRectangle(app.display, app.window, app.gc, 140, 458, 140, 38);
+    XFillRectangle(app.display, app.canvas, app.gc, 140, 458, 140, 38);
     drawCenteredText(app, app.bodyFont, app.buttonColor, 483, "刷新二维码");
     XFlush(app.display);
 }
@@ -554,12 +495,12 @@ void renderLogin(App &app)
 void renderMain(App &app)
 {
     XSetForeground(app.display, app.gc, rgb(kMainBackground));
-    XFillRectangle(app.display, app.window, app.gc, 0, 0, kMainWidth, kMainHeight);
+    XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kMainWidth, kMainHeight);
 
     XSetForeground(app.display, app.gc, rgb(kMainPanel));
-    XFillRectangle(app.display, app.window, app.gc, 0, 0, kSidebarWidth, kMainHeight);
+    XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kSidebarWidth, kMainHeight);
     XSetForeground(app.display, app.gc, rgb(kDivider));
-    XFillRectangle(app.display, app.window, app.gc,
+    XFillRectangle(app.display, app.canvas, app.gc,
                    kSidebarWidth - 1, 0, 1, kMainHeight);
 
     drawAvatar(app, app.selfAvatar, 34, 31, 20, "Q");
@@ -568,7 +509,7 @@ void renderMain(App &app)
     fillRoundedRect(app, 16, 76, kSidebarWidth - 32, 40, 20, kPanel);
     drawText(app, app.bodyFont, app.mutedColor, 36, 102, "搜索");
     XSetForeground(app.display, app.gc, rgb(kMuted));
-    XDrawLine(app.display, app.window, app.gc, 24, 116, kSidebarWidth - 24, 116);
+    XDrawLine(app.display, app.canvas, app.gc, 24, 116, kSidebarWidth - 24, 116);
 
     constexpr int rowStart = 128;
     constexpr int rowHeight = 82;
@@ -585,7 +526,7 @@ void renderMain(App &app)
                 fillRoundedRect(app, 8, y, kSidebarWidth - 16, rowHeight - 2,
                                 12, 0x213140);
                 XSetForeground(app.display, app.gc, rgb(kAccent));
-                XFillRectangle(app.display, app.window, app.gc, 8, y + 16, 3, 50);
+                XFillRectangle(app.display, app.canvas, app.gc, 8, y + 16, 3, 50);
             }
             const auto &chat = app.chats[index];
             drawAvatar(app, chat.avatar, 52, y + 41, 25, chat.name);
@@ -603,17 +544,17 @@ void renderMain(App &app)
                          : (chat.type == 82 ? "群号 " : "QQ号 ")
                                + std::to_string(chat.uin));
             XSetForeground(app.display, app.gc, rgb(kDivider));
-            XDrawLine(app.display, app.window, app.gc,
+            XDrawLine(app.display, app.canvas, app.gc,
                       92, y + rowHeight - 1, kSidebarWidth - 16,
                       y + rowHeight - 1);
         }
     }
 
     XSetForeground(app.display, app.gc, rgb(kMainPanel));
-    XFillRectangle(app.display, app.window, app.gc,
+    XFillRectangle(app.display, app.canvas, app.gc,
                    kSidebarWidth, 0, kMainWidth - kSidebarWidth, 64);
     XSetForeground(app.display, app.gc, rgb(kDivider));
-    XFillRectangle(app.display, app.window, app.gc,
+    XFillRectangle(app.display, app.canvas, app.gc,
                    kSidebarWidth, 63, kMainWidth - kSidebarWidth, 1);
     const ChatItem *selected =
         app.selectedChat >= 0
@@ -690,18 +631,22 @@ void renderMain(App &app)
                  (kSidebarWidth + kMainWidth - extents.xOff) / 2, 300, empty);
     }
 
+    const int composerHeight = app.composer.preferredHeight(kComposerWidth);
+    const qq::ui::ComposerBox box{kComposerLeft, kComposerBottom - composerHeight,
+                                  kComposerWidth, composerHeight};
     XSetForeground(app.display, app.gc, rgb(kDivider));
-    XFillRectangle(app.display, app.window, app.gc,
-                   kSidebarWidth, kMainHeight - 74,
+    XFillRectangle(app.display, app.canvas, app.gc,
+                   kSidebarWidth, box.y - 16,
                    kMainWidth - kSidebarWidth, 1);
-    fillRoundedRect(app, kSidebarWidth + 28, kMainHeight - 58,
-                    kMainWidth - kSidebarWidth - 154, 42, 21, kMainPanel);
-    drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 48,
-             kMainHeight - 32,
-             app.composer.empty() ? "输入消息" : app.composer);
-    fillRoundedRect(app, kMainWidth - 112, kMainHeight - 58, 84, 42, 21, kAccent);
-    drawText(app, app.bodyFont, app.buttonColor, kMainWidth - 92,
-             kMainHeight - 32, "发送");
+    fillRoundedRect(app, box.x, box.y, box.width, box.height, 14,
+                    app.composer.focused() ? 0x1b2936 : kMainPanel);
+    const auto &send = kSendButton;
+    fillRoundedRect(app, send.x, send.y, send.width, send.height, 21,
+                    selected && !app.composer.text().empty() ? kAccent : kPanel);
+    drawText(app, app.bodyFont, app.buttonColor, send.x + 20, send.y + 26, "发送");
+    app.composer.draw(box, app.canvas, app.textDraw, app.gc, app.textColor, app.mutedColor);
+    XCopyArea(app.display, app.canvas, app.window, app.gc,
+              0, 0, kMainWidth, kMainHeight, 0, 0);
     XFlush(app.display);
 }
 
@@ -712,6 +657,28 @@ void render(App &app)
     } else {
         renderLogin(app);
     }
+}
+
+void selectChat(App &app, int index)
+{
+    if (app.selectedChat != index) {
+        if (app.selectedChat >= 0) app.chats[app.selectedChat].draft = app.composer.text();
+        app.selectedChat = index;
+        app.composer.setText(app.chats[index].draft);
+        app.chats[index].draft.clear();
+    }
+    app.composer.setFocused(true);
+}
+
+void sendComposer(App &app)
+{
+    if (app.selectedChat < 0 || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
+        || app.composer.text().find_first_not_of(" \t\n") == std::string::npos) return;
+    const auto &chat = app.chats[app.selectedChat];
+    if (chat.type != 82 && (chat.type != 166 || chat.uid.empty())) return;
+    app.api.sendMessage(chat.uin, chat.uid, app.composer.text(), chat.type);
+    app.composer.setText();
+    app.composer.setFocused(true);
 }
 
 void setWindowTitle(App &app, const std::string &title)
@@ -743,6 +710,9 @@ void showMainPage(App &app, const std::string &loginPayload)
         app.deviceName = loginPayload.substr(device + devicePrefix.size());
     }
     app.page = Page::Main;
+    app.canvas = app.mainBuffer;
+    XftDrawChange(app.textDraw, app.canvas);
+    app.composer.setFocused(true);
     app.chats.clear();
     app.contacts.clear();
     app.uidToUin.clear();
@@ -766,8 +736,7 @@ void showMainPage(App &app, const std::string &loginPayload)
 bool initX11(App &app)
 {
     std::setlocale(LC_ALL, "");
-    const char *inputModifiers = std::getenv("XMODIFIERS");
-    XSetLocaleModifiers(inputModifiers && *inputModifiers ? inputModifiers : "");
+    XSetLocaleModifiers("");
     app.display = XOpenDisplay(nullptr);
     if (!app.display) {
         return false;
@@ -826,30 +795,15 @@ bool initX11(App &app)
                     XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<unsigned char *>(icon.data()),
                     static_cast<int>(icon.size()));
-    app.clipboardAtom = XInternAtom(app.display, "CLIPBOARD", False);
-    app.primaryAtom = XInternAtom(app.display, "PRIMARY", False);
-    app.utf8StringAtom = XInternAtom(app.display, "UTF8_STRING", False);
-    app.selectionProperty =
-        XInternAtom(app.display, "QQ_SELECTION", False);
-    app.inputMethod = XOpenIM(app.display, nullptr, nullptr, nullptr);
-    unsigned long inputMethodEvents = 0;
-    if (app.inputMethod) {
-        app.inputContext = XCreateIC(
-            app.inputMethod, XNInputStyle,
-            XIMPreeditNothing | XIMStatusNothing, XNClientWindow,
-            app.window, XNFocusWindow, app.window, nullptr);
-        if (app.inputContext) {
-            XGetICValues(app.inputContext, XNFilterEvents, &inputMethodEvents,
-                         nullptr);
-            XSetICFocus(app.inputContext);
-        }
-    }
+    app.composer.init(app.display, app.window);
     XSelectInput(app.display, app.window,
-                 ExposureMask | ButtonPressMask | FocusChangeMask
-                     | StructureNotifyMask | KeyPressMask | KeyReleaseMask
-                     | inputMethodEvents);
+                 ExposureMask | StructureNotifyMask | app.composer.eventMask());
+    app.canvas = app.window;
+    app.mainBuffer = XCreatePixmap(app.display, app.window, kMainWidth, kMainHeight,
+                                    DefaultDepth(app.display, screen));
     app.gc = XCreateGC(app.display, app.window, 0, nullptr);
-    app.textDraw = XftDrawCreate(app.display, app.window, app.visual, app.colormap);
+    XSetGraphicsExposures(app.display, app.gc, False);
+    app.textDraw = XftDrawCreate(app.display, app.canvas, app.visual, app.colormap);
     app.titleFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=18:weight=bold");
     app.bodyFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=11");
     if (!app.titleFont) {
@@ -1101,7 +1055,13 @@ int main()
             {x11Fd, POLLIN, 0},
             {eventFd, POLLIN, 0},
         };
-        if (::poll(fds, 2, -1) < 0) break;
+        const int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
+        const int ready = ::poll(fds, 2, timeout);
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (ready == 0 && app.composer.scrollDrag()) render(app);
         if (eventFd >= 0 && (fds[1].revents & POLLIN)) app.api.readEvents();
         while (XPending(app.display)) {
             XEvent event;
@@ -1113,169 +1073,70 @@ int main()
             } else if (event.type == MapNotify) {
                 XSetInputFocus(app.display, app.window, RevertToParent,
                                CurrentTime);
-                if (app.inputContext) XSetICFocus(app.inputContext);
-            } else if (event.type == ButtonPress) {
-                XSetInputFocus(app.display, app.window, RevertToParent,
-                               CurrentTime);
-                if (app.inputContext) XSetICFocus(app.inputContext);
+            } else if (event.type == ButtonPress && event.xbutton.window == app.window) {
+                const auto &mouse = event.xbutton;
+                if (mouse.button == Button1 || mouse.button == Button2 || mouse.button == Button3) {
+                    XSetInputFocus(app.display, app.window, RevertToParent, mouse.time);
+                }
                 if (app.page == Page::Login) {
-                    if (event.xbutton.x >= 140 && event.xbutton.x <= 280
-                        && event.xbutton.y >= 458 && event.xbutton.y <= 496) {
-                        app.api.refresh();
-                    }
-                } else if (event.xbutton.x < kSidebarWidth) {
+                    if (mouse.button == Button1 && mouse.x >= 140 && mouse.x <= 280
+                        && mouse.y >= 458 && mouse.y <= 496) app.api.refresh();
+                    continue;
+                }
+                if (app.composer.buttonPress(mouse)) {
+                    render(app);
+                    continue;
+                }
+                if (mouse.button == Button1 && kSendButton.contains(mouse.x, mouse.y)) {
+                    sendComposer(app);
+                } else if (mouse.x < kSidebarWidth) {
                     constexpr int rowStart = 128;
                     constexpr int rowHeight = 82;
                     constexpr int visibleRows = 6;
-                    if (event.xbutton.button == Button4) {
+                    if (mouse.button == Button4) {
                         app.chatScroll = std::max(0, app.chatScroll - 1);
-                        render(app);
-                    } else if (event.xbutton.button == Button5) {
+                    } else if (mouse.button == Button5) {
                         const int maximum = std::max(
                             0, static_cast<int>(app.chats.size()) - visibleRows);
                         app.chatScroll = std::min(maximum, app.chatScroll + 1);
-                        render(app);
-                    } else if (event.xbutton.button == Button1
-                               && event.xbutton.y >= rowStart) {
-                        const int row = (event.xbutton.y - rowStart) / rowHeight;
+                    } else if (mouse.button == Button1) {
+                        const int row = (mouse.y - rowStart) / rowHeight;
                         const int index = app.chatScroll + row;
-                        if (row >= 0 && row < visibleRows
-                            && index >= 0
+                        if (mouse.y >= rowStart && row < visibleRows
                             && static_cast<std::size_t>(index) < app.chats.size()) {
-                            app.selectedChat = index;
-                            render(app);
+                            selectChat(app, index);
+                        } else {
+                            app.composer.setFocused(false);
                         }
                     }
-                } else if (event.xbutton.button == Button1
-                           && event.xbutton.x >= kMainWidth - 112
-                           && event.xbutton.x <= kMainWidth - 28
-                           && event.xbutton.y >= kMainHeight - 58
-                           && event.xbutton.y <= kMainHeight - 16) {
-                    if (!app.composer.empty() && app.selectedChat >= 0
-                        && static_cast<std::size_t>(app.selectedChat)
-                               < app.chats.size()) {
-                        auto &chat = app.chats[app.selectedChat];
-                        if ((chat.type == 166 && !chat.uid.empty())
-                            || chat.type == 82) {
-                            app.api.sendMessage(chat.uin, chat.uid,
-                                                app.composer, chat.type);
-                            app.composer.clear();
-                        }
-                    }
+                } else if (mouse.button == Button1) {
+                    app.composer.setFocused(false);
+                }
+                render(app);
+            } else if (event.type == ButtonRelease && app.page == Page::Main) {
+                if (app.composer.buttonRelease(event.xbutton)) render(app);
+            } else if (event.type == MotionNotify && app.page == Page::Main) {
+                if (app.composer.motion(event.xmotion)) render(app);
+            } else if (event.type == LeaveNotify && event.xcrossing.window == app.window) {
+                app.composer.pointerLeft();
+            } else if ((event.type == FocusIn || event.type == FocusOut)
+                       && event.xfocus.window == app.window && event.xfocus.detail != NotifyInferior
+                       && event.xfocus.mode != NotifyGrab && event.xfocus.mode != NotifyUngrab) {
+                app.composer.setWindowFocused(event.type == FocusIn);
+                if (app.page == Page::Main) render(app);
+            } else if (event.type == KeyPress && event.xkey.window == app.window) {
+                if (app.page == Page::Login) {
+                    if (XLookupKeysym(&event.xkey, 0) == XK_Escape) running = false;
+                    continue;
+                }
+                using KeyResult = qq::ui::X11Composer::KeyResult;
+                const auto result = app.composer.keyPress(event.xkey);
+                if (result == KeyResult::Quit) running = false;
+                else if (result == KeyResult::Submit) {
+                    sendComposer(app);
                     render(app);
-                }
-            } else if (event.type == FocusIn) {
-                if (app.inputContext) XSetICFocus(app.inputContext);
-            } else if (event.type == FocusOut) {
-                if (app.inputContext) XUnsetICFocus(app.inputContext);
-            } else if (event.type == SelectionRequest) {
-                handleSelectionRequest(app, event.xselectionrequest);
-            } else if (event.type == SelectionNotify) {
-                if (event.xselection.requestor == app.window) {
-                    Atom type = None;
-                    int format = 0;
-                    unsigned long count = 0;
-                    unsigned long remaining = 0;
-                    unsigned char *data = nullptr;
-                    if (event.xselection.property != None
-                        && XGetWindowProperty(
-                               app.display, app.window,
-                               event.xselection.property, 0,
-                               1024 * 1024, False, AnyPropertyType, &type,
-                               &format, &count, &remaining, &data)
-                               == Success
-                        && data) {
-                        if (format == 8
-                            && (type == app.utf8StringAtom
-                                || type == XA_STRING)) {
-                            app.composer.append(
-                                reinterpret_cast<char *>(data), count);
-                            app.composer.erase(
-                                std::remove(app.composer.begin(),
-                                            app.composer.end(), '\0'),
-                                app.composer.end());
-                            render(app);
-                        }
-                        XFree(data);
-                        XDeleteProperty(app.display, app.window,
-                                        event.xselection.property);
-                    } else if (!app.clipboardPasteFallback) {
-                        app.clipboardPasteFallback = true;
-                        XConvertSelection(app.display, app.primaryAtom,
-                                          app.utf8StringAtom,
-                                          app.selectionProperty, app.window,
-                                          CurrentTime);
-                        XFlush(app.display);
-                    }
-                }
-            } else if (event.type == KeyPress) {
-                KeySym key = XLookupKeysym(&event.xkey, 0);
-                const bool control =
-                    (event.xkey.state & ControlMask) != 0;
-                const bool alt = (event.xkey.state & Mod1Mask) != 0;
-                if (app.page == Page::Main && control
-                    && (key == XK_q || key == XK_Q)) {
-                    running = false;
-                } else if (app.page == Page::Main && control
-                    && (key == XK_v || key == XK_V)) {
-                    requestClipboardPaste(app);
-                } else if (app.page == Page::Main && control
-                           && (key == XK_c || key == XK_C)) {
-                    copyComposerToClipboard(app);
-                } else if (key == XK_Escape) {
-                    if (app.page == Page::Main) {
-                        app.composer.clear();
-                        render(app);
-                    } else {
-                        running = false;
-                    }
-                } else if (app.page == Page::Main) {
-                    if (key == XK_Return || key == XK_KP_Enter) {
-                        if (!app.composer.empty() && app.selectedChat >= 0
-                            && static_cast<std::size_t>(app.selectedChat)
-                                   < app.chats.size()) {
-                            auto &chat = app.chats[app.selectedChat];
-                            if ((chat.type == 166 && !chat.uid.empty())
-                                || chat.type == 82) {
-                                app.api.sendMessage(chat.uin, chat.uid,
-                                                    app.composer, chat.type);
-                                app.composer.clear();
-                            }
-                        }
-                        render(app);
-                    } else if (key == XK_BackSpace) {
-                        eraseLastUtf8(app.composer);
-                        render(app);
-                    } else if (!control && !alt) {
-                        char text[256]{};
-                        KeySym ignored = NoSymbol;
-                        Status status = 0;
-                        int length = app.inputContext
-                            ? Xutf8LookupString(app.inputContext, &event.xkey,
-                                                text, sizeof(text) - 1,
-                                                &ignored, &status)
-                            : XLookupString(&event.xkey, text,
-                                            sizeof(text) - 1, &ignored,
-                                            nullptr);
-                        std::string dynamicText;
-                        if (status == XBufferOverflow && length > 0) {
-                            dynamicText.resize(static_cast<std::size_t>(length) + 1);
-                            length = Xutf8LookupString(
-                                app.inputContext, &event.xkey,
-                                dynamicText.data(),
-                                static_cast<int>(dynamicText.size()), &ignored,
-                                &status);
-                        }
-                        const char *committed = dynamicText.empty()
-                            ? text : dynamicText.data();
-                        if (length > 0 && status != XBufferOverflow
-                            && status != XLookupNone
-                            && status != XLookupKeySym) {
-                            app.composer.append(
-                                committed, static_cast<std::size_t>(length));
-                            render(app);
-                        }
-                    }
+                } else if (result == KeyResult::Redraw) {
+                    render(app);
                 }
             } else if (event.type == ClientMessage
                        && event.xclient.window == app.window
@@ -1284,6 +1145,8 @@ int main()
                        && static_cast<Atom>(event.xclient.data.l[0])
                               == app.wmDeleteWindow) {
                 running = false;
+            } else if (app.composer.selectionEvent(event) && app.page == Page::Main) {
+                render(app);
             }
         }
     }
@@ -1305,9 +1168,9 @@ int main()
     }
     if (app.emojiTitleFont) XftFontClose(app.display, app.emojiTitleFont);
     if (app.emojiBodyFont) XftFontClose(app.display, app.emojiBodyFont);
-    if (app.inputContext) XDestroyIC(app.inputContext);
-    if (app.inputMethod) XCloseIM(app.inputMethod);
+    app.composer.shutdown();
     XftDrawDestroy(app.textDraw);
+    XFreePixmap(app.display, app.mainBuffer);
     XFreeGC(app.display, app.gc);
     XDestroyWindow(app.display, app.window);
     XCloseDisplay(app.display);
