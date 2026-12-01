@@ -46,11 +46,11 @@ try{
   const engine=w.NodeIQQNTWrapperEngine.get();
   const root=process.cwd();
   engine.initWithDeskTopConfig({
-   platform_type:2,app_type:1,app_version:appVersion,os_version:os.release(),
+   platform_type:7,app_type:8,app_version:appVersion,os_version:os.release(),
    global_path_config:{desktopGlobalPath:root,mobileGlobalDBPath:root+"/nt_data",mobileGlobalDataPath:root+"/nt_data",mobileGlobalTempPath:root+"/tmp",base_path_prefix:root},
    thumb_config:{maxSide:960,minSide:128,longLimit:960,density:1},
    use_xlog:false,qua,enableEnvConfig:false
-  },()=>{});emit("engine_ready");
+  },(...a)=>emit("engine_init",{args:encodeArgs(a)}));emit("engine_ready");
  }catch(e){emit("engine_failed",{message:String(e.message||e)})}
  s=w.NodeIKernelLoginService.get();
  let machineSource="";
