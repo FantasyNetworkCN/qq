@@ -155,7 +155,30 @@ std::filesystem::path mediaCachePath(const std::string &key)
     std::snprintf(suffix, sizeof(suffix), "%016llx",
                   static_cast<unsigned long long>(stableHash(key)));
     return std::filesystem::path(home) / ".cache" / "qq-login-api"
-        / "image-cache" / "media" / (std::string(suffix) + ".png");
+        / "image-cache" / "media-v2" / (std::string(suffix) + ".png");
+}
+
+std::string stableMediaCacheKey(const std::string &path)
+{
+    const std::size_t query = path.find('?');
+    if (query == std::string::npos) return path;
+    std::string result = path.substr(0, query);
+    std::string_view values(path.data() + query + 1,
+                            path.size() - query - 1);
+    while (!values.empty()) {
+        const std::size_t separator = values.find('&');
+        const std::string_view parameter = values.substr(0, separator);
+        const std::size_t equals = parameter.find('=');
+        const std::string_view name = parameter.substr(0, equals);
+        if (!parameter.empty() && name != "rkey" && name != "spec"
+            && name != "term") {
+            result += result.find('?') == std::string::npos ? "?" : "&";
+            result += parameter;
+        }
+        if (separator == std::string_view::npos) break;
+        values.remove_prefix(separator + 1);
+    }
+    return result;
 }
 
 Bytes readMediaCache(const std::string &key)
@@ -532,7 +555,7 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
     const std::string host = remainder.substr(0, slash);
     std::string path = remainder.substr(slash);
     auto original = path;
-    const std::string stablePath = path.substr(0, path.find('?'));
+    const std::string stablePath = stableMediaCacheKey(path);
     const std::string cacheKey =
         std::string(preview ? "full:" : "thumb:") + stablePath;
     if (auto cached = readMediaCache(cacheKey); !cached.empty()) {
