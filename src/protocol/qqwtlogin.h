@@ -187,6 +187,15 @@ public:
                                   const std::string &text);
     std::uint64_t sendGroupTextMessage(std::uint64_t groupUin,
                                        const std::string &text);
+    std::uint64_t sendImageMessage(std::uint64_t peerUin,
+                                   const std::string &peerUid,
+                                   const std::vector<std::uint8_t> &image,
+                                   std::uint32_t width, std::uint32_t height,
+                                   std::uint32_t pictureFormat);
+    std::uint64_t sendGroupImageMessage(
+        std::uint64_t groupUin, const std::vector<std::uint8_t> &image,
+        std::uint32_t width, std::uint32_t height,
+        std::uint32_t pictureFormat);
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload);
     HistoryPage fetchDirectMessages(

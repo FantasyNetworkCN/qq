@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -21,6 +22,10 @@
 #include <unicode/uchar.h>
 #include <unicode/ustring.h>
 #include <zlib.h>
+
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/ssl.h>
 
 namespace qq::wtlogin {
 namespace {
@@ -98,6 +103,141 @@ void writeLengthPrefixedU32(BinaryWriter &writer, const Bytes &value)
 void writeLengthPrefixedU32(BinaryWriter &writer, const std::string &value)
 {
     writeLengthPrefixedU32(writer, ascii(value));
+}
+
+Bytes digest(const Bytes &data, const EVP_MD *algorithm)
+{
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    if (!context) return {};
+    Bytes result(EVP_MD_size(algorithm));
+    unsigned length = 0;
+    if (EVP_DigestInit_ex(context, algorithm, nullptr) != 1
+        || EVP_DigestUpdate(context, data.data(), data.size()) != 1
+        || EVP_DigestFinal_ex(context, result.data(), &length) != 1) {
+        EVP_MD_CTX_free(context);
+        return {};
+    }
+    EVP_MD_CTX_free(context);
+    result.resize(length);
+    return result;
+}
+
+std::string digestHex(const Bytes &data, const EVP_MD *algorithm)
+{
+    static constexpr char upper[] = "0123456789ABCDEF";
+    const Bytes value = digest(data, algorithm);
+    std::string result;
+    result.reserve(value.size() * 2);
+    for (const std::uint8_t byte : value) {
+        result.push_back(upper[byte >> 4]);
+        result.push_back(upper[byte & 0x0f]);
+    }
+    return result;
+}
+
+Bytes decodeChunkedBody(const Bytes &body)
+{
+    Bytes result;
+    std::size_t offset = 0;
+    while (offset < body.size()) {
+        const auto end = std::search(
+            body.begin() + offset, body.end(), "\r\n", "\r\n" + 2);
+        if (end == body.end()) break;
+        std::string lengthText(body.begin() + offset, end);
+        const auto extension = lengthText.find(';');
+        if (extension != std::string::npos) lengthText.resize(extension);
+        const std::size_t length = static_cast<std::size_t>(
+            std::strtoull(lengthText.c_str(), nullptr, 16));
+        offset = static_cast<std::size_t>(end - body.begin()) + 2;
+        if (length == 0 || length > body.size() - offset) break;
+        result.insert(result.end(), body.begin() + offset,
+                      body.begin() + offset + length);
+        offset += length;
+        if (offset + 1 < body.size() && body[offset] == '\r'
+            && body[offset + 1] == '\n') {
+            offset += 2;
+        }
+    }
+    return result;
+}
+
+Bytes httpsPost(const std::string &host, const std::string &path,
+                const Bytes &body)
+{
+    static SSL_CTX *context = [] {
+        SSL_CTX *value = SSL_CTX_new(TLS_client_method());
+        if (!value) return static_cast<SSL_CTX *>(nullptr);
+        SSL_CTX_set_verify(value, SSL_VERIFY_PEER, nullptr);
+        SSL_CTX_set_default_verify_paths(value);
+        return value;
+    }();
+    if (!context) return {};
+    qq::TcpSocket socket;
+    if (!socket.connect(host, 443, 15000)) return {};
+    SSL *connection = SSL_new(context);
+    if (!connection) return {};
+    SSL_set_mode(connection, SSL_MODE_AUTO_RETRY);
+    SSL_set_tlsext_host_name(connection, host.c_str());
+    SSL_set1_host(connection, host.c_str());
+    SSL_set_fd(connection, socket.nativeHandle());
+    if (SSL_connect(connection) != 1) {
+        SSL_free(connection);
+        return {};
+    }
+    const std::string request =
+        "POST " + path + " HTTP/1.1\r\n"
+        "Host: " + host + "\r\n"
+        "User-Agent: Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.2)\r\n"
+        "Accept: */*\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "Connection: close\r\n\r\n";
+    const auto writeAll = [&](const std::uint8_t *data, std::size_t size) {
+        std::size_t sent = 0;
+        while (sent < size) {
+            const int count = SSL_write(
+                connection, data + sent,
+                static_cast<int>(std::min<std::size_t>(
+                    size - sent, 1U << 20)));
+            if (count <= 0) return false;
+            sent += static_cast<std::size_t>(count);
+        }
+        return true;
+    };
+    if (!writeAll(reinterpret_cast<const std::uint8_t *>(request.data()),
+                  request.size())
+        || !writeAll(body.data(), body.size())) {
+        SSL_free(connection);
+        return {};
+    }
+    Bytes response;
+    std::array<std::uint8_t, 16384> buffer{};
+    for (;;) {
+        const int count = SSL_read(connection, buffer.data(), buffer.size());
+        if (count <= 0) break;
+        response.insert(response.end(), buffer.begin(), buffer.begin() + count);
+        if (response.size() > 16 * 1024 * 1024) break;
+    }
+    SSL_set_quiet_shutdown(connection, 1);
+    SSL_shutdown(connection);
+    SSL_free(connection);
+    const std::string marker = "\r\n\r\n";
+    const auto headerEnd = std::search(
+        response.begin(), response.end(), marker.begin(), marker.end());
+    if (headerEnd == response.end()) return {};
+    std::string headers(response.begin(), headerEnd);
+    std::transform(headers.begin(), headers.end(), headers.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
+    if (headers.find(" 200 ") == std::string::npos) return {};
+    const std::size_t bodyOffset =
+        static_cast<std::size_t>(headerEnd - response.begin()) + marker.size();
+    Bytes result(response.begin() + bodyOffset, response.end());
+    if (headers.find("transfer-encoding: chunked") != std::string::npos) {
+        result = decodeChunkedBody(result);
+    }
+    return result;
 }
 
 void addTlv(BinaryWriter &writer, std::uint16_t tag, const Bytes &value)
@@ -1512,6 +1652,315 @@ Bytes buildSendTextPayload(std::uint64_t peerUin, const std::string &peerUid,
     return request.take();
 }
 
+struct UploadedImage
+{
+    Bytes messageInfo;
+    Bytes compat;
+};
+
+Bytes buildOidbEnvelope(std::uint32_t command, std::uint32_t service,
+                        const Bytes &body)
+{
+    BinaryWriter oidb;
+    writeProtoUInt(oidb, 1, command);
+    writeProtoUInt(oidb, 2, service);
+    writeProtoUInt(oidb, 3, 0);
+    writeProtoMessage(oidb, 4, body);
+    writeProtoString(oidb, 5, "");
+    writeProtoUInt(oidb, 12, 0);
+    return oidb.take();
+}
+
+UploadedImage uploadImage(Session &session, std::uint64_t peerUin,
+                          const std::string &peerUid, const Bytes &image,
+                          int type, std::uint32_t width, std::uint32_t height,
+                          std::uint32_t pictureFormat)
+{
+    const bool group = type == 82;
+    const std::string md5 = digestHex(image, EVP_md5());
+    const std::string sha1 = digestHex(image, EVP_sha1());
+    if (md5.empty() || sha1.empty()) {
+        throw std::runtime_error("failed to hash QQ image");
+    }
+    const std::string suffix = pictureFormat == 1000 ? "jpg"
+        : pictureFormat == 1001 ? "png"
+        : pictureFormat == 1002 ? "webp"
+        : pictureFormat == 2000 ? "gif" : "img";
+
+    BinaryWriter fileType;
+    writeProtoUInt(fileType, 1, 1);
+    writeProtoUInt(fileType, 2, pictureFormat);
+    BinaryWriter fileInfo;
+    writeProtoUInt(fileInfo, 1, image.size());
+    writeProtoString(fileInfo, 2, md5);
+    writeProtoString(fileInfo, 3, sha1);
+    writeProtoString(fileInfo, 4, md5 + "." + suffix);
+    writeProtoMessage(fileInfo, 5, fileType.data());
+    writeProtoUInt(fileInfo, 6, width);
+    writeProtoUInt(fileInfo, 7, height);
+    writeProtoUInt(fileInfo, 9, 1);
+    BinaryWriter uploadInfo;
+    writeProtoMessage(uploadInfo, 1, fileInfo.data());
+    writeProtoUInt(uploadInfo, 2, 0);
+
+    const Bytes c2cReserve{
+        0x08, 0x00, 0x18, 0x00, 0x20, 0x00, 0x42, 0x00, 0x50, 0x00,
+        0x62, 0x00, 0x92, 0x01, 0x00, 0x9a, 0x01, 0x00, 0xa2, 0x01,
+        0x0c, 0x08, 0x00, 0x12, 0x00, 0x18, 0x00, 0x20, 0x00, 0x28,
+        0x00, 0x3a, 0x00,
+    };
+    const Bytes groupReserve{
+        0x08, 0x00, 0x18, 0x00, 0x20, 0x00, 0x4a, 0x00, 0x50, 0x00,
+        0x62, 0x00, 0x92, 0x01, 0x00, 0x9a, 0x01, 0x00, 0xaa, 0x01,
+        0x0c, 0x08, 0x00, 0x12, 0x00, 0x18, 0x00, 0x20, 0x00, 0x28,
+        0x00, 0x3a, 0x00,
+    };
+    BinaryWriter pictureExtension;
+    writeProtoUInt(pictureExtension, 1, 0);
+    writeProtoString(pictureExtension, 2, "[图片]");
+    writeProtoMessage(
+        pictureExtension, group ? 12 : 11,
+        Bytes(group ? groupReserve.begin() : c2cReserve.begin(),
+              group ? groupReserve.end() : c2cReserve.end()));
+    BinaryWriter businessExtension;
+    writeProtoMessage(businessExtension, 1, pictureExtension.data());
+    writeProtoMessage(businessExtension, 2, {});
+    writeProtoMessage(businessExtension, 3, {});
+
+    BinaryWriter common;
+    writeProtoUInt(common, 1, 1);
+    writeProtoUInt(common, 2, 100);
+    BinaryWriter scene;
+    writeProtoUInt(scene, 101, 2);
+    writeProtoUInt(scene, 102, 1);
+    if (group) {
+        BinaryWriter groupInfo;
+        writeProtoUInt(groupInfo, 1, peerUin);
+        writeProtoUInt(scene, 200, 2);
+        writeProtoMessage(scene, 202, groupInfo.data());
+    } else {
+        BinaryWriter c2c;
+        writeProtoUInt(c2c, 1, 2);
+        writeProtoString(c2c, 2, peerUid);
+        writeProtoUInt(scene, 200, 1);
+        writeProtoMessage(scene, 201, c2c.data());
+    }
+    BinaryWriter client;
+    writeProtoUInt(client, 1, 2);
+    BinaryWriter requestHead;
+    writeProtoMessage(requestHead, 1, common.data());
+    writeProtoMessage(requestHead, 2, scene.data());
+    writeProtoMessage(requestHead, 3, client.data());
+
+    const Bytes random = crypto::randomBytes(8);
+    std::uint64_t clientRandomId = 0;
+    for (const std::uint8_t byte : random) {
+        clientRandomId = (clientRandomId << 8) | byte;
+    }
+    BinaryWriter uploadRequest;
+    writeProtoMessage(uploadRequest, 1, uploadInfo.data());
+    writeProtoUInt(uploadRequest, 2, 1);
+    writeProtoUInt(uploadRequest, 3, 0);
+    writeProtoUInt(uploadRequest, 4, clientRandomId);
+    writeProtoUInt(uploadRequest, 5, group ? 2 : 1);
+    writeProtoMessage(uploadRequest, 6, businessExtension.data());
+    writeProtoUInt(uploadRequest, 7, 10);
+    writeProtoUInt(uploadRequest, 8, 0);
+
+    BinaryWriter mediaRequest;
+    writeProtoMessage(mediaRequest, 1, requestHead.data());
+    writeProtoMessage(mediaRequest, 2, uploadRequest.data());
+    const std::uint32_t command = group ? 0x11c4 : 0x11c5;
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string service = "OidbSvcTrpcTcp.0x";
+    for (int shift = 12; shift >= 0; shift -= 4) {
+        service.push_back(hex[(command >> shift) & 0xf]);
+    }
+    service += "_100";
+    const Bytes response = session.requestService(
+        service, buildOidbEnvelope(command, 100, mediaRequest.take()));
+
+    std::int32_t result = 0;
+    std::string error;
+    Bytes mediaResponse;
+    for (const auto &field : parseProtoFields(response)) {
+        if (field.number == 3 && field.wire == 0) {
+            result = static_cast<std::int32_t>(field.value);
+        } else if (field.number == 4 && field.wire == 2) {
+            mediaResponse = field.data;
+        } else if (field.number == 5 && field.wire == 2) {
+            error.assign(field.data.begin(), field.data.end());
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error(error.empty()
+                                     ? "QQ image upload failed: "
+                                           + std::to_string(result)
+                                     : error);
+    }
+
+    const auto responseCode = readProtoUIntAt(
+        mediaResponse, std::array{1, 2});
+    if (responseCode && *responseCode != 0) {
+        const auto message = readProtoStringAt(
+            mediaResponse, std::array{1, 3});
+        throw std::runtime_error(message.empty()
+                                     ? "QQ image upload was rejected"
+                                     : message);
+    }
+    const auto uploadValue = readProtoStringAt(mediaResponse, std::array{2});
+    if (uploadValue.empty()) {
+        throw std::runtime_error("QQ image upload returned no data");
+    }
+    const Bytes upload(uploadValue.begin(), uploadValue.end());
+    const auto ukey = readProtoStringAt(upload, std::array{1});
+    UploadedImage uploaded;
+    const auto uploadInfoBytes = readProtoStringAt(upload, std::array{6});
+    uploaded.messageInfo.assign(uploadInfoBytes.begin(), uploadInfoBytes.end());
+    const auto compat = readProtoStringAt(upload, std::array{8});
+    uploaded.compat.assign(compat.begin(), compat.end());
+
+    if (!ukey.empty()) {
+        constexpr std::size_t chunkSize = 1024 * 1024;
+        const std::size_t chunkCount =
+            std::max<std::size_t>(1, (image.size() + chunkSize - 1) / chunkSize);
+        BinaryWriter states;
+        for (std::size_t index = 0; index < chunkCount; ++index) {
+            const std::size_t length =
+                std::min(image.size(), (index + 1) * chunkSize);
+            const Bytes prefix(image.begin(), image.begin() + length);
+            const Bytes hash = digest(prefix, EVP_sha1());
+            writeProtoString(
+                states, 1, std::string(hash.begin(), hash.end()));
+        }
+        const std::uint32_t appId = group ? 1407U : 1406U;
+        for (std::size_t index = 0; index < chunkCount; ++index) {
+            const std::size_t start = index * chunkSize;
+            const std::size_t length = std::min(chunkSize, image.size() - start);
+            const Bytes chunk(image.begin() + start,
+                              image.begin() + start + length);
+            const Bytes chunkHash = digest(chunk, EVP_sha1());
+            BinaryWriter body;
+            writeProtoString(body, 1, "");
+            writeProtoString(body, 2, ukey);
+            writeProtoUInt(body, 3, start);
+            writeProtoUInt(body, 4, start + length - 1);
+            writeProtoString(
+                body, 5,
+                std::string(chunkHash.begin(), chunkHash.end()));
+            writeProtoMessage(body, 6, states.data());
+            writeProtoString(
+                body, 7,
+                std::string(reinterpret_cast<const char *>(chunk.data()),
+                            chunk.size()));
+            BinaryWriter request;
+            writeProtoUInt(request, 1, 0);
+            writeProtoUInt(request, 2, appId);
+            writeProtoUInt(request, 3, 2);
+            writeProtoMessage(request, 107, body.data());
+            const Bytes uploadResponse = httpsPost(
+                "multimedia.qfile.qq.com", "/sliceupload", request.take());
+            if (readProtoStringAt(uploadResponse, std::array{5}) != "success") {
+                throw std::runtime_error("QQ image transfer failed");
+            }
+        }
+    }
+    if (uploaded.messageInfo.empty()) {
+        throw std::runtime_error("QQ image upload returned no message metadata");
+    }
+    return uploaded;
+}
+
+Bytes buildSendImagePayload(std::uint64_t peerUin, const std::string &peerUid,
+                            const UploadedImage &image,
+                            std::uint64_t clientSequence,
+                            std::uint32_t random, bool group)
+{
+    BinaryWriter element;
+    if (!image.compat.empty()) {
+        writeProtoMessage(element, group ? 8 : 4, image.compat);
+    }
+    BinaryWriter common;
+    writeProtoUInt(common, 1, 48);
+    writeProtoMessage(common, 2, image.messageInfo);
+    writeProtoUInt(common, 3, group ? 20 : 10);
+    writeProtoMessage(element, 53, common.data());
+    BinaryWriter richText;
+    writeProtoMessage(richText, 2, element.data());
+    BinaryWriter body;
+    writeProtoMessage(body, 1, richText.data());
+
+    BinaryWriter routing;
+    if (group) {
+        BinaryWriter groupRoute;
+        writeProtoUInt(groupRoute, 1, peerUin);
+        writeProtoMessage(routing, 2, groupRoute.data());
+    } else {
+        BinaryWriter c2c;
+        writeProtoUInt(c2c, 1, peerUin);
+        writeProtoString(c2c, 2, peerUid);
+        writeProtoMessage(routing, 1, c2c.data());
+    }
+    BinaryWriter content;
+    writeProtoUInt(content, 1, 1);
+    writeProtoUInt(content, 2, 0);
+    writeProtoUInt(content, 3, 0);
+    writeProtoUInt(content, 4, 0);
+    BinaryWriter request;
+    writeProtoMessage(request, 1, routing.data());
+    writeProtoMessage(request, 2, content.data());
+    writeProtoMessage(request, 3, body.data());
+    writeProtoUInt(request, 4, clientSequence);
+    writeProtoUInt(request, 5, random);
+    return request.take();
+}
+
+std::uint64_t sendImagePayload(Session &session, std::uint64_t peerUin,
+                               const std::string &peerUid,
+                               const Bytes &image, bool group,
+                               std::uint32_t width, std::uint32_t height,
+                               std::uint32_t pictureFormat)
+{
+    if (peerUin == 0 || image.empty() || width == 0 || height == 0
+        || (!group && peerUid.empty())) {
+        throw std::invalid_argument("invalid QQ image message");
+    }
+    const UploadedImage uploaded = uploadImage(
+        session, peerUin, peerUid, image, group ? 82 : 166,
+        width, height, pictureFormat);
+    const Bytes randomBytes = crypto::randomBytes(4);
+    const std::uint32_t random =
+        (static_cast<std::uint32_t>(randomBytes[0]) << 24)
+        | (static_cast<std::uint32_t>(randomBytes[1]) << 16)
+        | (static_cast<std::uint32_t>(randomBytes[2]) << 8) | randomBytes[3];
+    const std::uint64_t clientSequence =
+        (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
+    const Bytes payload = buildSendImagePayload(
+        peerUin, peerUid, uploaded, clientSequence, random, group);
+    const Bytes response = session.requestService("MessageSvc.PbSendMsg", payload);
+    std::int32_t result = 0;
+    std::string error;
+    std::uint64_t sequence = clientSequence;
+    for (const auto &field : parseProtoFields(response)) {
+        if (field.number == 1 && field.wire == 0) {
+            result = static_cast<std::int32_t>(field.value);
+        } else if (field.number == 2 && field.wire == 2) {
+            error.assign(field.data.begin(), field.data.end());
+        } else if (field.number == 11 && field.wire == 0) {
+            sequence = field.value;
+        } else if (field.number == 14 && field.wire == 0 && field.value != 0) {
+            sequence = field.value;
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error(error.empty()
+                                     ? "QQ image send failed: "
+                                           + std::to_string(result)
+                                     : error);
+    }
+    return sequence;
+}
+
 Bytes parseServiceFrame(const Bytes &frame)
 {
     BinaryReader reader(frame);
@@ -2084,6 +2533,26 @@ std::uint64_t Session::sendGroupTextMessage(std::uint64_t groupUin,
                                      : error);
     }
     return sequence;
+}
+
+std::uint64_t Session::sendImageMessage(std::uint64_t peerUin,
+                                        const std::string &peerUid,
+                                        const std::vector<std::uint8_t> &image,
+                                        std::uint32_t width,
+                                        std::uint32_t height,
+                                        std::uint32_t pictureFormat)
+{
+    return sendImagePayload(*this, peerUin, peerUid, image, false,
+                            width, height, pictureFormat);
+}
+
+std::uint64_t Session::sendGroupImageMessage(
+    std::uint64_t groupUin, const std::vector<std::uint8_t> &image,
+    std::uint32_t width, std::uint32_t height,
+    std::uint32_t pictureFormat)
+{
+    return sendImagePayload(*this, groupUin, "", image, true,
+                            width, height, pictureFormat);
 }
 
 Bytes buildDirectHistoryRequest(const std::string &peerUid, HistoryCursor cursor,

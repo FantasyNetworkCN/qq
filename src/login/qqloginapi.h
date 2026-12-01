@@ -54,6 +54,10 @@ public:
         std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using SendErrorCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &)>;
+    using ImageSentCallback = std::function<void(
+        std::uint64_t, int, std::uint64_t, std::uint64_t)>;
+    using ImageSendErrorCallback = std::function<void(
+        std::uint64_t, int, std::uint64_t, const std::string &)>;
     using RecentCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &,
         std::int64_t, std::uint64_t, int, bool, bool)>;
@@ -68,6 +72,10 @@ public:
     void cancel();
     void sendMessage(std::uint64_t uin, const std::string &uid,
                      const std::string &text, int type = 166);
+    void sendImage(std::uint64_t uin, const std::string &uid,
+                   std::vector<std::uint8_t> image, int type,
+                   std::uint32_t width, std::uint32_t height,
+                   std::uint32_t pictureFormat, std::uint64_t localId);
     void loadHistory(std::uint64_t uin, const std::string &uid, int type,
                      qq::HistoryCursor cursor);
     void shutdown();
@@ -82,6 +90,8 @@ public:
     ContactsDoneCallback onContactsDone;
     MessageCallback onMessage;
     SendErrorCallback onSendError;
+    ImageSentCallback onImageSent;
+    ImageSendErrorCallback onImageSendError;
     HistoryDoneCallback onHistoryDone;
     RecentCallback onRecent;
     PinnedCallback onPinned;
@@ -114,6 +124,12 @@ private:
         std::string uid;
         std::string text;
         int type = 166;
+        std::vector<std::uint8_t> image;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t pictureFormat = 0;
+        std::uint64_t localId = 0;
+        bool imageMessage = false;
     };
     std::mutex outgoingMutex_;
     std::deque<OutgoingMessage> outgoing_;

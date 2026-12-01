@@ -364,6 +364,28 @@ void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
     outgoing_.push_back({uin, uid, text, type});
 }
 
+void QqLoginApi::sendImage(std::uint64_t uin, const std::string &uid,
+                           std::vector<std::uint8_t> image, int type,
+                           std::uint32_t width, std::uint32_t height,
+                           std::uint32_t pictureFormat, std::uint64_t localId)
+{
+    if (uin == 0 || image.empty() || image.size() > 8 * 1024 * 1024
+        || width == 0 || height == 0
+        || (type == 166 && uid.empty())) return;
+    const std::lock_guard lock(outgoingMutex_);
+    OutgoingMessage message;
+    message.uin = uin;
+    message.uid = uid;
+    message.type = type;
+    message.image = std::move(image);
+    message.width = width;
+    message.height = height;
+    message.pictureFormat = pictureFormat;
+    message.localId = localId;
+    message.imageMessage = true;
+    outgoing_.push_back(std::move(message));
+}
+
 void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
                              int type, qq::HistoryCursor cursor)
 {
@@ -506,6 +528,28 @@ void QqLoginApi::readEvents()
                     std::stoi(std::string(fields[2])),
                     decodeText(std::string(fields[4])),
                     std::string(fields[3]));
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "image_sent" && fields.size() >= 5) {
+            try {
+                if (onImageSent) {
+                    onImageSent(
+                        std::stoull(std::string(fields[1])),
+                        std::stoi(std::string(fields[2])),
+                        std::stoull(std::string(fields[3])),
+                        std::stoull(std::string(fields[4])));
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "image_send_error" && fields.size() >= 5) {
+            try {
+                if (onImageSendError) {
+                    onImageSendError(
+                        std::stoull(std::string(fields[1])),
+                        std::stoi(std::string(fields[2])),
+                        std::stoull(std::string(fields[3])),
+                        std::string(fields[4]));
+                }
             } catch (const std::exception &) {
             }
         } else if (kind == "recent" && fields.size() >= 6) {
@@ -707,24 +751,48 @@ void QqLoginApi::messageLoop()
         }
         if (hasOutgoing) {
             try {
-                if (outgoing.type == 82) {
+                if (outgoing.imageMessage) {
+                    const std::uint64_t sequence = outgoing.type == 82
+                        ? session_->sendGroupImageMessage(
+                              outgoing.uin, outgoing.image,
+                              outgoing.width, outgoing.height,
+                              outgoing.pictureFormat)
+                        : session_->sendImageMessage(
+                              outgoing.uin, outgoing.uid, outgoing.image,
+                              outgoing.width, outgoing.height,
+                              outgoing.pictureFormat);
+                    emitEvent("image_sent\t"
+                              + std::to_string(outgoing.uin) + "\t"
+                              + std::to_string(outgoing.type) + "\t"
+                              + std::to_string(outgoing.localId) + "\t"
+                              + std::to_string(sequence));
+                } else if (outgoing.type == 82) {
                     session_->sendGroupTextMessage(outgoing.uin, outgoing.text);
                 } else {
                     session_->sendTextMessage(outgoing.uin, outgoing.uid,
                                               outgoing.text);
                 }
-                emitEvent("message\t" + std::to_string(outgoing.uin)
+                if (!outgoing.imageMessage) emitEvent(
+                          "message\t" + std::to_string(outgoing.uin)
                           + "\t" + std::to_string(outgoing.type) + "\t"
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
                           + "\t1\t\t\t" + encodeText(outgoing.text)
                           + "\t0\t\t\t0\t0\t0\t\t");
             } catch (const std::exception &error) {
-                emitEvent("message_send_error\t"
-                          + std::to_string(outgoing.uin) + "\t"
-                          + std::to_string(outgoing.type) + "\t"
-                          + cleanField(error.what()) + "\t"
-                          + encodeText(outgoing.text));
+                if (outgoing.imageMessage) {
+                    emitEvent("image_send_error\t"
+                              + std::to_string(outgoing.uin) + "\t"
+                              + std::to_string(outgoing.type) + "\t"
+                              + std::to_string(outgoing.localId) + "\t"
+                              + cleanField(error.what()));
+                } else {
+                    emitEvent("message_send_error\t"
+                              + std::to_string(outgoing.uin) + "\t"
+                              + std::to_string(outgoing.type) + "\t"
+                              + cleanField(error.what()) + "\t"
+                              + encodeText(outgoing.text));
+                }
             }
         }
 

@@ -17,6 +17,7 @@ pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
 pkg_check_modules(AVFORMAT REQUIRED IMPORTED_TARGET
         libavformat libavcodec libavutil libswscale)
+pkg_check_modules(GTK3 REQUIRED IMPORTED_TARGET gtk+-3.0)
 find_library(QRENCODE_LIBRARY NAMES qrencode)
 if(NOT QRENCODE_LIBRARY)
     find_file(QRENCODE_LIBRARY NAMES libqrencode.so.4 REQUIRED
@@ -87,6 +88,8 @@ add_executable(qq
         src/ui/desktop_notify.h
         src/ui/video_player.cpp
         src/ui/video_player.h
+        src/ui/image_picker.cpp
+        src/ui/image_picker.h
         src/login/qqloginapi.cpp
         src/login/qqloginapi.h
         src/protocol/qqcrypto.cpp
@@ -120,6 +123,7 @@ target_link_libraries(qq PRIVATE
         PkgConfig::DBUS
         PkgConfig::MPV
         PkgConfig::AVFORMAT
+        PkgConfig::GTK3
         ${X11_LIBRARIES}
         OpenSSL::Crypto
         OpenSSL::SSL

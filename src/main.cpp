@@ -5,6 +5,7 @@
 #include "ui/desktop_notify.h"
 #include "ui/gif_image.h"
 #include "ui/image_loader.h"
+#include "ui/image_picker.h"
 #include "ui/photo_viewer.h"
 #include "ui/video_player.h"
 #include "ui/x11composer.h"
@@ -52,6 +53,7 @@ constexpr int kChatRowStart = 176;
 constexpr int kChatRowHeight = 86;
 constexpr int kMessageMaxWidth = 480;
 constexpr int kSendSide = 52;
+constexpr int kAttachSide = 44;
 constexpr int kPhotoCardSide = 148;
 constexpr int kQuoteHeight = 58;
 // Leave room under the application's 100 MiB budget for image caches and I/O.
@@ -171,6 +173,7 @@ struct ChatItem
         bool pending = false;
         bool failed = false;
         bool statusVisible = false;
+        std::uint64_t localId = 0;
         std::size_t storageSize() const
         {
             return 2 * sizeof(Message) + senderName.capacity()
@@ -314,13 +317,20 @@ int composerBottom(const App &app)
 
 int composerWidth(const App &app)
 {
-    return std::max(160, app.windowWidth - composerLeft(app) - kSendSide - 48);
+    return std::max(160, app.windowWidth - composerLeft(app) - 144);
 }
 
 qq::ui::ComposerBox sendButton(const App &app)
 {
     return {app.windowWidth - 24 - kSendSide,
             app.windowHeight - 24 - kSendSide, kSendSide, kSendSide};
+}
+
+qq::ui::ComposerBox attachButton(const App &app)
+{
+    const auto send = sendButton(app);
+    return {send.x - kAttachSide - 12, send.y + (kSendSide - kAttachSide) / 2,
+            kAttachSide, kAttachSide};
 }
 
 int messageMaximumWidth(const App &app)
@@ -908,6 +918,25 @@ void drawSendIcon(App &app, int centerX, int centerY, unsigned long color)
         {static_cast<short>(centerX - 5), static_cast<short>(centerY)},
     };
     XFillPolygon(app.display, app.canvas, app.gc, plane, 4, Nonconvex, CoordModeOrigin);
+}
+
+void drawImageIcon(App &app, int centerX, int centerY, unsigned long color)
+{
+    XSetForeground(app.display, app.gc, color);
+    XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
+    XDrawRectangle(app.display, app.canvas, app.gc,
+                   centerX - 9, centerY - 8, 18, 16);
+    XFillArc(app.display, app.canvas, app.gc,
+             centerX + 1, centerY - 5, 5, 5, 0, 360 * 64);
+    XPoint mountain[] = {
+        {static_cast<short>(centerX - 7), static_cast<short>(centerY + 6)},
+        {static_cast<short>(centerX - 1), static_cast<short>(centerY - 1)},
+        {static_cast<short>(centerX + 4), static_cast<short>(centerY + 4)},
+        {static_cast<short>(centerX + 7), static_cast<short>(centerY + 1)},
+        {static_cast<short>(centerX + 9), static_cast<short>(centerY + 6)},
+    };
+    XDrawLines(app.display, app.canvas, app.gc, mountain, 5, CoordModeOrigin);
+    XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
 }
 
 void drawPinIcon(App &app, int centerX, int centerY, unsigned long color)
@@ -1856,6 +1885,12 @@ void renderMain(App &app)
         strokeRoundedRect(app, box.x, box.y, box.width, box.height,
                           22, kPrimary, 1);
     }
+    const auto attach = attachButton(app);
+    fillCircle(app, attach.x + attach.width / 2,
+               attach.y + attach.height / 2, attach.width / 2,
+               kSurfaceContainerHigh);
+    drawImageIcon(app, attach.x + attach.width / 2,
+                  attach.y + attach.height / 2, kPrimary);
     const auto send = sendButton(app);
     const bool canSend = selected
         && app.composer.text().find_first_not_of(" \t\n") != std::string::npos;
@@ -2359,6 +2394,56 @@ void sendComposer(App &app)
     render(app);
 }
 
+void sendPickedImage(App &app, qq::ui::PickedImage image)
+{
+    if (app.selectedChat < 0
+        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
+        || image.bytes.empty() || image.width == 0 || image.height == 0) {
+        return;
+    }
+    const auto &selected = app.chats[app.selectedChat];
+    const std::uint64_t uin = selected.uin;
+    const std::string uid = selected.uid;
+    const int type = selected.type;
+    if (type != 82 && (type != 166 || uid.empty())) return;
+
+    auto thumbnail = makeMediaImage(app, image.bytes);
+    if (!thumbnail) return;
+    const std::uint64_t id = ++app.nextMediaId;
+    const bool animated = thumbnail->frames.size() > 1;
+    app.thumbnails.store(id, std::move(thumbnail));
+
+    auto &chat = app.chats[app.selectedChat];
+    const auto now = static_cast<std::int64_t>(std::time(nullptr));
+    ChatItem::Message optimistic;
+    optimistic.outgoing = true;
+    optimistic.fromUin = app.selfUin;
+    optimistic.text = "[图片]";
+    optimistic.time = now;
+    optimistic.mediaKind = MediaKind::Image;
+    optimistic.mediaId = id;
+    optimistic.mediaOnly = true;
+    optimistic.mediaAnimated = animated;
+    optimistic.pending = true;
+    optimistic.statusVisible = true;
+    optimistic.localId = id;
+    const std::size_t previousSize = chat.messages.size();
+    chat.history.inserted(previousSize, previousSize);
+    chat.messages.push_back(optimistic);
+    app.messageBytes += optimistic.storageSize();
+    chat.preview = "[图片]";
+    chat.lastActivity = now;
+    chat.history.scroll = 0;
+    chat.history.firstVisible = 0;
+    reorderChats(app);
+
+    app.api.sendImage(
+        uin, uid, std::move(image.bytes), type, image.width, image.height,
+        image.pictureFormat, id);
+    app.mainDirty = false;
+    render(app);
+}
+
 void setWindowTitle(App &app, const std::string &title)
 {
     XStoreName(app.display, app.window, title.c_str());
@@ -2667,11 +2752,11 @@ int main()
                 near, until,
                 [&](const ChatItem::Message &message) {
                     if (message.outgoing != outgoing || message.fromUin != fromUin
-                        || message.text != text || message.faces != faces
-                        || message.reply != reply
+                        || message.text != text) return false;
+                    if (message.sequence && sequence) return message.sequence == sequence;
+                    if (message.faces != faces || message.reply != reply
                         || message.mediaUrl != mediaUrl
                         || message.mediaDownloadUrl != mediaDownloadUrl) return false;
-                    if (message.sequence && sequence) return message.sequence == sequence;
                     return true;
                 });
         if (optimistic) {
@@ -2767,6 +2852,38 @@ int main()
             pending->failed = true;
         }
         chat->preview = "发送失败：" + text;
+        app.mainDirty = true;
+    };
+    app.api.onImageSent = [&app](std::uint64_t uin, int type,
+                                 std::uint64_t localId,
+                                 std::uint64_t sequence) {
+        const auto chat = findChat(app, uin, type);
+        if (chat == app.chats.end()) return;
+        const auto message = std::find_if(
+            chat->messages.begin(), chat->messages.end(),
+            [localId](const ChatItem::Message &entry) {
+                return entry.localId == localId;
+            });
+        if (message == chat->messages.end()) return;
+        message->pending = false;
+        message->failed = false;
+        if (sequence) message->sequence = sequence;
+        app.mainDirty = true;
+    };
+    app.api.onImageSendError = [&app](std::uint64_t uin, int type,
+                                      std::uint64_t localId,
+                                      const std::string &) {
+        const auto chat = findChat(app, uin, type);
+        if (chat == app.chats.end()) return;
+        const auto message = std::find_if(
+            chat->messages.begin(), chat->messages.end(),
+            [localId](const ChatItem::Message &entry) {
+                return entry.localId == localId;
+            });
+        if (message == chat->messages.end()) return;
+        message->pending = false;
+        message->failed = true;
+        chat->preview = "图片发送失败";
         app.mainDirty = true;
     };
     app.api.onHistoryDone = [&app](std::uint64_t uin, int type,
@@ -2998,6 +3115,14 @@ int main()
                     render(app);
                     continue;
                 }
+                if (mouse.button == Button1
+                    && attachButton(app).contains(mouse.x, mouse.y)) {
+                    if (auto image = qq::ui::chooseImageFile()) {
+                        sendPickedImage(app, std::move(*image));
+                    }
+                    render(app);
+                    continue;
+                }
                 if (app.composer.buttonPress(mouse)) {
                     render(app);
                     continue;
@@ -3067,6 +3192,14 @@ int main()
                 if (app.page == Page::Login) {
                     if (XLookupKeysym(&event.xkey, 0) == XK_Escape) running = false;
                     continue;
+                }
+                const auto key = XLookupKeysym(&event.xkey, 0);
+                if ((event.xkey.state & ControlMask) != 0
+                    && (key == XK_v || key == XK_V)) {
+                    if (auto image = qq::ui::clipboardImage()) {
+                        sendPickedImage(app, std::move(*image));
+                        continue;
+                    }
                 }
                 using KeyResult = qq::ui::X11Composer::KeyResult;
                 const auto result = app.composer.keyPress(event.xkey);
