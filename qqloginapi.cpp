@@ -40,6 +40,7 @@ try{
  const wrapperPath=process.env.QQ_WRAPPER_NODE;
  let pkg={};try{pkg=JSON.parse(fs.readFileSync(path.join(path.dirname(wrapperPath),"package.json"),"utf8"))}catch{}
  const clientVer=pkg.version||"3.2.35-54395",appVersion=clientVer.split("-")[0],buildVer=String(pkg.buildVersion||clientVer.split("-")[1]||"54395");
+ const appId=String(pkg.appid?.linux||pkg.appid?.win32||"537391511");
  const qua=`V1_LNX_NQ_${appVersion}_${buildVer}_GW_B`;
  const w=require(wrapperPath);
  try{
@@ -56,7 +57,7 @@ try{
  let machineSource="";
  try{machineSource=fs.readFileSync("/etc/machine-id","utf8").trim()}catch{}
  const machineId=crypto.createHash("sha256").update(machineSource||os.hostname()).digest("hex");
- s.initConfig({machineId,platVer:"linux",commonPath:process.cwd(),clientVer,hostName:os.hostname(),externalVersion:appVersion});
+ s.initConfig({machineId,platVer:"linux",commonPath:process.cwd(),clientVer,hostName:os.hostname(),appid:appId,externalVersion:appVersion});
  s.addKernelLoginListener({
   onQRCodeGetPicture:i=>{const u=i?.pngBase64QrcodeData||"",m="base64,";const p=u.indexOf(m);emit("qr",{url:i?.qrcodeUrl||"",png:p>=0?u.slice(p+m.length):u});try{s.startPolling()}catch{}},
   onQRCodeLoginPollingStarted:()=>{},
