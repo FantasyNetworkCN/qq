@@ -48,9 +48,6 @@ constexpr int kComposerLeft = kSidebarWidth + 28;
 constexpr int kComposerWidth = kMainWidth - kSidebarWidth - 154;
 constexpr int kComposerBottom = kMainHeight - 16;
 constexpr int kPhotoCardSide = 136;
-constexpr int kPhotoViewerWidth = kMainWidth - 96;
-constexpr int kPhotoViewerHeight = kMainHeight - 120;
-constexpr int kPhotoViewerCenterY = kMainHeight / 2;
 constexpr int kQuoteHeight = 54;
 // Leave room under the application's 100 MiB budget for image caches and I/O.
 constexpr std::size_t kMessageCacheBytes = 48 * 1024 * 1024;
@@ -64,8 +61,6 @@ constexpr unsigned long kMainBackground = 0x0e1621;
 constexpr unsigned long kMainPanel = 0x17212b;
 constexpr unsigned long kDivider = 0x101a24;
 constexpr unsigned long kPhotoBackdrop = 0x090f16;
-constexpr qq::ui::ComposerBox kPhotoClose{kMainWidth - 62, 16, 44, 44};
-constexpr qq::ui::ComposerBox kPhotoRetry{kMainWidth / 2 - 56, kPhotoViewerCenterY + 30, 112, 36};
 
 enum class Page
 {
@@ -204,6 +199,10 @@ struct App
     struct PhotoViewer
     {
         enum class State { Loading, Ready, Failed };
+        Window window = None;
+        Pixmap buffer = None;
+        int width;
+        int height;
         std::uint64_t id;
         std::string url;
         State state;
@@ -788,6 +787,34 @@ std::unique_ptr<MediaImage> makeMediaImage(
     return result;
 }
 
+void drawFittedPhoto(App &app, const MediaImage &image, const qq::ui::ComposerBox &box)
+{
+    const auto [width, height] =
+        qq::ui::fitPhoto(image.width, image.height, box.width, box.height);
+    if (width == 0 || height == 0) return;
+    const int x = box.x + (box.width - width) / 2;
+    const int y = box.y + (box.height - height) / 2;
+    if (width == image.width && height == image.height) {
+        XPutImage(app.display, app.canvas, app.gc, image.image, 0, 0, x, y, width, height);
+        return;
+    }
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(width) * height);
+    for (int row = 0; row < height; ++row) {
+        const int sourceY = row * image.height / height;
+        for (int col = 0; col < width; ++col) {
+            const int sourceX = col * image.width / width;
+            pixels[static_cast<std::size_t>(row) * width + col] =
+                image.pixels[static_cast<std::size_t>(sourceY) * image.width + sourceX];
+        }
+    }
+    XImage scaled = *image.image;
+    scaled.width = width;
+    scaled.height = height;
+    scaled.bytes_per_line = width * sizeof(std::uint32_t);
+    scaled.data = reinterpret_cast<char *>(pixels.data());
+    XPutImage(app.display, app.canvas, app.gc, &scaled, 0, 0, x, y, width, height);
+}
+
 void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
                 int radius, const std::string &fallback)
 {
@@ -1020,7 +1047,7 @@ void renderMain(App &app)
                 BubbleLayout bubble;
                 bubble.message = &*iterator;
                 bubble.photo = iterator->mediaKind == MediaKind::Image;
-                if (!bubble.photo) bubble.media = app.thumbnails.get(iterator->mediaId);
+                bubble.media = app.thumbnails.get(iterator->mediaId);
                 const bool visual = bubble.photo || bubble.media;
                 if (!iterator->text.empty() && (!visual || !iterator->mediaOnly)) {
                     bubble.lines = wrapMessageText(app, *iterator, 390);
@@ -1086,8 +1113,7 @@ void renderMain(App &app)
             int y = 112;
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
-                if (!bubble.photo && message.mediaId != 0
-                    && !app.thumbnails.images.contains(message.mediaId)) {
+                if (message.mediaId != 0 && !app.thumbnails.images.contains(message.mediaId)) {
                     app.assetLoader.request({ImageKind::Thumbnail, message.mediaId},
                                             message.mediaUrl);
                 }
@@ -1135,22 +1161,31 @@ void renderMain(App &app)
                 if (bubble.photo) {
                     const int x = bubbleX + 8;
                     const int photoY = contentY + 8;
-                    fillRoundedRect(app, x, photoY, kPhotoCardSide, kPhotoCardSide, 10, 0x253443);
+                    const qq::ui::ComposerBox card{x, photoY, kPhotoCardSide, kPhotoCardSide};
+                    fillRoundedRect(app, x, photoY, kPhotoCardSide, kPhotoCardSide, 10,
+                                    bubble.media ? kPhotoBackdrop : 0x253443);
                     const int centerX = x + kPhotoCardSide / 2;
                     const int centerY = photoY + kPhotoCardSide / 2;
-                    fillCircle(app, centerX, centerY, 20, 0x344859);
-                    XSetForeground(app.display, app.gc,
-                                   rgb(message.mediaId ? kText : kMuted));
-                    XDrawLine(app.display, app.canvas, app.gc, centerX, centerY - 8,
-                              centerX, centerY + 6);
-                    XDrawLine(app.display, app.canvas, app.gc, centerX - 5, centerY + 1,
-                              centerX, centerY + 6);
-                    XDrawLine(app.display, app.canvas, app.gc, centerX, centerY + 6,
-                              centerX + 5, centerY + 1);
-                    const std::string hint = message.mediaId ? "双击查看" : "图片不可用";
-                    drawText(app, app.bodyFont, app.mutedColor,
-                             centerX - textWidth(app, app.bodyFont, hint) / 2,
-                             centerY + 43, hint);
+                    if (bubble.media) {
+                        drawFittedPhoto(app, *bubble.media,
+                            {card.x + 3, card.y + 3, card.width - 6, card.height - 6});
+                    } else {
+                        fillCircle(app, centerX, centerY, 20, 0x344859);
+                        XSetForeground(app.display, app.gc, rgb(message.mediaId ? kText : kMuted));
+                        XDrawLine(app.display, app.canvas, app.gc, centerX, centerY - 8,
+                                  centerX, centerY + 6);
+                        XDrawLine(app.display, app.canvas, app.gc, centerX - 5, centerY + 1,
+                                  centerX, centerY + 6);
+                        XDrawLine(app.display, app.canvas, app.gc, centerX, centerY + 6,
+                                  centerX + 5, centerY + 1);
+                        const bool failed = !message.mediaId
+                            || app.thumbnails.images.contains(message.mediaId);
+                        const std::string hint = !message.mediaId ? "图片不可用"
+                            : failed ? "双击重试" : "正在加载…";
+                        drawText(app, app.bodyFont, app.mutedColor,
+                                 centerX - textWidth(app, app.bodyFont, hint) / 2,
+                                 centerY + 43, hint);
+                    }
                     if (message.mediaId && photoY < messageBottom) {
                         app.photoCards.push_back({
                             {x, photoY, kPhotoCardSide,
@@ -1227,35 +1262,66 @@ void renderMain(App &app)
     XFlush(app.display);
 }
 
+qq::ui::ComposerBox photoCloseBox(const App::PhotoViewer &viewer)
+{
+    return {viewer.width - 60, 12, 44, 44};
+}
+
+qq::ui::ComposerBox photoRetryBox(const App::PhotoViewer &viewer)
+{
+    return {viewer.width / 2 - 56, viewer.height / 2 + 30, 112, 36};
+}
+
+void closePhotoViewer(App &app, bool destroyWindow = true)
+{
+    if (!app.photoViewer) return;
+    auto &viewer = *app.photoViewer;
+    if (viewer.buffer) XFreePixmap(app.display, viewer.buffer);
+    if (destroyWindow) XDestroyWindow(app.display, viewer.window);
+    app.photoViewer.reset();
+}
+
 void drawPhotoViewer(App &app)
 {
-    const auto &viewer = *app.photoViewer;
+    if (!app.photoViewer) return;
+    auto &viewer = *app.photoViewer;
+    if (!viewer.buffer) {
+        viewer.buffer = XCreatePixmap(app.display, viewer.window, viewer.width, viewer.height,
+                                      DefaultDepth(app.display, DefaultScreen(app.display)));
+    }
+    const Drawable savedCanvas = app.canvas;
+    app.canvas = viewer.buffer;
+    XftDrawChange(app.textDraw, app.canvas);
     XSetForeground(app.display, app.gc, rgb(kPhotoBackdrop));
-    XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kMainWidth, kMainHeight);
-    drawText(app, app.titleFont, app.textColor, 24, 45, "图片预览");
-    fillCircle(app, kPhotoClose.x + 22, kPhotoClose.y + 22, 20, kPanel);
-    const int x = kPhotoClose.x + 22;
-    const int y = kPhotoClose.y + 22;
+    XFillRectangle(app.display, app.canvas, app.gc, 0, 0, viewer.width, viewer.height);
+    drawText(app, app.titleFont, app.textColor, 24, 40, "图片预览");
+    const auto close = photoCloseBox(viewer);
+    const int x = close.x + 22;
+    const int y = close.y + 22;
+    fillCircle(app, x, y, 20, kPanel);
     XSetForeground(app.display, app.gc, rgb(kText));
     XDrawLine(app.display, app.canvas, app.gc, x - 6, y - 6, x + 6, y + 6);
     XDrawLine(app.display, app.canvas, app.gc, x - 6, y + 6, x + 6, y - 6);
-    constexpr int centerX = kMainWidth / 2;
-    constexpr int centerY = kPhotoViewerCenterY;
-    if (viewer.state == App::PhotoViewer::State::Ready && viewer.image) {
-        const auto &image = *viewer.image;
-        XPutImage(app.display, app.canvas, app.gc, image.image, 0, 0,
-                  centerX - image.width / 2, centerY - image.height / 2,
-                  image.width, image.height);
+    const int centerX = viewer.width / 2;
+    const int centerY = viewer.height / 2;
+    const auto *image = viewer.image ? viewer.image.get() : app.thumbnails.get(viewer.id);
+    if (image && viewer.state != App::PhotoViewer::State::Loading) {
+        drawFittedPhoto(app, *image, {24, 64, viewer.width - 48, viewer.height - 112});
+        if (!viewer.image) {
+            const std::string label = "原图不可用 · 当前显示缩略图";
+            drawText(app, app.bodyFont, app.mutedColor,
+                     centerX - textWidth(app, app.bodyFont, label) / 2, viewer.height - 40, label);
+        }
     } else if (viewer.state == App::PhotoViewer::State::Failed) {
         const std::string label = "图片加载失败或链接已失效";
         drawText(app, app.bodyFont, app.textColor,
                  centerX - textWidth(app, app.bodyFont, label) / 2, centerY, label);
-        fillRoundedRect(app, kPhotoRetry.x, kPhotoRetry.y, kPhotoRetry.width,
-                        kPhotoRetry.height, 18, kAccent);
+        const auto retryBox = photoRetryBox(viewer);
+        fillRoundedRect(app, retryBox.x, retryBox.y, retryBox.width, retryBox.height, 18, kAccent);
         const std::string retry = "重试";
         drawText(app, app.bodyFont, app.buttonColor,
                  centerX - textWidth(app, app.bodyFont, retry) / 2,
-                 kPhotoRetry.y + 24, retry);
+                 retryBox.y + 24, retry);
     } else {
         constexpr int side = 32;
         const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1272,8 +1338,10 @@ void drawPhotoViewer(App &app)
     }
     const std::string hint = "Esc 关闭";
     drawText(app, app.bodyFont, app.mutedColor,
-             centerX - textWidth(app, app.bodyFont, hint) / 2, kMainHeight - 17, hint);
-    XCopyArea(app.display, app.canvas, app.window, app.gc, 0, 0, kMainWidth, kMainHeight, 0, 0);
+             centerX - textWidth(app, app.bodyFont, hint) / 2, viewer.height - 17, hint);
+    XCopyArea(app.display, app.canvas, viewer.window, app.gc, 0, 0, viewer.width, viewer.height, 0, 0);
+    app.canvas = savedCanvas;
+    XftDrawChange(app.textDraw, app.canvas);
     XFlush(app.display);
 }
 
@@ -1281,9 +1349,16 @@ void acceptPhotoResult(App &app, const ImageLoader::Result &result)
 {
     if (!app.photoViewer || app.photoViewer->id != result.key.id) return;
     auto &viewer = *app.photoViewer;
-    viewer.image = makeMediaImage(app, result.bytes, kPhotoViewerWidth, kPhotoViewerHeight);
+    auto image = makeMediaImage(app, result.bytes, 1600, 1600);
+    if (image) {
+        viewer.image = std::move(image);
+        if (!app.thumbnails.get(viewer.id)) {
+            app.thumbnails.store(viewer.id, makeMediaImage(app, result.bytes));
+        }
+    }
     viewer.state = viewer.image ? App::PhotoViewer::State::Ready
                                 : App::PhotoViewer::State::Failed;
+    drawPhotoViewer(app);
 }
 
 void loadPhoto(App &app)
@@ -1294,23 +1369,91 @@ void loadPhoto(App &app)
     app.assetLoader.request({ImageKind::Preview, viewer.id}, viewer.url);
 }
 
+void openPhotoViewer(App &app, const App::PhotoCard &photo)
+{
+    if (app.photoViewer && app.photoViewer->id == photo.id) {
+        XMapRaised(app.display, app.photoViewer->window);
+        return;
+    }
+    closePhotoViewer(app);
+    const int screen = DefaultScreen(app.display);
+    const int screenWidth = DisplayWidth(app.display, screen);
+    const int screenHeight = DisplayHeight(app.display, screen);
+    const int width = std::clamp(screenWidth - 120, 360, 900);
+    const int height = std::clamp(screenHeight - 120, 300, 660);
+    const Window window = XCreateSimpleWindow(
+        app.display, RootWindow(app.display, screen), (screenWidth - width) / 2,
+        (screenHeight - height) / 2, width, height, 0, 0, rgb(kPhotoBackdrop));
+    if (!window) return;
+    XStoreName(app.display, window, "QQ 图片预览");
+    XClassHint windowClass{};
+    windowClass.res_name = const_cast<char *>("qq-photo");
+    windowClass.res_class = const_cast<char *>("QQ");
+    XSetClassHint(app.display, window, &windowClass);
+    constexpr char title[] = "QQ 图片预览";
+    XChangeProperty(app.display, window, XInternAtom(app.display, "_NET_WM_NAME", False),
+                    XInternAtom(app.display, "UTF8_STRING", False), 8, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(title), sizeof(title) - 1);
+    XSizeHints hints{};
+    hints.flags = PMinSize | PMaxSize;
+    hints.min_width = 360;
+    hints.min_height = 300;
+    hints.max_width = 1800;
+    hints.max_height = 1200;
+    XSetWMNormalHints(app.display, window, &hints);
+    XSetWMProtocols(app.display, window, &app.wmDeleteWindow, 1);
+    XSelectInput(app.display, window, ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask);
+    app.photoViewer.emplace(App::PhotoViewer{window, None, width, height, photo.id,
+        photo.url, App::PhotoViewer::State::Loading, nullptr});
+    XMapRaised(app.display, window);
+    loadPhoto(app);
+    drawPhotoViewer(app);
+}
+
+bool handlePhotoWindowEvent(App &app, const XEvent &event)
+{
+    if (!app.photoViewer || event.xany.window != app.photoViewer->window) return false;
+    auto &viewer = *app.photoViewer;
+    if (event.type == Expose && event.xexpose.count == 0) {
+        drawPhotoViewer(app);
+    } else if (event.type == ConfigureNotify
+               && (viewer.width != event.xconfigure.width || viewer.height != event.xconfigure.height)) {
+        viewer.width = event.xconfigure.width;
+        viewer.height = event.xconfigure.height;
+        if (viewer.buffer) XFreePixmap(app.display, viewer.buffer);
+        viewer.buffer = None;
+        drawPhotoViewer(app);
+    } else if (event.type == KeyPress) {
+        auto keyEvent = event.xkey;
+        const auto key = XLookupKeysym(&keyEvent, 0);
+        if (key == XK_Escape) {
+            closePhotoViewer(app);
+        } else if ((key == XK_Return || key == XK_KP_Enter)
+                   && viewer.state == App::PhotoViewer::State::Failed) {
+            loadPhoto(app);
+            drawPhotoViewer(app);
+        }
+    } else if (event.type == ButtonPress && event.xbutton.button == Button1) {
+        const auto &mouse = event.xbutton;
+        if (photoCloseBox(viewer).contains(mouse.x, mouse.y)) {
+            closePhotoViewer(app);
+        } else if (viewer.state == App::PhotoViewer::State::Failed
+                   && photoRetryBox(viewer).contains(mouse.x, mouse.y)) {
+            loadPhoto(app);
+            drawPhotoViewer(app);
+        }
+    } else if (event.type == ClientMessage
+               && event.xclient.message_type == XInternAtom(app.display, "WM_PROTOCOLS", False)
+               && static_cast<Atom>(event.xclient.data.l[0]) == app.wmDeleteWindow) {
+        closePhotoViewer(app);
+    } else if (event.type == DestroyNotify) {
+        closePhotoViewer(app, false);
+    }
+    return true;
+}
+
 bool handlePhotoClick(App &app, const XButtonEvent &mouse)
 {
-    if (app.photoViewer) {
-        if (mouse.button != Button1) return true;
-        if (kPhotoClose.contains(mouse.x, mouse.y)) {
-            app.photoViewer.reset();
-        } else if (app.photoViewer->state == App::PhotoViewer::State::Failed
-                   && kPhotoRetry.contains(mouse.x, mouse.y)) {
-            loadPhoto(app);
-        } else if (const auto &image = app.photoViewer->image;
-                   image && !qq::ui::ComposerBox{kMainWidth / 2 - image->width / 2,
-                           kPhotoViewerCenterY - image->height / 2,
-                           image->width, image->height}.contains(mouse.x, mouse.y)) {
-            app.photoViewer.reset();
-        }
-        return true;
-    }
     if (mouse.button != Button1) {
         app.photoClick = {};
         return false;
@@ -1318,9 +1461,7 @@ bool handlePhotoClick(App &app, const XButtonEvent &mouse)
     for (const auto &photo : app.photoCards) {
         if (!photo.bounds.contains(mouse.x, mouse.y)) continue;
         if (app.photoClick.press(photo.id, mouse.time, mouse.x, mouse.y)) {
-            app.photoViewer.emplace(App::PhotoViewer{
-                photo.id, photo.url, App::PhotoViewer::State::Loading, nullptr});
-            loadPhoto(app);
+            openPhotoViewer(app, photo);
         }
         return true;
     }
@@ -1331,8 +1472,7 @@ bool handlePhotoClick(App &app, const XButtonEvent &mouse)
 void render(App &app)
 {
     if (app.page == Page::Main) {
-        if (app.photoViewer) drawPhotoViewer(app);
-        else renderMain(app);
+        renderMain(app);
     } else {
         renderLogin(app);
     }
@@ -1392,7 +1532,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.page = Page::Main;
     app.photoCards.clear();
     app.photoClick = {};
-    app.photoViewer.reset();
+    closePhotoViewer(app);
     app.canvas = app.mainBuffer;
     XftDrawChange(app.textDraw, app.canvas);
     app.composer.setFocused(true);
@@ -1816,8 +1956,7 @@ int main()
             {assetFd, POLLIN, 0},
         };
         int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
-        if (app.page == Page::Main && !app.photoViewer
-            && app.nextAvatarRetry != Clock::time_point::max()) {
+        if (app.page == Page::Main && app.nextAvatarRetry != Clock::time_point::max()) {
             const auto left = std::chrono::ceil<std::chrono::milliseconds>(
                 app.nextAvatarRetry - Clock::now()).count();
             const int retryDelay = static_cast<int>(std::max<std::int64_t>(0, left));
@@ -1831,9 +1970,10 @@ int main()
             if (errno == EINTR) continue;
             break;
         }
-        if (ready == 0 && (app.photoViewer || app.composer.scrollDrag())) render(app);
-        if (app.page == Page::Main && !app.photoViewer
-            && Clock::now() >= app.nextAvatarRetry) app.mainDirty = true;
+        if (ready == 0 && app.composer.scrollDrag()) render(app);
+        if (ready == 0 && app.photoViewer
+            && app.photoViewer->state == App::PhotoViewer::State::Loading) drawPhotoViewer(app);
+        if (app.page == Page::Main && Clock::now() >= app.nextAvatarRetry) app.mainDirty = true;
         if (eventFd >= 0 && (fds[1].revents & POLLIN)) app.api.readEvents();
         if (app.mainDirty && app.page == Page::Main) {
             app.mainDirty = false;
@@ -1847,7 +1987,10 @@ int main()
                     acceptPhotoResult(app, result);
                     break;
                 case ImageKind::Thumbnail:
-                    app.thumbnails.store(result.key.id, makeMediaImage(app, result.bytes));
+                    // A full preview can already have supplied a working thumbnail.
+                    if (!app.thumbnails.get(result.key.id)) {
+                        app.thumbnails.store(result.key.id, makeMediaImage(app, result.bytes));
+                    }
                     break;
                 case ImageKind::UserAvatar:
                     app.userAvatars.store(result.key.id, makeAvatar(app, result.bytes), true);
@@ -1862,11 +2005,12 @@ int main()
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
+            if (handlePhotoWindowEvent(app, event)) continue;
             // XIM also receives protocol events on its own window.
             if (XFilterEvent(&event, None)) continue;
-            if (event.type == Expose && event.xexpose.count == 0) {
+            if (event.type == Expose && event.xexpose.window == app.window && event.xexpose.count == 0) {
                 render(app);
-            } else if (event.type == MapNotify) {
+            } else if (event.type == MapNotify && event.xmap.window == app.window) {
                 XSetInputFocus(app.display, app.window, RevertToParent,
                                CurrentTime);
             } else if (event.type == ButtonPress && event.xbutton.window == app.window) {
@@ -1929,9 +2073,11 @@ int main()
                     app.composer.setFocused(false);
                 }
                 render(app);
-            } else if (event.type == ButtonRelease && app.page == Page::Main && !app.photoViewer) {
+            } else if (event.type == ButtonRelease && event.xbutton.window == app.window
+                       && app.page == Page::Main) {
                 if (app.composer.buttonRelease(event.xbutton)) render(app);
-            } else if (event.type == MotionNotify && app.page == Page::Main && !app.photoViewer) {
+            } else if (event.type == MotionNotify && event.xmotion.window == app.window
+                       && app.page == Page::Main) {
                 if (app.composer.motion(event.xmotion)) render(app);
             } else if (event.type == LeaveNotify && event.xcrossing.window == app.window) {
                 app.composer.pointerLeft();
@@ -1943,18 +2089,6 @@ int main()
             } else if (event.type == KeyPress && event.xkey.window == app.window) {
                 if (app.page == Page::Login) {
                     if (XLookupKeysym(&event.xkey, 0) == XK_Escape) running = false;
-                    continue;
-                }
-                if (app.photoViewer) {
-                    const auto key = XLookupKeysym(&event.xkey, 0);
-                    if (key == XK_Escape) {
-                        app.photoViewer.reset();
-                        render(app);
-                    } else if ((key == XK_Return || key == XK_KP_Enter)
-                               && app.photoViewer->state == App::PhotoViewer::State::Failed) {
-                        loadPhoto(app);
-                        render(app);
-                    }
                     continue;
                 }
                 using KeyResult = qq::ui::X11Composer::KeyResult;
@@ -1980,6 +2114,7 @@ int main()
     }
     app.api.shutdown();
     app.assetLoader.shutdown();
+    closePhotoViewer(app);
     if (app.qrImage) {
         app.qrImage->data = nullptr;
         XDestroyImage(app.qrImage);

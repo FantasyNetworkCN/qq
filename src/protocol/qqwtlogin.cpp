@@ -954,13 +954,32 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     remember(video ? "[视频]" : "[图片]", kind);
                     // Images and video covers use the same thumbnail envelope.
                     const auto path = readProtoStringAt(payload, std::array{1, 2, 1});
-                    const auto host = readProtoStringAt(payload, std::array{1, 2, 3});
-                    if (host.empty() || !path.starts_with('/')) break;
+                    auto host = readProtoStringAt(payload, std::array{1, 2, 3});
+                    if (!path.starts_with('/')) break;
+                    if (host.empty()) host = "multimedia.nt.qq.com.cn";
                     const auto rkey = readProtoStringAt(payload, std::array{2, 1, 12, 30});
+                    std::string thumbnail;
+                    if (!video) {
+                        try {
+                            thumbnail = readProtoStringAt(payload, std::array{1, 2, 2, 3});
+                        } catch (const std::out_of_range &) {
+                        } catch (const std::runtime_error &) {
+                        }
+                    }
                     std::string url = "https://" + host + path;
-                    url += path.find('?') == std::string::npos ? "?" : "&";
-                    url += "spec=198";
-                    if (rkey.starts_with("&rkey=")) url += rkey;
+                    const auto appendParameter = [&](std::string_view value) {
+                        url += url.find('?') == std::string::npos ? "?" : "&";
+                        if (value.starts_with('&') || value.starts_with('?')) value.remove_prefix(1);
+                        url += value;
+                    };
+                    if (thumbnail.starts_with("&spec=") || thumbnail.starts_with("?spec=")) {
+                        appendParameter(thumbnail);
+                    } else {
+                        appendParameter("spec=198");
+                    }
+                    if (url.find("rkey=") == std::string::npos && rkey.starts_with("&rkey=")) {
+                        appendParameter(rkey);
+                    }
                     setMedia(kind, std::move(url), true);
                     break;
                 }

@@ -260,14 +260,14 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
     std::string path = remainder.substr(slash);
     auto original = path;
     if (preview) {
-        // The NT media parser supplies spec=198 for the small cover. Let the
+        // The NT media parser supplies a spec for the small cover. Let the
         // CDN select the full-size image first, retaining the signed query.
         for (auto pos = original.find_first_of("?&"); pos != std::string::npos;
              pos = original.find('&', pos + 1)) {
-            constexpr std::string_view thumbnailSpec = "spec=198";
-            const auto end = pos + 1 + thumbnailSpec.size();
-            if (original.compare(pos + 1, thumbnailSpec.size(), thumbnailSpec) != 0
-                || (end < original.size() && original[end] != '&')) continue;
+            constexpr std::string_view thumbnailSpec = "spec=";
+            if (original.compare(pos + 1, thumbnailSpec.size(), thumbnailSpec) != 0) continue;
+            auto end = original.find('&', pos + 1);
+            if (end == std::string::npos) end = original.size();
             if (original[pos] == '?' && end < original.size()) {
                 original.erase(pos + 1, end - pos);
             } else {
@@ -277,23 +277,32 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
         }
     }
     constexpr std::size_t previewLimit = 8 * 1024 * 1024;
-    std::vector<std::uint8_t> response;
-    if (original != path) response = httpsGet(host, original, previewLimit);
-    if (response.empty()) response = httpsGet(host, path, preview ? previewLimit : 2 * 1024 * 1024);
-    if (response.empty()) return {};
-    try {
-        if (response.size() >= 3 && response[0] == 0xff
-            && response[1] == 0xd8 && response[2] == 0xff) {
-            return decodeJpeg(response, preview ? 1600 : 1024);
+    const auto decode = [](Bytes response) -> Bytes {
+        try {
+            if (response.size() >= 3 && response[0] == 0xff
+                && response[1] == 0xd8 && response[2] == 0xff) {
+                return decodeJpeg(response, 1600);
+            }
+            if (response.size() >= 8 && response[0] == 0x89
+                && response[1] == 'P' && response[2] == 'N'
+                && response[3] == 'G') {
+                png_image png{};
+                png.version = PNG_IMAGE_VERSION;
+                if (!png_image_begin_read_from_memory(&png, response.data(), response.size())) return {};
+                const bool fits =
+                    static_cast<std::uint64_t>(png.width) * png.height <= 4 * 1024 * 1024;
+                png_image_free(&png);
+                if (fits) return response;
+            }
+        } catch (const std::exception &) {
         }
-        if (response.size() >= 8 && response[0] == 0x89
-            && response[1] == 'P' && response[2] == 'N'
-            && response[3] == 'G') {
-            return response;
-        }
-    } catch (const std::exception &) {
+        return {};
+    };
+    if (original != path) {
+        auto full = decode(httpsGet(host, original, previewLimit));
+        if (!full.empty()) return full;
     }
-    return {};
+    return decode(httpsGet(host, path, preview ? previewLimit : 2 * 1024 * 1024));
 }
 
 } // namespace qq::avatar

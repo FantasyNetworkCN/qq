@@ -829,6 +829,22 @@ void testGroupHistory()
                 && image.text == "[图片]" && image.mediaUrl == video.mediaUrl,
             "an image must not inherit the video flag from the common media envelope");
 
+    qq::BinaryWriter variants;
+    writeProtoString(variants, 3, "&spec=720");
+    qq::BinaryWriter signedDownload;
+    writeProtoString(signedDownload, 1, "/download?fileid=example&rkey=from-path");
+    writeProtoMessage(signedDownload, 2, variants.data());
+    qq::BinaryWriter signedIndex;
+    writeProtoMessage(signedIndex, 2, signedDownload.data());
+    qq::BinaryWriter signedMedia;
+    writeProtoMessage(signedMedia, 1, signedIndex.data());
+    writeProtoMessage(signedMedia, 2, extension.data());
+    const auto withThumbnail = qq::wtlogin::Session::parseMessagePush(
+        messagePush(mediaMessage(signedMedia.data(), 998, 20)), selfUin);
+    require(withThumbnail.mediaUrl ==
+                "https://multimedia.nt.qq.com.cn/download?fileid=example&rkey=from-path&spec=720",
+            "gallery thumbnail must use the supplied size and keep the existing signature");
+
     qq::BinaryWriter caption;
     writeProtoString(caption, 1, "@某人 正文");
     qq::BinaryWriter captioned;
