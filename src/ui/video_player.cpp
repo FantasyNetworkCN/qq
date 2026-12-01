@@ -27,7 +27,7 @@ bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
     option("terminal", "no");
     option("idle", "yes");
     option("keep-open", "no");
-    option("force-window", "yes");
+    option("force-window", "no");
     option("osc", "yes");
     option("input-default-bindings", "yes");
     option("input-vo-keyboard", "yes");

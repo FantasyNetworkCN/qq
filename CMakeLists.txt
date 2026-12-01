@@ -15,6 +15,8 @@ pkg_check_modules(ICU REQUIRED icu-i18n icu-uc)
 pkg_check_modules(PANGO REQUIRED IMPORTED_TARGET pangoxft)
 pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
+pkg_check_modules(AVFORMAT REQUIRED IMPORTED_TARGET
+        libavformat libavcodec libavutil libswscale)
 find_library(QRENCODE_LIBRARY NAMES qrencode)
 if(NOT QRENCODE_LIBRARY)
     find_file(QRENCODE_LIBRARY NAMES libqrencode.so.4 REQUIRED
@@ -117,6 +119,7 @@ target_link_libraries(qq PRIVATE
         qq_gif
         PkgConfig::DBUS
         PkgConfig::MPV
+        PkgConfig::AVFORMAT
         ${X11_LIBRARIES}
         OpenSSL::Crypto
         OpenSSL::SSL
@@ -172,6 +175,7 @@ if(BUILD_TESTING)
             ${QRENCODE_LIBRARY}
             ${ICU_LIBRARIES}
             ${PNG_LIBRARIES}
+            PkgConfig::AVFORMAT
             ${CMAKE_DL_LIBS}
             Threads::Threads
     )

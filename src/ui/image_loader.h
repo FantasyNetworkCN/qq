@@ -18,7 +18,14 @@ namespace qq::ui {
 class ImageLoader
 {
 public:
-    enum class Kind { UserAvatar, GroupAvatar, Thumbnail, AnimatedThumbnail, Preview };
+    enum class Kind {
+        UserAvatar,
+        GroupAvatar,
+        Thumbnail,
+        AnimatedThumbnail,
+        VideoThumbnail,
+        Preview
+    };
     enum class Priority { Normal, VisibleSender };
     struct Key
     {

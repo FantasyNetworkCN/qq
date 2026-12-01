@@ -877,16 +877,6 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
             } catch (const std::exception &) {
             }
         }
-        if (!outgoing.mediaThumbnailNode.empty()) {
-            try {
-                qq::wtlogin::IncomingMessage cover = message;
-                cover.mediaKind = qq::MediaKind::Image;
-                cover.mediaNode = message.mediaThumbnailNode;
-                const auto refreshed = session_->refreshMediaUrl(cover);
-                if (!refreshed.empty()) outgoing.mediaUrl = refreshed;
-            } catch (const std::exception &) {
-            }
-        }
     } else if (outgoing.mediaKind != qq::MediaKind::NoMedia
                && !outgoing.mediaNode.empty()) {
         try {

@@ -251,6 +251,9 @@ struct App
         if (key.kind == ImageKind::AnimatedThumbnail) {
             return qq::avatar::fetchMediaPng(url, true);
         }
+        if (key.kind == ImageKind::VideoThumbnail) {
+            return qq::avatar::fetchVideoThumbnailPng(url);
+        }
         if (key.kind == ImageKind::Preview) return qq::avatar::fetchMediaPng(url, true);
         if (key.kind == ImageKind::GroupAvatar) return qq::avatar::fetchGroupPng(key.id);
         return qq::avatar::fetchPng(key.id);
@@ -1633,11 +1636,21 @@ void renderMain(App &app)
             const auto animationNow = Clock::now();
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
-                if (message.mediaId != 0 && !message.mediaUrl.empty()
+                if (message.mediaId != 0
+                    && (!message.mediaUrl.empty()
+                        || (message.mediaKind == MediaKind::Video
+                            && !message.mediaDownloadUrl.empty()))
                     && !app.thumbnails.images.contains(message.mediaId)) {
-                    const auto kind = message.mediaAnimated
+                    ImageKind kind = message.mediaAnimated
                         ? ImageKind::AnimatedThumbnail : ImageKind::Thumbnail;
-                    app.assetLoader.request({kind, message.mediaId}, message.mediaUrl);
+                    std::string requestUrl = message.mediaUrl;
+                    if (message.mediaKind == MediaKind::Video
+                        && !message.mediaDownloadUrl.empty()) {
+                        kind = ImageKind::VideoThumbnail;
+                        requestUrl = message.mediaDownloadUrl;
+                    }
+                    app.assetLoader.request({kind, message.mediaId},
+                                            std::move(requestUrl));
                 }
                 const bool incoming = !message.outgoing;
                 const int senderHeight = bubble.sender.empty() ? 0 : 18;
@@ -2705,6 +2718,7 @@ int main()
                     break;
                 case ImageKind::Thumbnail:
                 case ImageKind::AnimatedThumbnail:
+                case ImageKind::VideoThumbnail:
                     // A full preview can already have supplied a working thumbnail.
                     if (!app.thumbnails.get(result.key.id)) {
                         app.thumbnails.store(result.key.id, makeMediaImage(app, result.bytes));

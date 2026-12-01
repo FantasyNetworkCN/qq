@@ -7,6 +7,15 @@
 #include <openssl/ssl.h>
 #include <png.h>
 
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/dict.h>
+#include <libavutil/error.h>
+#include <libavutil/imgutils.h>
+#include <libswscale/swscale.h>
+}
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -473,6 +482,32 @@ std::vector<std::uint8_t> decodeJpeg(const std::vector<std::uint8_t> &jpeg,
     png.resize(size);
     return png;
 }
+
+Bytes encodeRgbaPng(int width, int height,
+                    const std::vector<std::uint8_t> &rgba)
+{
+    if (width <= 0 || height <= 0
+        || rgba.size() != static_cast<std::size_t>(width) * height * 4) {
+        return {};
+    }
+    png_image image{};
+    image.version = PNG_IMAGE_VERSION;
+    image.width = static_cast<png_uint_32>(width);
+    image.height = static_cast<png_uint_32>(height);
+    image.format = PNG_FORMAT_RGBA;
+    png_alloc_size_t size = 0;
+    if (!png_image_write_to_memory(
+            &image, nullptr, &size, 0, rgba.data(), 0, nullptr)) {
+        return {};
+    }
+    Bytes png(size);
+    if (!png_image_write_to_memory(
+            &image, png.data(), &size, 0, rgba.data(), 0, nullptr)) {
+        return {};
+    }
+    png.resize(size);
+    return png;
+}
 } // namespace
 
 namespace qq::avatar {
@@ -624,6 +659,114 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
         if (!full.empty()) return full;
     }
     return decode(httpsGet(host, path, preview ? previewLimit : 2 * 1024 * 1024));
+}
+
+std::vector<std::uint8_t> fetchVideoThumbnailPng(const std::string &url)
+{
+    constexpr std::string_view prefix = "https://";
+    if (url.rfind(prefix, 0) != 0) return {};
+    const std::string remainder = url.substr(prefix.size());
+    const std::size_t slash = remainder.find('/');
+    if (slash == std::string::npos || slash == 0) return {};
+    const std::string stablePath =
+        stableMediaCacheKey(remainder.substr(slash));
+    const std::string cacheKey = "video-cover:" + stablePath;
+    if (auto cached = readMediaCache(cacheKey); !cached.empty()) {
+        return cached;
+    }
+
+    static std::once_flag networkInit;
+    std::call_once(networkInit, [] { avformat_network_init(); });
+    AVFormatContext *format = nullptr;
+    AVCodecContext *decoder = nullptr;
+    AVPacket *packet = av_packet_alloc();
+    AVFrame *frame = av_frame_alloc();
+    SwsContext *scaler = nullptr;
+    AVDictionary *options = nullptr;
+    const auto cleanup = [&] {
+        if (scaler) sws_freeContext(scaler);
+        if (frame) av_frame_free(&frame);
+        if (packet) av_packet_free(&packet);
+        if (decoder) avcodec_free_context(&decoder);
+        if (format) avformat_close_input(&format);
+        av_dict_free(&options);
+    };
+    if (!packet || !frame) {
+        cleanup();
+        return {};
+    }
+    av_dict_set(&options, "user_agent",
+                "Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1)", 0);
+    av_dict_set(&options, "referer", "https://im.qq.com/", 0);
+    av_dict_set(&options, "rw_timeout", "15000000", 0);
+    if (avformat_open_input(&format, url.c_str(), nullptr, &options) < 0
+        || avformat_find_stream_info(format, nullptr) < 0) {
+        cleanup();
+        return {};
+    }
+    const int videoStream = av_find_best_stream(
+        format, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (videoStream < 0) {
+        cleanup();
+        return {};
+    }
+    const AVCodecParameters *parameters =
+        format->streams[videoStream]->codecpar;
+    const AVCodec *codec = avcodec_find_decoder(parameters->codec_id);
+    if (!codec) {
+        cleanup();
+        return {};
+    }
+    decoder = avcodec_alloc_context3(codec);
+    if (!decoder
+        || avcodec_parameters_to_context(decoder, parameters) < 0
+        || avcodec_open2(decoder, codec, nullptr) < 0) {
+        cleanup();
+        return {};
+    }
+
+    bool decoded = false;
+    for (int packets = 0; packets < 2000 && !decoded; ++packets) {
+        const int read = av_read_frame(format, packet);
+        if (read < 0) break;
+        if (packet->stream_index != videoStream) {
+            av_packet_unref(packet);
+            continue;
+        }
+        if (avcodec_send_packet(decoder, packet) >= 0
+            && avcodec_receive_frame(decoder, frame) >= 0) {
+            decoded = true;
+        }
+        av_packet_unref(packet);
+    }
+    if (!decoded || frame->width <= 0 || frame->height <= 0) {
+        cleanup();
+        return {};
+    }
+    const double scale = std::min({
+        1.0, 300.0 / frame->width, 190.0 / frame->height});
+    const int width = std::max(1, static_cast<int>(frame->width * scale));
+    const int height = std::max(1, static_cast<int>(frame->height * scale));
+    std::vector<std::uint8_t> rgba(
+        static_cast<std::size_t>(width) * height * 4);
+    std::uint8_t *destination[4]{};
+    int destinationLines[4]{};
+    av_image_fill_arrays(destination, destinationLines, rgba.data(),
+                         AV_PIX_FMT_RGBA, width, height, 1);
+    scaler = sws_getContext(
+        frame->width, frame->height,
+        static_cast<AVPixelFormat>(frame->format), width, height,
+        AV_PIX_FMT_RGBA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!scaler
+        || sws_scale(scaler, frame->data, frame->linesize, 0, frame->height,
+                     destination, destinationLines) <= 0) {
+        cleanup();
+        return {};
+    }
+    Bytes png = encodeRgbaPng(width, height, rgba);
+    if (!png.empty()) writeMediaCache(cacheKey, png);
+    cleanup();
+    return png;
 }
 
 } // namespace qq::avatar
