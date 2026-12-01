@@ -1,9 +1,16 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+
+namespace qq::wtlogin {
+class Session;
+}
 
 class QqLoginApi
 {
@@ -37,15 +44,21 @@ public:
     LoginCallback onLogin;
 
 private:
-    void send(const std::string &json);
+    void workerLoop();
+    void emitEvent(const std::string &event);
+    void emitState(const std::string &message);
+    void emitFatal(const std::string &message);
+    void saveSession();
     void setState(State state, const std::string &message);
     void fail(const std::string &message);
 
-    int commandWriteFd_ = -1;
+    int eventWriteFd_ = -1;
     int eventReadFd_ = -1;
     std::string inputBuffer_;
     State state_ = State::Starting;
-    bool ready_ = false;
-    bool qrPending_ = false;
-    bool cancelled_ = false;
+    std::thread worker_;
+    std::atomic_bool stopRequested_{false};
+    std::atomic_bool restartRequested_{false};
+    std::atomic_bool cancelRequested_{false};
+    std::unique_ptr<qq::wtlogin::Session> session_;
 };

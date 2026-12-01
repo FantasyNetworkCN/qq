@@ -45,6 +45,7 @@ public:
     std::vector<std::uint8_t> readBytes(std::size_t count);
     std::vector<std::uint8_t> readLengthPrefixedU8();
     std::vector<std::uint8_t> readLengthPrefixedU16();
+    std::vector<std::uint8_t> readLengthPrefixedU32();
     std::string readString(std::size_t count);
     void skip(std::size_t count);
     std::size_t remaining() const;

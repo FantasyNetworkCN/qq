@@ -1,0 +1,126 @@
+#pragma once
+
+#include "qqcrypto.h"
+#include "qqtcp.h"
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace qq::wtlogin {
+
+struct AppInfo
+{
+    std::string os = "Linux";
+    std::string currentVersion = "3.2.26-46494";
+    std::string ptVersion = "2.0.0";
+    std::string packageName = "com.tencent.qq";
+    std::string sdkVersion = "nt.wtlogin.0.0.1";
+    std::uint32_t appId = 1600001615;
+    std::uint32_t subAppId = 537345891;
+    std::uint32_t miscBitMap = 32764;
+    std::uint32_t mainSigMap = 169742560;
+    std::uint16_t appClientVersion = 46494;
+    std::uint16_t ssoVersion = 19;
+};
+
+struct SessionState
+{
+    std::vector<std::uint8_t> guid;
+    std::vector<std::uint8_t> randomKey;
+    crypto::Secp192KeyPair keyPair;
+    std::vector<std::uint8_t> shareKey;
+    std::string deviceName;
+
+    std::vector<std::uint8_t> qrSig;
+    std::vector<std::uint8_t> st;
+    std::vector<std::uint8_t> stKey;
+    std::vector<std::uint8_t> tgtgtKey;
+    std::vector<std::uint8_t> a1;
+    std::vector<std::uint8_t> a1Key;
+    std::vector<std::uint8_t> a2;
+    std::vector<std::uint8_t> a2Key;
+    std::vector<std::uint8_t> d2;
+    std::vector<std::uint8_t> d2Key;
+    std::vector<std::uint8_t> skey;
+    std::vector<std::uint8_t> wtSessionTicket;
+    std::vector<std::uint8_t> wtSessionTicketKey;
+    std::string uid;
+    std::uint64_t uin = 0;
+};
+
+struct QrCodeInfo
+{
+    std::string url;
+    std::vector<std::uint8_t> signature;
+};
+
+enum class PollState
+{
+    WaitingForScan = 48,
+    WaitingForConfirm = 53,
+    Confirmed = 0,
+    Expired = 17,
+    Cancelled = 54,
+    Invalid = 144,
+    Unknown = -1,
+};
+
+struct PollResult
+{
+    PollState state = PollState::Unknown;
+    int rawCode = -1;
+    std::uint64_t uin = 0;
+    std::vector<std::uint8_t> tgtgtKey;
+    std::vector<std::uint8_t> noPicSig;
+    std::vector<std::uint8_t> tempPassword;
+    std::string message;
+};
+
+struct LoginResult
+{
+    bool success = false;
+    int code = -1;
+    std::string message;
+    std::map<std::uint16_t, std::vector<std::uint8_t>> tickets;
+};
+
+class Session
+{
+public:
+    explicit Session(AppInfo appInfo = {});
+
+    bool connect(const std::string &host = "msfwifi.3g.qq.com",
+                 std::uint16_t port = 8080, int timeoutMs = 15000);
+    void close();
+    bool isOpen() const;
+
+    QrCodeInfo requestQrCode();
+    PollResult poll();
+    LoginResult finishLogin(const PollResult &pollResult);
+
+    const SessionState &state() const;
+    SessionState &state();
+    const AppInfo &appInfo() const;
+
+private:
+    std::vector<std::uint8_t> sendWtLogin(
+        std::uint16_t command, const std::vector<std::uint8_t> &payload,
+        std::uint8_t method = 0x87);
+    std::vector<std::uint8_t> buildQrRequest();
+    std::vector<std::uint8_t> buildPollRequest();
+    std::vector<std::uint8_t> receiveServiceFrame();
+
+    AppInfo appInfo_;
+    SessionState state_;
+    TcpSocket socket_;
+    int sequence_ = 0;
+};
+
+std::vector<std::uint8_t> buildQrRequest(const AppInfo &appInfo,
+                                         const SessionState &state);
+std::vector<std::uint8_t> buildPollRequest(const AppInfo &appInfo,
+                                           const SessionState &state);
+
+} // namespace qq::wtlogin

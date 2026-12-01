@@ -1,49 +1,57 @@
 #include "qqloginapi.h"
 
-#include <algorithm>
+#include "qqpacket.h"
+#include "qqqrcode.h"
+#include "qqwtlogin.h"
+
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
-#include <json-c/json.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <stdexcept>
+#include <string_view>
+
 namespace {
+using Bytes = std::vector<std::uint8_t>;
+using qq::BinaryWriter;
+
 void writeAll(int fd, const std::string &text)
 {
     std::size_t offset = 0;
     while (offset < text.size()) {
-        const ssize_t count = ::write(fd, text.data() + offset, text.size() - offset);
+        const ssize_t count =
+            ::write(fd, text.data() + offset, text.size() - offset);
         if (count < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+            if (errno == EINTR) continue;
             return;
         }
         offset += static_cast<std::size_t>(count);
     }
 }
 
-std::vector<std::uint8_t> decodeBase64(const std::string &input)
+Bytes decodeBase64(const std::string &input)
 {
-    static constexpr char alphabet[] =
+    static constexpr char kAlphabet[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     int table[256];
     std::fill(std::begin(table), std::end(table), -1);
     for (int i = 0; i < 64; ++i) {
-        table[static_cast<unsigned char>(alphabet[i])] = i;
+        table[static_cast<unsigned char>(kAlphabet[i])] = i;
     }
 
-    std::vector<std::uint8_t> result;
+    Bytes result;
     result.reserve(input.size() * 3 / 4);
     int value = 0;
     int bits = -8;
     for (const unsigned char character : input) {
-        if (character == '=') {
-            break;
-        }
-        if (table[character] < 0) {
-            continue;
-        }
+        if (character == '=') break;
+        if (table[character] < 0) continue;
         value = (value << 6) | table[character];
         bits += 6;
         if (bits >= 0) {
@@ -53,51 +61,174 @@ std::vector<std::uint8_t> decodeBase64(const std::string &input)
     }
     return result;
 }
+
+std::string encodeBase64(const Bytes &input)
+{
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result;
+    result.reserve((input.size() + 2) / 3 * 4);
+    for (std::size_t offset = 0; offset < input.size(); offset += 3) {
+        const std::uint32_t first = input[offset];
+        const std::uint32_t second =
+            offset + 1 < input.size() ? input[offset + 1] : 0;
+        const std::uint32_t third =
+            offset + 2 < input.size() ? input[offset + 2] : 0;
+        const std::uint32_t value = first << 16 | second << 8 | third;
+        result.push_back(kAlphabet[(value >> 18) & 0x3f]);
+        result.push_back(kAlphabet[(value >> 12) & 0x3f]);
+        result.push_back(offset + 1 < input.size()
+                             ? kAlphabet[(value >> 6) & 0x3f]
+                             : '=');
+        result.push_back(offset + 2 < input.size()
+                             ? kAlphabet[value & 0x3f]
+                             : '=');
+    }
+    return result;
+}
+
+std::string cleanField(std::string text)
+{
+    for (char &character : text) {
+        if (character == '\t' || character == '\n' || character == '\r') {
+            character = ' ';
+        }
+    }
+    return text;
+}
+
+std::string cachePath()
+{
+    const char *home = std::getenv("HOME");
+    return std::string(home ? home : "/tmp") + "/.cache/qq-login-api/session.bin";
+}
+
+template <typename Writer>
+void writeBlob(Writer &writer, const Bytes &value)
+{
+    writer.writeU32(static_cast<std::uint32_t>(value.size()));
+    writer.writeBytes(value);
+}
+
+void writeBlob(BinaryWriter &writer, const std::string &value)
+{
+    writeBlob(writer, Bytes(value.begin(), value.end()));
+}
+
+bool writeSessionFile(const qq::wtlogin::SessionState &state)
+{
+    BinaryWriter writer;
+    writer.writeBytes({'Q', 'Q', 'N', '1'});
+    writer.writeU64(state.uin);
+    writeBlob(writer, state.guid);
+    writeBlob(writer, state.randomKey);
+    writeBlob(writer, state.keyPair.privateKey);
+    writeBlob(writer, state.keyPair.publicKey);
+    writeBlob(writer, state.keyPair.compressedPublicKey);
+    writeBlob(writer, state.tgtgtKey);
+    writeBlob(writer, state.a1);
+    writeBlob(writer, state.a1Key);
+    writeBlob(writer, state.a2);
+    writeBlob(writer, state.a2Key);
+    writeBlob(writer, state.d2);
+    writeBlob(writer, state.d2Key);
+    writeBlob(writer, state.skey);
+    writeBlob(writer, state.st);
+    writeBlob(writer, state.stKey);
+    writeBlob(writer, state.wtSessionTicket);
+    writeBlob(writer, state.wtSessionTicketKey);
+    writeBlob(writer, state.uid);
+
+    const std::string path = cachePath();
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    ::fchmod(fd, 0600);
+    const std::string bytes(writer.data().begin(), writer.data().end());
+    std::size_t offset = 0;
+    bool success = true;
+    while (offset < bytes.size()) {
+        const ssize_t count =
+            ::write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            success = false;
+            break;
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+    if (success) success = ::fsync(fd) == 0;
+    ::close(fd);
+    return success;
+}
+
+std::vector<std::string_view> splitTabs(const std::string &line)
+{
+    std::vector<std::string_view> fields;
+    std::string_view view(line);
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t tab = view.find('\t', start);
+        if (tab == std::string_view::npos) {
+            fields.push_back(view.substr(start));
+            break;
+        }
+        fields.push_back(view.substr(start, tab - start));
+        start = tab + 1;
+    }
+    return fields;
+}
 } // namespace
 
 QqLoginApi::QqLoginApi() = default;
 
 QqLoginApi::~QqLoginApi()
 {
-    if (commandWriteFd_ >= 0) {
-        ::close(commandWriteFd_);
+    shutdown();
+    if (eventReadFd_ >= 0) {
+        ::close(eventReadFd_);
+    }
+    if (eventWriteFd_ >= 0) {
+        ::close(eventWriteFd_);
     }
 }
 
 bool QqLoginApi::start()
 {
+    if (worker_.joinable()) return true;
     int events[2];
     if (::pipe2(events, O_CLOEXEC) != 0) {
         fail("无法创建进程内通信通道");
         return false;
     }
     eventReadFd_ = events[0];
+    eventWriteFd_ = events[1];
     ::fcntl(eventReadFd_, F_SETFL, ::fcntl(eventReadFd_, F_GETFL, 0) | O_NONBLOCK);
-
-    setState(State::Failed, "纯 C++ QQ 协议层尚未初始化");
-    return false;
+    stopRequested_ = false;
+    restartRequested_ = false;
+    cancelRequested_ = false;
+    worker_ = std::thread(&QqLoginApi::workerLoop, this);
+    return true;
 }
 
 void QqLoginApi::refresh()
 {
-    if (!ready_) {
-        qrPending_ = true;
-        return;
-    }
-    cancelled_ = false;
-    send(R"({"type":"get_qr"})");
+    cancelRequested_ = false;
+    restartRequested_ = true;
+    if (onQrCode) onQrCode({}, {});
+    setState(State::Starting, "正在刷新二维码…");
 }
 
 void QqLoginApi::cancel()
 {
-    cancelled_ = true;
-    send(R"({"type":"cancel"})");
+    cancelRequested_ = true;
     setState(State::Cancelled, "已取消登录");
 }
 
 void QqLoginApi::shutdown()
 {
-    send(R"({"type":"shutdown"})");
+    stopRequested_ = true;
+    if (worker_.joinable()) worker_.join();
+    session_.reset();
 }
 
 int QqLoginApi::eventFd() const
@@ -114,9 +245,7 @@ void QqLoginApi::readEvents()
             inputBuffer_.append(buffer, static_cast<std::size_t>(count));
             continue;
         }
-        if (count < 0 && errno == EINTR) {
-            continue;
-        }
+        if (count < 0 && errno == EINTR) continue;
         break;
     }
 
@@ -124,109 +253,139 @@ void QqLoginApi::readEvents()
     while ((newline = inputBuffer_.find('\n')) != std::string::npos) {
         const std::string line = inputBuffer_.substr(0, newline);
         inputBuffer_.erase(0, newline + 1);
-        if (line.empty() || line.front() != '{') {
-            continue;
-        }
-
-        json_object *root = json_tokener_parse(line.c_str());
-        if (!root) {
-            continue;
-        }
-        json_object *type = nullptr;
-        if (json_object_object_get_ex(root, "type", &type) && type) {
-            const std::string kind(json_object_get_string(type));
-            auto errorDetail = [&](const char *fallback) {
-                json_object *args = nullptr;
-                if (json_object_object_get_ex(root, "args", &args) && args) {
-                    return std::string(json_object_to_json_string_ext(
-                        args, JSON_C_TO_STRING_PLAIN));
-                }
-                json_object *message = nullptr;
-                if (json_object_object_get_ex(root, "message", &message) && message) {
-                    return std::string(json_object_get_string(message));
-                }
-                return std::string(fallback);
-            };
-            if (kind == "ready") {
-                ready_ = true;
-                setState(State::Starting, "QQ 客户端登录服务已连接");
-                if (qrPending_) {
-                    refresh();
-                }
-            } else if (kind == "accounts") {
-                json_object *list = nullptr;
-                if (json_object_object_get_ex(root, "list", &list) && list
-                    && json_object_array_length(list) > 0) {
-                    json_object *account = json_object_array_get_idx(list, 0);
-                    json_object *nick = nullptr;
-                    json_object *display = nullptr;
-                    json_object_object_get_ex(account, "nickName", &nick);
-                    json_object_object_get_ex(account, "displayAccount", &display);
-                    std::string message = "发现已保存账号";
-                    if (nick) {
-                        message += ": ";
-                        message += json_object_get_string(nick);
-                    } else if (display) {
-                        message += ": ";
-                        message += json_object_get_string(display);
-                    }
-                    setState(State::Starting, message + "，正在恢复会话…");
-                }
-            } else if (kind == "qr") {
-                json_object *png = nullptr;
-                json_object *url = nullptr;
-                json_object_object_get_ex(root, "png", &png);
-                json_object_object_get_ex(root, "url", &url);
-                if (png) {
-                    auto bytes = decodeBase64(json_object_get_string(png));
-                    if (bytes.size() > 8 && bytes[0] == 0x89 && bytes[1] == 'P') {
-                        setState(State::WaitingForScan, "请使用手机 QQ 扫描客户端二维码");
-                        if (onQrCode) {
-                            onQrCode(std::move(bytes),
-                                     url ? json_object_get_string(url) : "");
-                        }
-                    }
-                }
-            } else if (kind == "scanned") {
-                setState(State::WaitingForConfirm, "已扫描，请在手机上确认登录");
-            } else if (kind == "logged_in") {
-                json_object *data = nullptr;
-                json_object_object_get_ex(root, "data", &data);
-                setState(State::Succeeded, "QQ 客户端登录成功");
-                if (onLogin) {
-                    onLogin(data ? json_object_get_string(data) : "{}");
-                }
-            } else if (kind == "cancelled") {
-                setState(State::Cancelled, "已取消登录");
-            } else if (kind == "login_state" || kind == "unusual_state"
-                       || kind == "unusual_result") {
-                setState(state_, kind + ": " + errorDetail(""));
-            } else if (kind == "login_limited") {
-                fail("登录请求受限: " + errorDetail(""));
-            } else if (kind == "fatal" || kind == "login_failed"
-                       || kind == "quick_login_failed") {
-                fail(errorDetail("QQ 客户端登录失败"));
-            } else if (kind == "qr_failed" && !cancelled_) {
-                fail("二维码登录失败: " + errorDetail("会话已结束"));
+        const auto fields = splitTabs(line);
+        if (fields.empty()) continue;
+        const std::string_view kind = fields[0];
+        if (kind == "state" && fields.size() >= 2) {
+            setState(State::Starting, std::string(fields[1]));
+        } else if (kind == "qr" && fields.size() >= 2) {
+            Bytes png = decodeBase64(std::string(fields[1]));
+            setState(State::WaitingForScan, "请使用手机 QQ 扫描客户端二维码");
+            if (onQrCode) {
+                onQrCode(std::move(png),
+                         fields.size() >= 3 ? std::string(fields[2]) : std::string());
             }
+        } else if (kind == "scanned") {
+            setState(State::WaitingForConfirm, "已扫描，请在手机上确认登录");
+        } else if (kind == "logged_in") {
+            setState(State::Succeeded, "QQ 客户端登录成功，登录票据已持久化");
+            if (onLogin) {
+                onLogin(fields.size() >= 2 ? std::string(fields[1]) : "{}");
+            }
+        } else if (kind == "cancelled") {
+            if (onQrCode) onQrCode({}, {});
+            setState(State::Cancelled, "已取消登录");
+        } else if (kind == "failed") {
+            if (onQrCode) onQrCode({}, {});
+            fail(fields.size() >= 2 ? std::string(fields[1]) : "QQ 登录失败");
         }
-        json_object_put(root);
     }
 }
 
-void QqLoginApi::send(const std::string &json)
+void QqLoginApi::workerLoop()
 {
-    if (commandWriteFd_ >= 0) {
-        writeAll(commandWriteFd_, json + "\n");
+    bool requestNewCode = true;
+    bool scanReported = false;
+    auto sleepShort = [] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+    };
+
+    while (!stopRequested_) {
+        if (cancelRequested_.exchange(false)) {
+            if (session_) session_->close();
+            emitEvent("cancelled");
+            requestNewCode = false;
+            scanReported = false;
+        }
+        if (restartRequested_.exchange(false)) {
+            if (session_) session_->close();
+            session_.reset();
+            requestNewCode = true;
+            scanReported = false;
+        }
+        if (!requestNewCode) {
+            sleepShort();
+            continue;
+        }
+
+        try {
+            emitState("正在连接 QQ 登录服务器…");
+            session_ = std::make_unique<qq::wtlogin::Session>();
+            if (!session_->connect()) {
+                throw std::runtime_error("无法连接 QQ 登录服务器");
+            }
+            emitState("正在请求登录二维码…");
+            const auto qr = session_->requestQrCode();
+            const Bytes png = qq::qrcode::encodePng(qr.url);
+            emitEvent("qr\t" + encodeBase64(png) + "\t" + cleanField(qr.url));
+            requestNewCode = false;
+            scanReported = false;
+
+            while (!stopRequested_ && !restartRequested_ && !cancelRequested_) {
+                const auto poll = session_->poll();
+                if (poll.state == qq::wtlogin::PollState::WaitingForConfirm
+                    && !scanReported) {
+                    scanReported = true;
+                    emitEvent("scanned");
+                }
+                if (poll.state == qq::wtlogin::PollState::Confirmed) {
+                    emitState("手机已确认，正在完成 QQ 登录…");
+                    const auto result = session_->finishLogin(poll);
+                    if (!result.success) {
+                        throw std::runtime_error(result.message);
+                    }
+                    saveSession();
+                    emitEvent("logged_in\tuin=" + std::to_string(poll.uin));
+                    requestNewCode = false;
+                    break;
+                }
+                if (poll.state == qq::wtlogin::PollState::Expired
+                    || poll.state == qq::wtlogin::PollState::Cancelled
+                    || poll.state == qq::wtlogin::PollState::Invalid) {
+                    emitFatal("二维码已失效，请刷新");
+                    requestNewCode = false;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+            }
+        } catch (const std::exception &error) {
+            if (!stopRequested_ && !restartRequested_) {
+                emitFatal(error.what());
+            }
+            if (session_) session_->close();
+            session_.reset();
+            requestNewCode = false;
+            scanReported = false;
+        }
+    }
+}
+
+void QqLoginApi::emitEvent(const std::string &event)
+{
+    if (eventWriteFd_ >= 0) writeAll(eventWriteFd_, event + "\n");
+}
+
+void QqLoginApi::emitState(const std::string &message)
+{
+    emitEvent("state\t" + cleanField(message));
+}
+
+void QqLoginApi::emitFatal(const std::string &message)
+{
+    emitEvent("failed\t" + cleanField(message));
+}
+
+void QqLoginApi::saveSession()
+{
+    if (!session_ || !writeSessionFile(session_->state())) {
+        throw std::runtime_error("无法持久化登录会话");
     }
 }
 
 void QqLoginApi::setState(State state, const std::string &message)
 {
     state_ = state;
-    if (onState) {
-        onState(state, message);
-    }
+    if (onState) onState(state, message);
 }
 
 void QqLoginApi::fail(const std::string &message)

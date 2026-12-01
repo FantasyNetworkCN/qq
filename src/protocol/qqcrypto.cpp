@@ -73,6 +73,23 @@ std::vector<std::uint8_t> sha256(const std::vector<std::uint8_t> &data)
     return result;
 }
 
+std::vector<std::uint8_t> md5(const std::vector<std::uint8_t> &data)
+{
+    std::vector<std::uint8_t> result(16);
+    unsigned int length = 0;
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    if (!context) throw std::runtime_error("EVP_MD_CTX_new failed");
+    if (EVP_DigestInit_ex(context, EVP_md5(), nullptr) != 1
+        || EVP_DigestUpdate(context, data.data(), data.size()) != 1
+        || EVP_DigestFinal_ex(context, result.data(), &length) != 1) {
+        EVP_MD_CTX_free(context);
+        throw std::runtime_error("MD5 failed");
+    }
+    EVP_MD_CTX_free(context);
+    result.resize(length);
+    return result;
+}
+
 std::vector<std::uint8_t> teaEncrypt(const std::vector<std::uint8_t> &plain,
                                      const std::vector<std::uint8_t> &key)
 {
@@ -86,17 +103,22 @@ std::vector<std::uint8_t> teaEncrypt(const std::vector<std::uint8_t> &plain,
     output[0] = static_cast<std::uint8_t>((fill - 3) | 0xf8);
     std::copy(plain.begin(), plain.end(), output.begin() + fill);
 
-    std::uint64_t previous = 0;
+    std::uint64_t chain = 0;
+    std::uint64_t previousPlain = 0;
     for (std::size_t offset = 0; offset < length; offset += 8) {
-        const std::uint64_t input = readU64(output.data() + offset) ^ previous;
-        std::uint32_t x = static_cast<std::uint32_t>(input >> 32);
-        std::uint32_t y = static_cast<std::uint32_t>(input);
-        for (std::uint32_t sum = 0; sum != delta * 16; sum += delta) {
+        const std::uint64_t block = readU64(output.data() + offset) ^ chain;
+        std::uint32_t x = static_cast<std::uint32_t>(block >> 32);
+        std::uint32_t y = static_cast<std::uint32_t>(block);
+        std::uint32_t sum = 0;
+        for (int round = 0; round < 16; ++round) {
+            sum += delta;
             x += ((y << 4) + a) ^ (y + sum) ^ ((y >> 5) + b);
             y += ((x << 4) + c) ^ (x + sum) ^ ((x >> 5) + d);
         }
-        previous = input;
-        writeU64(output.data() + offset, (static_cast<std::uint64_t>(x) << 32) | y);
+        const std::uint64_t encrypted = (static_cast<std::uint64_t>(x) << 32) | y;
+        chain = encrypted ^ previousPlain;
+        previousPlain = block;
+        writeU64(output.data() + offset, chain);
     }
     return output;
 }
@@ -110,18 +132,21 @@ std::vector<std::uint8_t> teaDecrypt(const std::vector<std::uint8_t> &cipher,
     }
     const auto [a, b, c, d] = keyWords(key);
     std::vector<std::uint8_t> output(cipher.size());
-    std::uint64_t previous = 0;
+    std::uint64_t chain = 0;
+    std::uint64_t previousCipher = 0;
     for (std::size_t offset = 0; offset < cipher.size(); offset += 8) {
-        const std::uint64_t input = readU64(cipher.data() + offset);
-        std::uint64_t plain = input ^ previous;
-        std::uint32_t x = static_cast<std::uint32_t>(plain >> 32);
-        std::uint32_t y = static_cast<std::uint32_t>(plain);
+        const std::uint64_t block = readU64(cipher.data() + offset);
+        const std::uint64_t input = block ^ chain;
+        std::uint32_t x = static_cast<std::uint32_t>(input >> 32);
+        std::uint32_t y = static_cast<std::uint32_t>(input);
         for (std::uint32_t sum = delta * 16; sum; sum -= delta) {
             y -= ((x << 4) + c) ^ (x + sum) ^ ((x >> 5) + d);
             x -= ((y << 4) + a) ^ (y + sum) ^ ((y >> 5) + b);
         }
-        previous = input;
-        writeU64(output.data() + offset, (static_cast<std::uint64_t>(x) << 32) | y);
+        const std::uint64_t plain = (static_cast<std::uint64_t>(x) << 32) | y;
+        chain = plain;
+        writeU64(output.data() + offset, plain ^ previousCipher);
+        previousCipher = block;
     }
     const std::size_t fill = (output[0] & 7) + 3;
     if (output.size() < fill + 7) return {};
@@ -149,6 +174,13 @@ Secp192KeyPair generateSecp192K1()
                            result.publicKey.data(), result.publicKey.size(), nullptr) != 49) {
         EC_KEY_free(key);
         throw std::runtime_error("secp192k1 public key encoding failed");
+    }
+    result.compressedPublicKey.resize(25);
+    if (EC_POINT_point2oct(group, publicPoint, POINT_CONVERSION_COMPRESSED,
+                           result.compressedPublicKey.data(),
+                           result.compressedPublicKey.size(), nullptr) != 25) {
+        EC_KEY_free(key);
+        throw std::runtime_error("secp192k1 compressed public key encoding failed");
     }
     EC_KEY_free(key);
     return result;
@@ -181,7 +213,7 @@ std::vector<std::uint8_t> secp192K1SharedKey(
     EC_KEY_free(key);
     if (length <= 0) throw std::runtime_error("ECDH failed");
     shared.resize(static_cast<std::size_t>(length));
-    return shared;
+    return md5(shared);
 }
 
 } // namespace qq::crypto

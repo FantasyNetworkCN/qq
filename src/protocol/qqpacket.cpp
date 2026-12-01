@@ -159,6 +159,11 @@ std::vector<std::uint8_t> BinaryReader::readLengthPrefixedU16()
     return readBytes(readU16());
 }
 
+std::vector<std::uint8_t> BinaryReader::readLengthPrefixedU32()
+{
+    return readBytes(readU32());
+}
+
 std::string BinaryReader::readString(std::size_t count)
 {
     const auto bytes = readBytes(count);
