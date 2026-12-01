@@ -70,6 +70,7 @@ struct ChatItem
     {
         bool outgoing = false;
         std::uint64_t fromUin = 0;
+        std::string senderName;
         std::string text;
         std::int64_t time = 0;
     };
@@ -78,6 +79,9 @@ struct ChatItem
     bool pinned = false;
     int pinnedRank = 0;
     std::string draft;
+    std::uint64_t lastSequence = 0;
+    bool historyRequested = false;
+    bool historyLoaded = false;
 };
 
 struct App
@@ -142,6 +146,17 @@ AvatarImage *avatarFor(App &app, std::uint64_t uin, int type)
     const auto &avatars = type == 82 ? app.groupAvatars : app.userAvatars;
     const auto iterator = avatars.find(uin);
     return iterator == avatars.end() ? nullptr : iterator->second;
+}
+
+void ensureHistoryLoaded(App &app, std::size_t index)
+{
+    if (index >= app.chats.size()) return;
+    auto &chat = app.chats[index];
+    if (chat.historyRequested || chat.historyLoaded) return;
+    if (chat.type == 82 && chat.lastSequence == 0) return;
+    if (chat.type == 166 && chat.uid.empty()) return;
+    chat.historyRequested = true;
+    app.api.loadHistory(chat.uin, chat.uid, chat.type, chat.lastSequence);
 }
 
 void reorderChats(App &app)
@@ -270,6 +285,77 @@ void drawText(App &app, XftFont *font, XftColor &color, int x, int y, const std:
         }
     }
     flush(text.size());
+}
+
+int textWidth(App &app, XftFont *font, const std::string &text)
+{
+    XftFont *emojiFont =
+        font == app.titleFont ? app.emojiTitleFont : app.emojiBodyFont;
+    if (!emojiFont || text.empty()) {
+        XGlyphInfo extents{};
+        XftTextExtentsUtf8(app.display, font,
+                           reinterpret_cast<const FcChar8 *>(text.c_str()),
+                           static_cast<int>(text.size()), &extents);
+        return extents.xOff;
+    }
+    int width = 0;
+    std::size_t offset = 0;
+    std::size_t runStart = 0;
+    bool runEmoji = false;
+    bool first = true;
+    const auto flush = [&](std::size_t end) {
+        if (end <= runStart) return;
+        XftFont *runFont = runEmoji ? emojiFont : font;
+        XGlyphInfo extents{};
+        XftTextExtentsUtf8(
+            app.display, runFont,
+            reinterpret_cast<const FcChar8 *>(text.data() + runStart),
+            static_cast<int>(end - runStart), &extents);
+        width += extents.xOff;
+    };
+    while (offset < text.size()) {
+        const std::size_t characterStart = offset;
+        const bool emoji = isEmojiCodePoint(decodeUtf8(text, offset));
+        if (first) {
+            runEmoji = emoji;
+            first = false;
+        } else if (emoji != runEmoji) {
+            flush(characterStart);
+            runStart = characterStart;
+            runEmoji = emoji;
+        }
+    }
+    flush(text.size());
+    return width;
+}
+
+std::vector<std::string> wrapMessageText(
+    App &app, const std::string &text, int maximumWidth)
+{
+    std::vector<std::string> lines;
+    std::string line;
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+        const std::size_t start = offset;
+        const std::uint32_t character = decodeUtf8(text, offset);
+        if (character == '\n') {
+            lines.push_back(std::move(line));
+            line.clear();
+            continue;
+        }
+        const std::string next =
+            line + text.substr(start, offset - start);
+        if (!line.empty()
+            && textWidth(app, app.bodyFont, next) > maximumWidth) {
+            lines.push_back(std::move(line));
+            line = text.substr(start, offset - start);
+        } else {
+            line = next;
+        }
+    }
+    lines.push_back(std::move(line));
+    if (lines.empty()) lines.emplace_back();
+    return lines;
 }
 
 void drawCenteredText(App &app, XftFont *font, XftColor &color, int y, const std::string &text)
@@ -588,35 +674,89 @@ void renderMain(App &app)
             drawText(app, app.bodyFont, app.mutedColor,
                      centerX - 76, centerY + 138, "暂无消息");
         } else {
-            int y = 112;
-            const std::size_t begin =
-                selected->messages.size() > 5
-                    ? selected->messages.size() - 5 : 0;
-            for (std::size_t index = begin;
-                 index < selected->messages.size(); ++index) {
-                const auto &message = selected->messages[index];
-                const std::string display =
-                    message.text.size() > 48
-                        ? message.text.substr(0, 48) + "…" : message.text;
-                XGlyphInfo extents{};
-                XftTextExtentsUtf8(app.display, app.bodyFont,
-                                   reinterpret_cast<const FcChar8 *>(display.c_str()),
-                                   static_cast<int>(display.size()), &extents);
-                const int width = std::clamp(extents.xOff + 32, 100, 430);
-                const int x = message.outgoing
-                    ? kMainWidth - 32 - width : kSidebarWidth + 32;
-                fillRoundedRect(app, x, y, width, 54, 14,
-                                message.outgoing ? kAccent : kMainPanel);
-                drawText(app, app.bodyFont,
-                         message.outgoing ? app.buttonColor : app.textColor,
-                         x + 16, y + 33, display);
-                if (!message.outgoing && selected->type == 82
-                    && message.fromUin != 0) {
-                    drawText(app, app.bodyFont, app.mutedColor, x + 16, y + 15,
-                             std::to_string(message.fromUin));
+            struct BubbleLayout
+            {
+                const ChatItem::Message *message = nullptr;
+                std::vector<std::string> lines;
+                std::string sender;
+                int width = 0;
+                int height = 0;
+            };
+            const int composerHeight =
+                app.composer.preferredHeight(kComposerWidth);
+            const int messageBottom =
+                kComposerBottom - composerHeight - 28;
+            const int availableHeight = messageBottom - 112;
+            std::vector<BubbleLayout> bubbles;
+            int usedHeight = 0;
+            for (auto iterator = selected->messages.rbegin();
+                 iterator != selected->messages.rend(); ++iterator) {
+                BubbleLayout bubble;
+                bubble.message = &*iterator;
+                bubble.lines =
+                    wrapMessageText(app, iterator->text, 390);
+                if (!iterator->outgoing) {
+                    bubble.sender = iterator->senderName;
+                    if (bubble.sender.empty()) {
+                        const auto contact =
+                            app.contacts.find(iterator->fromUin);
+                        bubble.sender = contact == app.contacts.end()
+                            ? "群成员" : contact->second.name;
+                    }
                 }
-                y += 64;
-                if (y > kMainHeight - 160) break;
+                int maximumLineWidth = 0;
+                for (const auto &line : bubble.lines) {
+                    maximumLineWidth = std::max(
+                        maximumLineWidth,
+                        textWidth(app, app.bodyFont, line));
+                }
+                bubble.width =
+                    std::clamp(maximumLineWidth + 32, 120, 430);
+                bubble.height = static_cast<int>(bubble.lines.size()) * 20
+                    + 20 + (bubble.sender.empty() ? 0 : 18);
+                const int consumed = bubble.height + 10;
+                if (!bubbles.empty()
+                    && usedHeight + consumed > availableHeight) {
+                    break;
+                }
+                usedHeight += consumed;
+                bubbles.push_back(std::move(bubble));
+                if (consumed > availableHeight) break;
+            }
+            std::reverse(bubbles.begin(), bubbles.end());
+
+            int y = 112;
+            for (const auto &bubble : bubbles) {
+                const auto &message = *bubble.message;
+                const bool incoming = !message.outgoing;
+                const int senderHeight = bubble.sender.empty() ? 0 : 18;
+                const int bodyHeight = bubble.height - senderHeight;
+                const int bubbleX = incoming
+                    ? kSidebarWidth + 52
+                    : kMainWidth - 32 - bubble.width;
+                const int bubbleY = y + senderHeight;
+                if (incoming) {
+                    AvatarImage *avatar =
+                        avatarFor(app, message.fromUin, 166);
+                    drawAvatar(app, avatar, kSidebarWidth + 24,
+                               bubbleY + 24, 18,
+                               bubble.sender.empty() ? "Q" : bubble.sender);
+                    if (!bubble.sender.empty()) {
+                        drawText(app, app.bodyFont, app.mutedColor,
+                                 bubbleX, y + 14, bubble.sender);
+                    }
+                }
+                fillRoundedRect(app, bubbleX, bubbleY, bubble.width,
+                                bodyHeight, 14,
+                                incoming ? kMainPanel : kAccent);
+                int textY = bubbleY + 24;
+                for (const auto &line : bubble.lines) {
+                    drawText(app, app.bodyFont,
+                             incoming ? app.textColor : app.buttonColor,
+                             bubbleX + 16, textY, line);
+                    textY += 20;
+                }
+                y += bubble.height + 10;
             }
         }
     } else {
@@ -668,6 +808,7 @@ void selectChat(App &app, int index)
         app.chats[index].draft.clear();
     }
     app.composer.setFocused(true);
+    ensureHistoryLoaded(app, static_cast<std::size_t>(index));
 }
 
 void sendComposer(App &app)
@@ -923,7 +1064,9 @@ int main()
     app.api.onMessage = [&app](std::uint64_t chatUin, int type,
                                std::uint64_t fromUin, std::int64_t time,
                                const std::string &chatName,
-                               const std::string &text, bool outgoing) {
+                               const std::string &senderName,
+                               const std::string &text, bool outgoing,
+                               bool history) {
         if (chatUin == 0) return;
         if (time <= 0) time = static_cast<std::int64_t>(std::time(nullptr));
         auto iterator = findChat(app, chatUin, type);
@@ -958,7 +1101,33 @@ int main()
                 return std::llabs(message.time - time) <= 15;
             });
         if (!duplicate) {
-            iterator->messages.push_back({outgoing, fromUin, text, time});
+            std::string sender = senderName;
+            if (sender.empty()) {
+                if (type == 166) {
+                    sender = iterator->name;
+                } else {
+                    const auto contact = app.contacts.find(fromUin);
+                    sender = contact == app.contacts.end()
+                        ? std::to_string(fromUin) : contact->second.name;
+                }
+            }
+            iterator->messages.push_back(
+                {outgoing, fromUin, std::move(sender), text, time});
+            if (history) {
+                std::stable_sort(
+                    iterator->messages.begin(), iterator->messages.end(),
+                    [](const ChatItem::Message &left,
+                       const ChatItem::Message &right) {
+                        return left.time < right.time;
+                    });
+            }
+            constexpr std::size_t maximumMessages = 300;
+            if (iterator->messages.size() > maximumMessages) {
+                iterator->messages.erase(
+                    iterator->messages.begin(),
+                    iterator->messages.begin()
+                        + (iterator->messages.size() - maximumMessages));
+            }
         }
         iterator->preview = text;
         iterator->lastActivity = std::max(iterator->lastActivity, time);
@@ -966,13 +1135,18 @@ int main()
             app.selectedChat =
                 static_cast<int>(std::distance(app.chats.begin(), iterator));
         }
+        if (history) {
+            iterator->historyRequested = false;
+            iterator->historyLoaded = true;
+        }
         reorderChats(app);
         if (app.page == Page::Main) render(app);
     };
     app.api.onRecent = [&app](std::uint64_t uin, int type,
                               const std::string &name,
                               const std::string &lastText,
-                              std::int64_t time) {
+                              std::int64_t time,
+                              std::uint64_t lastSequence) {
         if (uin == 0) return;
         auto iterator = findChat(app, uin, type);
         if (iterator == app.chats.end()) {
@@ -999,12 +1173,18 @@ int main()
         if (!name.empty()) iterator->name = name;
         iterator->type = type;
         iterator->lastActivity = std::max(iterator->lastActivity, time);
+        iterator->lastSequence =
+            std::max(iterator->lastSequence, lastSequence);
         if (!lastText.empty()) iterator->preview = lastText;
         if (app.selectedChat < 0) {
             app.selectedChat =
                 static_cast<int>(std::distance(app.chats.begin(), iterator));
         }
         reorderChats(app);
+        if (app.selectedChat >= 0) {
+            ensureHistoryLoaded(
+                app, static_cast<std::size_t>(app.selectedChat));
+        }
         if (app.page == Page::Main) render(app);
     };
     app.api.onPinned = [&app](int order, int type, std::uint64_t uin,

@@ -42,10 +42,11 @@ public:
         std::function<void(std::size_t, const std::string &)>;
     using MessageCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, std::int64_t,
-        const std::string &, const std::string &, bool)>;
+        const std::string &, const std::string &, const std::string &,
+        bool, bool)>;
     using RecentCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &,
-        std::int64_t)>;
+        std::int64_t, std::uint64_t)>;
     using PinnedCallback = std::function<void(
         int, std::uint64_t, int, const std::string &)>;
 
@@ -57,6 +58,8 @@ public:
     void cancel();
     void sendMessage(std::uint64_t uin, const std::string &uid,
                      const std::string &text, int type = 166);
+    void loadHistory(std::uint64_t uin, const std::string &uid, int type,
+                     std::uint64_t lastSequence = 0);
     void shutdown();
     void readEvents();
     int eventFd() const;
@@ -103,6 +106,15 @@ private:
     };
     std::mutex outgoingMutex_;
     std::deque<OutgoingMessage> outgoing_;
+    struct HistoryRequest
+    {
+        std::uint64_t uin = 0;
+        std::string uid;
+        int type = 166;
+        std::uint64_t lastSequence = 0;
+    };
+    std::mutex historyMutex_;
+    std::deque<HistoryRequest> historyRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;
     std::unordered_set<std::uint64_t> requestedUserAvatars_;
     std::unordered_set<std::uint64_t> requestedGroupAvatars_;

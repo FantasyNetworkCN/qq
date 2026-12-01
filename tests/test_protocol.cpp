@@ -150,7 +150,8 @@ const TestProtoField &protoField(const std::vector<TestProtoField> &fields,
 
 Bytes messageCommon(std::uint64_t fromUin, std::uint64_t toUin,
                     std::uint64_t groupUin, int type,
-                    const std::string &text, std::uint64_t time)
+                    const std::string &text, std::uint64_t time,
+                    std::uint64_t sequence = 0)
 {
     qq::BinaryWriter routing;
     writeProtoUInt(routing, 1, fromUin);
@@ -165,6 +166,7 @@ Bytes messageCommon(std::uint64_t fromUin, std::uint64_t toUin,
 
     qq::BinaryWriter content;
     writeProtoUInt(content, 1, static_cast<std::uint64_t>(type));
+    if (sequence != 0) writeProtoUInt(content, 5, sequence);
     writeProtoUInt(content, 6, time);
 
     qq::BinaryWriter textMessage;
@@ -560,26 +562,29 @@ void testMessagePushParsing()
 
     const auto incoming = qq::wtlogin::Session::parseMessagePush(
         messagePush(messageCommon(friendUin, selfUin, 0, 166,
-                                  "incoming text", time)),
+                                  "incoming text", time, 700)),
         selfUin);
     require(incoming.type == 166 && incoming.chatUin == friendUin
                 && incoming.fromUin == friendUin && incoming.time == time
+                && incoming.sequence == 700
                 && incoming.text == "incoming text" && !incoming.outgoing,
             "incoming direct message push was parsed incorrectly");
 
     const auto outgoing = qq::wtlogin::Session::parseMessagePush(
         messagePush(messageCommon(selfUin, friendUin, 0, 166,
-                                  "outgoing text", time)),
+                                  "outgoing text", time, 701)),
         selfUin);
-    require(outgoing.chatUin == friendUin && outgoing.outgoing,
+    require(outgoing.chatUin == friendUin && outgoing.outgoing
+                && outgoing.sequence == 701,
             "outgoing direct message push was parsed incorrectly");
 
     const auto group = qq::wtlogin::Session::parseMessagePush(
         messagePush(messageCommon(friendUin, 0, groupUin, 82,
-                                  "group text", time)),
+                                  "group text", time, 702)),
         selfUin);
     require(group.type == 82 && group.chatUin == groupUin
                 && group.chatName == "protocol group"
+                && group.sequence == 702
                 && group.text == "group text" && !group.outgoing,
             "group message push was parsed incorrectly");
 }
@@ -588,6 +593,7 @@ void testInfoSyncParsing()
 {
     qq::BinaryWriter groupNode;
     writeProtoUInt(groupNode, 1, 710443830);
+    writeProtoUInt(groupNode, 2, 319);
     writeProtoUInt(groupNode, 5, 300);
     writeProtoString(groupNode, 9, "recent group");
 
@@ -595,6 +601,7 @@ void testInfoSyncParsing()
         403845268, 0, 710443830, 82, "group last", 320);
     qq::BinaryWriter groupNotification;
     writeProtoUInt(groupNotification, 3, 710443830);
+    writeProtoUInt(groupNotification, 5, 320);
     writeProtoUInt(groupNotification, 8, 320);
     writeProtoMessage(groupNotification, 6, groupCommon);
     qq::BinaryWriter groupNotifications;
@@ -619,6 +626,7 @@ void testInfoSyncParsing()
     require(recent.size() == 2, "recent chat merge count mismatch");
     require(recent[0].type == 82 && recent[0].uin == 710443830
                 && recent[0].lastActivity == 320
+                && recent[0].lastSequence == 320
                 && recent[0].name == "recent group"
                 && recent[0].lastText == "group last",
             "recent group data mismatch");

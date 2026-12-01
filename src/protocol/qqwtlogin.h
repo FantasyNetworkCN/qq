@@ -109,6 +109,8 @@ struct IncomingMessage
     int type = 0;
     std::uint64_t chatUin = 0;
     std::uint64_t fromUin = 0;
+    std::uint64_t sequence = 0;
+    std::string senderName;
     std::string text;
     std::string chatName;
     std::int64_t time = 0;
@@ -122,6 +124,7 @@ struct RecentChat
     std::string name;
     std::string lastText;
     std::int64_t lastActivity = 0;
+    std::uint64_t lastSequence = 0;
 };
 
 struct ChatGroup
@@ -163,6 +166,12 @@ public:
                                        const std::string &text);
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload);
+    std::vector<IncomingMessage> fetchRecentDirectMessages(
+        const std::string &peerUid, std::uint64_t selfUin,
+        std::uint32_t count = 30);
+    std::vector<IncomingMessage> fetchGroupMessages(
+        std::uint64_t groupUin, std::uint64_t endSequence,
+        std::uint32_t count = 30);
     static IncomingMessage parseMessagePush(
         const std::vector<std::uint8_t> &payload, std::uint64_t selfUin);
     static std::vector<RecentChat> parseInfoSyncPush(

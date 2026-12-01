@@ -311,6 +311,14 @@ void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
     outgoing_.push_back({uin, uid, text, type});
 }
 
+void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
+                             int type, std::uint64_t lastSequence)
+{
+    if (uin == 0 || (type == 166 && uid.empty())) return;
+    const std::lock_guard lock(historyMutex_);
+    historyRequests_.push_back({uin, uid, type, lastSequence});
+}
+
 void QqLoginApi::shutdown()
 {
     stopRequested_ = true;
@@ -401,7 +409,7 @@ void QqLoginApi::readEvents()
                                    : 0,
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
-        } else if (kind == "message" && fields.size() >= 8) {
+        } else if (kind == "message" && fields.size() >= 9) {
             try {
                 const std::uint64_t chatUin =
                     std::stoull(std::string(fields[1]));
@@ -414,14 +422,34 @@ void QqLoginApi::readEvents()
                 if (onMessage) {
                     onMessage(chatUin, type, fromUin, time,
                               std::string(fields[6]), std::string(fields[7]),
-                              outgoing);
+                              std::string(fields[8]),
+                              outgoing, false);
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "history_message" && fields.size() >= 9) {
+            try {
+                const std::uint64_t chatUin =
+                    std::stoull(std::string(fields[1]));
+                const int type = std::stoi(std::string(fields[2]));
+                const std::uint64_t fromUin =
+                    std::stoull(std::string(fields[3]));
+                const std::int64_t time =
+                    std::stoll(std::string(fields[4]));
+                const bool outgoing = fields[5] == "1";
+                if (onMessage) {
+                    onMessage(chatUin, type, fromUin, time,
+                              std::string(fields[6]), std::string(fields[7]),
+                              std::string(fields[8]),
+                              outgoing, true);
                 }
             } catch (const std::exception &) {
             }
         } else if (kind == "message_failed" && fields.size() >= 3) {
             if (onMessage) {
                 onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
-                          166, 0, 0, "", std::string(fields[2]), true);
+                          166, 0, 0, "", "", std::string(fields[2]),
+                          true, false);
             }
         } else if (kind == "message_send_error" && fields.size() >= 4) {
             if (onMessage) {
@@ -430,7 +458,8 @@ void QqLoginApi::readEvents()
                               std::strtol(std::string(fields[2]).c_str(),
                                           nullptr, 10)),
                           0, 0, "",
-                          "发送失败: " + std::string(fields[3]), true);
+                          "", "发送失败: " + std::string(fields[3]),
+                          true, false);
             }
         } else if (kind == "recent" && fields.size() >= 6) {
             try {
@@ -439,7 +468,12 @@ void QqLoginApi::readEvents()
                 const std::string name(fields[3]);
                 const std::string lastText(fields[4]);
                 const std::int64_t time = std::stoll(std::string(fields[5]));
-                if (onRecent) onRecent(uin, type, name, lastText, time);
+                const std::uint64_t lastSequence =
+                    fields.size() >= 7
+                        ? std::stoull(std::string(fields[6])) : 0;
+                if (onRecent) {
+                    onRecent(uin, type, name, lastText, time, lastSequence);
+                }
             } catch (const std::exception &) {
             }
         } else if (kind == "pinned" && fields.size() >= 5) {
@@ -635,11 +669,59 @@ void QqLoginApi::messageLoop()
                           + "\t" + std::to_string(outgoing.type) + "\t"
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
-                          + "\t1\t\t" + cleanField(outgoing.text));
+                          + "\t1\t\t\t" + cleanField(outgoing.text));
             } catch (const std::exception &error) {
                 emitEvent("message_send_error\t"
                           + std::to_string(outgoing.uin) + "\t"
                           + std::to_string(outgoing.type) + "\t"
+                          + cleanField(error.what()));
+            }
+        }
+
+        HistoryRequest history;
+        bool hasHistory = false;
+        {
+            const std::lock_guard lock(historyMutex_);
+            if (!historyRequests_.empty()) {
+                history = std::move(historyRequests_.front());
+                historyRequests_.pop_front();
+                hasHistory = true;
+            }
+        }
+        if (hasHistory) {
+            try {
+                const auto messages =
+                    history.type == 82
+                        ? session_->fetchGroupMessages(
+                              history.uin, history.lastSequence, 30)
+                        : session_->fetchRecentDirectMessages(
+                              history.uid, session_->state().uin, 30);
+                for (const auto &message : messages) {
+                    if (message.text.empty()) continue;
+                    const std::int64_t messageTime =
+                        message.time > 0
+                            ? message.time
+                            : static_cast<std::int64_t>(std::time(nullptr));
+                    emitEvent(
+                        "history_message\t"
+                        + std::to_string(message.chatUin) + "\t"
+                        + std::to_string(message.type) + "\t"
+                        + std::to_string(message.fromUin) + "\t"
+                        + std::to_string(messageTime) + "\t"
+                        + (message.outgoing ? "1" : "0") + "\t"
+                        + cleanField(message.chatName) + "\t"
+                        + cleanField(message.senderName) + "\t"
+                        + cleanField(message.text));
+                    if (!message.outgoing && message.fromUin != 0) {
+                        requestAvatar(message.fromUin, 166);
+                    }
+                }
+                emitEvent("history_done\t" + std::to_string(history.uin)
+                          + "\t" + std::to_string(history.type) + "\t"
+                          + std::to_string(messages.size()));
+            } catch (const std::exception &error) {
+                emitEvent("history_done\t" + std::to_string(history.uin)
+                          + "\t" + std::to_string(history.type) + "\t0\t"
                           + cleanField(error.what()));
             }
         }
@@ -667,7 +749,11 @@ void QqLoginApi::messageLoop()
                             + std::to_string(messageTime) + "\t"
                             + (message.outgoing ? "1" : "0") + "\t"
                             + cleanField(message.chatName) + "\t"
+                        + cleanField(message.senderName) + "\t"
                             + cleanField(message.text));
+                    if (!message.outgoing && message.fromUin != 0) {
+                        requestAvatar(message.fromUin, 166);
+                    }
                     }
                 } else {
                     int pinnedOrder = 0;
@@ -698,7 +784,8 @@ void QqLoginApi::messageLoop()
                             + std::to_string(chat.type) + "\t"
                             + cleanField(chat.name) + "\t"
                             + cleanField(chat.lastText) + "\t"
-                            + std::to_string(chat.lastActivity));
+                            + std::to_string(chat.lastActivity) + "\t"
+                            + std::to_string(chat.lastSequence));
                         requestAvatar(chat.uin, chat.type);
                     }
                 }
