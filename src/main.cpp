@@ -2233,6 +2233,7 @@ void showMainPage(App &app, const std::string &loginPayload)
 bool initX11(App &app)
 {
     std::setlocale(LC_ALL, "");
+    std::setlocale(LC_NUMERIC, "C");
     XSetLocaleModifiers("");
     app.display = XOpenDisplay(nullptr);
     if (!app.display) {

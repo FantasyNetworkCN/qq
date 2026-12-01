@@ -2,6 +2,7 @@
 
 #include <mpv/client.h>
 
+#include <clocale>
 #include <cstdint>
 
 namespace qq::ui {
@@ -15,6 +16,8 @@ bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
 {
     close();
     if (window == 0 || url.empty()) return false;
+    // libmpv parses media timestamps and filters with the C numeric locale.
+    std::setlocale(LC_NUMERIC, "C");
     player_ = mpv_create();
     if (!player_) return false;
 
@@ -31,6 +34,9 @@ bool VideoPlayer::open(std::uintptr_t window, const std::string &url)
     option("hwdec", "auto-safe");
     option("vo", "gpu,x11");
     option("ytdl", "no");
+    option("audio-file-auto", "no");
+    option("sub-auto", "no");
+    option("cover-art-auto", "no");
     option("audio-client-name", "QQ");
     option("http-header-fields",
            "User-Agent: Mozilla/4.0 (compatible; MSIE 6.0; Windows NT 5.1),"
