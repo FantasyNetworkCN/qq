@@ -587,6 +587,14 @@ void testMessagePushParsing()
                 && group.sequence == 702
                 && group.text == "group text" && !group.outgoing,
             "group message push was parsed incorrectly");
+
+    const auto ownGroup = qq::wtlogin::Session::parseMessagePush(
+        messagePush(messageCommon(selfUin, 0, groupUin, 82,
+                                  "own group text", time, 703)),
+        selfUin);
+    require(ownGroup.chatUin == groupUin && ownGroup.outgoing
+                && ownGroup.text == "own group text",
+            "own group message was not marked outgoing");
 }
 
 void testInfoSyncParsing()

@@ -1929,7 +1929,8 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
     }
 
     result.fromUin = fromUin;
-    result.outgoing = result.type == 166 && fromUin == selfUin;
+    result.outgoing =
+        (result.type == 166 || result.type == 82) && fromUin == selfUin;
     if (result.type == 82 && groupUin != 0) {
         result.chatUin = groupUin;
         result.chatName = groupName;

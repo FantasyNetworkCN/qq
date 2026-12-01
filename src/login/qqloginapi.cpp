@@ -101,6 +101,17 @@ std::string encodeBase64(const Bytes &input)
     return result;
 }
 
+std::string encodeText(const std::string &text)
+{
+    return encodeBase64(Bytes(text.begin(), text.end()));
+}
+
+std::string decodeText(const std::string &text)
+{
+    const Bytes bytes = decodeBase64(text);
+    return std::string(bytes.begin(), bytes.end());
+}
+
 std::string cleanField(std::string text)
 {
     for (char &character : text) {
@@ -422,7 +433,7 @@ void QqLoginApi::readEvents()
                 if (onMessage) {
                     onMessage(chatUin, type, fromUin, time,
                               std::string(fields[6]), std::string(fields[7]),
-                              std::string(fields[8]),
+                              decodeText(std::string(fields[8])),
                               outgoing, false);
                 }
             } catch (const std::exception &) {
@@ -440,7 +451,7 @@ void QqLoginApi::readEvents()
                 if (onMessage) {
                     onMessage(chatUin, type, fromUin, time,
                               std::string(fields[6]), std::string(fields[7]),
-                              std::string(fields[8]),
+                              decodeText(std::string(fields[8])),
                               outgoing, true);
                 }
             } catch (const std::exception &) {
@@ -669,7 +680,7 @@ void QqLoginApi::messageLoop()
                           + "\t" + std::to_string(outgoing.type) + "\t"
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
-                          + "\t1\t\t\t" + cleanField(outgoing.text));
+                          + "\t1\t\t\t" + encodeText(outgoing.text));
             } catch (const std::exception &error) {
                 emitEvent("message_send_error\t"
                           + std::to_string(outgoing.uin) + "\t"
@@ -711,7 +722,7 @@ void QqLoginApi::messageLoop()
                         + (message.outgoing ? "1" : "0") + "\t"
                         + cleanField(message.chatName) + "\t"
                         + cleanField(message.senderName) + "\t"
-                        + cleanField(message.text));
+                        + encodeText(message.text));
                     if (!message.outgoing && message.fromUin != 0) {
                         requestAvatar(message.fromUin, 166);
                     }
@@ -749,8 +760,8 @@ void QqLoginApi::messageLoop()
                             + std::to_string(messageTime) + "\t"
                             + (message.outgoing ? "1" : "0") + "\t"
                             + cleanField(message.chatName) + "\t"
-                        + cleanField(message.senderName) + "\t"
-                            + cleanField(message.text));
+                            + cleanField(message.senderName) + "\t"
+                            + encodeText(message.text));
                     if (!message.outgoing && message.fromUin != 0) {
                         requestAvatar(message.fromUin, 166);
                     }
