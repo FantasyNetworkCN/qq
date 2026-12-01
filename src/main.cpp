@@ -241,6 +241,7 @@ struct App
         std::unique_ptr<MediaImage> image;
         Window videoSurface = None;
         std::unique_ptr<qq::ui::VideoPlayer> videoPlayer;
+        bool volumeDragging = false;
     };
     std::optional<PhotoViewer> photoViewer;
     std::unordered_map<std::uint32_t, std::unique_ptr<AvatarImage>> faces;
@@ -1858,7 +1859,48 @@ qq::ui::ComposerBox photoRetryBox(const App::PhotoViewer &viewer)
 qq::ui::ComposerBox photoVideoBox(const App::PhotoViewer &viewer)
 {
     return {16, 80, std::max(1, viewer.width - 32),
-            std::max(1, viewer.height - 120)};
+            std::max(1, viewer.height - 160)};
+}
+
+qq::ui::ComposerBox videoPlayBox(const App::PhotoViewer &viewer)
+{
+    return {24, viewer.height - 64, 104, 44};
+}
+
+qq::ui::ComposerBox videoVolumeBox(const App::PhotoViewer &viewer)
+{
+    return {194, viewer.height - 64, std::max(32, viewer.width - 266), 44};
+}
+
+bool setVideoVolumeAt(App::PhotoViewer &viewer, int x)
+{
+    const auto box = videoVolumeBox(viewer);
+    const int volume = std::clamp((x - box.x - 8) * 100 / (box.width - 16), 0, 100);
+    return viewer.videoPlayer->setVolume(volume);
+}
+
+void drawVideoControls(App &app)
+{
+    const auto &viewer = *app.photoViewer;
+    const auto &player = *viewer.videoPlayer;
+    const auto play = videoPlayBox(viewer);
+    fillRoundedRect(app, play.x, play.y, play.width, play.height, 22, kPrimary);
+    const std::string label = player.paused() ? "播放" : "暂停";
+    drawText(app, app.bodyFont, app.onPrimaryColor,
+             play.x + (play.width - textWidth(app, app.bodyFont, label)) / 2,
+             play.y + 28, label);
+
+    const auto volume = videoVolumeBox(viewer);
+    drawText(app, app.bodyFont, app.mutedColor, 146, volume.y + 28, "音量");
+    const int railX = volume.x + 8;
+    const int railWidth = volume.width - 16;
+    const int centerY = volume.y + volume.height / 2;
+    const int activeWidth = railWidth * player.volume() / 100;
+    fillRoundedRect(app, railX, centerY - 2, railWidth, 4, 2, kSurfaceContainerHighest);
+    fillRoundedRect(app, railX, centerY - 2, activeWidth, 4, 2, kPrimary);
+    fillCircle(app, railX + activeWidth, centerY, 8, kPrimary);
+    drawText(app, app.bodyFont, app.mutedColor, viewer.width - 60, volume.y + 28,
+             std::to_string(player.volume()) + "%");
 }
 
 void closePhotoViewer(App &app, bool destroyWindow = true)
@@ -1955,11 +1997,15 @@ void drawPhotoViewer(App &app)
         drawText(app, app.bodyFont, app.mutedColor,
                  centerX - textWidth(app, app.bodyFont, label) / 2, centerY + 46, label);
     }
-    const std::string hint = "Esc 关闭";
-    fillRoundedRect(app, centerX - 48, viewer.height - 34, 96, 24, 12,
-                    kSurfaceContainer);
-    drawText(app, app.bodyFont, app.mutedColor, centerX - 25,
-             viewer.height - 17, hint);
+    if (video && viewer.videoPlayer) {
+        drawVideoControls(app);
+    } else if (!video) {
+        const std::string hint = "Esc 关闭";
+        fillRoundedRect(app, centerX - 48, viewer.height - 34, 96, 24, 12,
+                        kSurfaceContainer);
+        drawText(app, app.bodyFont, app.mutedColor, centerX - 25,
+                 viewer.height - 17, hint);
+    }
     XCopyArea(app.display, app.canvas, viewer.window, app.gc, 0, 0, viewer.width, viewer.height, 0, 0);
     app.canvas = savedCanvas;
     XftDrawChange(app.textDraw, app.canvas);
@@ -2023,7 +2069,8 @@ void openPhotoViewer(App &app, const App::PhotoCard &photo)
     hints.min_height = 300;
     XSetWMNormalHints(app.display, window, &hints);
     XSetWMProtocols(app.display, window, &app.wmDeleteWindow, 1);
-    XSelectInput(app.display, window, ExposureMask | StructureNotifyMask | KeyPressMask | ButtonPressMask);
+    XSelectInput(app.display, window, ExposureMask | StructureNotifyMask | KeyPressMask
+                 | ButtonPressMask | ButtonReleaseMask | Button1MotionMask);
     App::PhotoViewer viewer;
     viewer.window = window;
     viewer.width = width;
@@ -2046,6 +2093,9 @@ void openPhotoViewer(App &app, const App::PhotoCard &photo)
                      StructureNotifyMask | KeyPressMask | ButtonPressMask);
         viewer.videoPlayer = std::make_unique<qq::ui::VideoPlayer>();
         XMapRaised(app.display, viewer.videoSurface);
+        // libmpv opens its own X connection. Publish the parent window before
+        // its renderer tries to create an embedded child on that connection.
+        XSync(app.display, False);
         const bool opened = viewer.videoPlayer->open(
             viewer.videoSurface, viewer.playbackUrl);
         if (!opened) {
@@ -2053,9 +2103,6 @@ void openPhotoViewer(App &app, const App::PhotoCard &photo)
             XDestroyWindow(app.display, viewer.videoSurface);
             viewer.videoSurface = None;
             viewer.state = App::PhotoViewer::State::Failed;
-        } else {
-            XSetInputFocus(app.display, viewer.videoSurface, RevertToParent,
-                           CurrentTime);
         }
     } else {
         loadPhoto(app);
@@ -2079,7 +2126,14 @@ bool handlePhotoWindowEvent(App &app, const XEvent &event)
         return true;
     }
     if (event.xany.window != viewer.window) return false;
-    if (event.type == Expose && event.xexpose.count == 0) {
+    if (event.type == MotionNotify && viewer.volumeDragging) {
+        if (setVideoVolumeAt(viewer, event.xmotion.x)) drawPhotoViewer(app);
+    } else if (event.type == ButtonRelease && event.xbutton.button == Button1) {
+        if (viewer.volumeDragging) {
+            viewer.volumeDragging = false;
+            if (setVideoVolumeAt(viewer, event.xbutton.x)) drawPhotoViewer(app);
+        }
+    } else if (event.type == Expose && event.xexpose.count == 0) {
         drawPhotoViewer(app);
     } else if (event.type == ConfigureNotify
                && (viewer.width != event.xconfigure.width || viewer.height != event.xconfigure.height)) {
@@ -2094,6 +2148,7 @@ bool handlePhotoWindowEvent(App &app, const XEvent &event)
         if (key == XK_Escape) {
             closePhotoViewer(app);
         } else if ((key == XK_Return || key == XK_KP_Enter)
+                   && viewer.kind != MediaKind::Video
                    && viewer.state == App::PhotoViewer::State::Failed) {
             loadPhoto(app);
             drawPhotoViewer(app);
@@ -2102,7 +2157,13 @@ bool handlePhotoWindowEvent(App &app, const XEvent &event)
         const auto &mouse = event.xbutton;
         if (photoCloseBox(viewer).contains(mouse.x, mouse.y)) {
             closePhotoViewer(app);
+        } else if (viewer.videoPlayer && videoPlayBox(viewer).contains(mouse.x, mouse.y)) {
+            if (viewer.videoPlayer->togglePause()) drawPhotoViewer(app);
+        } else if (viewer.videoPlayer && videoVolumeBox(viewer).contains(mouse.x, mouse.y)) {
+            viewer.volumeDragging = true;
+            if (setVideoVolumeAt(viewer, mouse.x)) drawPhotoViewer(app);
         } else if (viewer.state == App::PhotoViewer::State::Failed
+                   && viewer.kind != MediaKind::Video
                    && photoRetryBox(viewer).contains(mouse.x, mouse.y)) {
             loadPhoto(app);
             drawPhotoViewer(app);
@@ -2669,10 +2730,13 @@ int main()
     const int assetFd = app.assetLoader.eventFd();
     bool running = true;
     while (running) {
+        const int videoFd = app.photoViewer && app.photoViewer->videoPlayer
+            ? app.photoViewer->videoPlayer->eventFd() : -1;
         pollfd fds[] = {
             {x11Fd, POLLIN, 0},
             {eventFd, POLLIN, 0},
             {assetFd, POLLIN, 0},
+            {videoFd, POLLIN, 0},
         };
         int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
         if (app.page == Page::Main && app.nextAvatarRetry != Clock::time_point::max()) {
@@ -2689,10 +2753,23 @@ int main()
             timeout = timeout < 0 ? animationDelay
                                   : std::min(timeout, animationDelay);
         }
-        const int ready = ::poll(fds, 3, timeout);
+        const int ready = ::poll(fds, std::size(fds), timeout);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (videoFd >= 0 && (fds[3].revents & POLLIN)) {
+            auto &viewer = *app.photoViewer;
+            if (viewer.videoPlayer->readEvents()) {
+                if (viewer.videoPlayer->failed()) {
+                    viewer.volumeDragging = false;
+                    viewer.videoPlayer.reset();
+                    XDestroyWindow(app.display, viewer.videoSurface);
+                    viewer.videoSurface = None;
+                    viewer.state = App::PhotoViewer::State::Failed;
+                }
+                drawPhotoViewer(app);
+            }
         }
         if (ready == 0 && app.composer.scrollDrag()) render(app);
         if (ready == 0 && app.photoViewer
