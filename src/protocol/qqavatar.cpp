@@ -601,6 +601,20 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
                     return response;
                 }
             }
+            if (response.size() >= 10
+                && ((std::memcmp(response.data(), "GIF87a", 6) == 0)
+                    || (std::memcmp(response.data(), "GIF89a", 6) == 0))) {
+                const std::uint32_t width =
+                    response[6] | (response[7] << 8);
+                const std::uint32_t height =
+                    response[8] | (response[9] << 8);
+                if (width > 0 && height > 0
+                    && static_cast<std::uint64_t>(width) * height
+                        <= 16ULL * 1024 * 1024) {
+                    writeMediaCache(cacheKey, response);
+                    return response;
+                }
+            }
         } catch (const std::exception &) {
         }
         return {};

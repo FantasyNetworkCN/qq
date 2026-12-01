@@ -658,6 +658,19 @@ void testMixedRichText()
                 {prefix.size(), 0}, {prefix.size() + faceSize, 297},
                 {prefix.size() + 2 * faceSize, 178}},
             "classic and NT face IDs must remain attached to their text positions");
+
+    qq::BinaryWriter marketRich;
+    qq::BinaryWriter market;
+    writeProtoString(market, 1, "开心");
+    writeProtoString(market, 4, std::string("\x12\x34", 2));
+    addRichElement(marketRich, 6, market.data());
+    const auto marketFace = qq::wtlogin::Session::parseMessagePush(
+        messagePush(richGroupMessage(100, 200, 43, marketRich.data())), 0);
+    require(marketFace.mediaKind == qq::MediaKind::Sticker
+                && marketFace.mediaOnly && marketFace.text == "开心"
+                && marketFace.mediaUrl ==
+                    "https://gxh.vip.qq.com/club/item/parcel/item/12/1234/raw300.gif",
+            "animated market face URL was not parsed");
 }
 
 void testReplyQuote()

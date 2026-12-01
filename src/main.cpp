@@ -2,6 +2,7 @@
 #include "qqavatar.h"
 #include "qqsign.h"
 #include "ui/chat_history.h"
+#include "ui/gif_image.h"
 #include "ui/image_loader.h"
 #include "ui/photo_viewer.h"
 #include "ui/x11composer.h"
@@ -98,6 +99,10 @@ struct MediaImage : AvatarImage
 {
     int width = 0;
     int height = 0;
+    std::vector<qq::ui::GifFrame> frames;
+    std::size_t frameIndex = 0;
+    std::chrono::steady_clock::time_point frameStarted =
+        std::chrono::steady_clock::now();
 };
 
 template <typename Image, std::size_t Limit>
@@ -203,6 +208,7 @@ struct App
     ImageCache<AvatarImage, 128> userAvatars;
     ImageCache<AvatarImage, 128> groupAvatars;
     ImageCache<MediaImage, 96> thumbnails;
+    std::vector<std::uint64_t> animatedMedia;
     struct PhotoCard
     {
         qq::ui::ComposerBox bounds;
@@ -623,25 +629,60 @@ void drawCenteredText(App &app, XftFont *font, XftColor &color, int y, const std
     drawText(app, font, color, (app.windowWidth - extents.xOff) / 2, y, text);
 }
 
+void fillRoundedRectRadii(App &app, int x, int y, int width, int height,
+                          int topLeft, int topRight, int bottomRight,
+                          int bottomLeft, unsigned long color)
+{
+    if (width <= 0 || height <= 0) return;
+    const int half = std::min(width, height) / 2;
+    const int tl = std::clamp(topLeft, 0, half);
+    const int tr = std::clamp(topRight, 0, half);
+    const int br = std::clamp(bottomRight, 0, half);
+    const int bl = std::clamp(bottomLeft, 0, half);
+
+    // Fill each half using its own corner widths. Each side strip starts
+    // or ends at the tangent of its arc, not at the opposite corner's.
+    const int mid = height / 2;
+    const int right = x + width;
+    XRectangle rects[6];
+    int count = 0;
+    const auto addRect = [&](int rx, int ry, int w, int h) {
+        if (w > 0 && h > 0) {
+            rects[count++] = {static_cast<short>(rx), static_cast<short>(ry),
+                              static_cast<unsigned short>(w), static_cast<unsigned short>(h)};
+        }
+    };
+    addRect(x + tl, y, width - tl - tr, mid);
+    addRect(x, y + tl, tl, mid - tl);
+    addRect(right - tr, y + tr, tr, mid - tr);
+    addRect(x + bl, y + mid, width - bl - br, height - mid);
+    addRect(x, y + mid, bl, height - mid - bl);
+    addRect(right - br, y + mid, br, height - mid - br);
+    XSetForeground(app.display, app.gc, color);
+    if (count > 0) XFillRectangles(app.display, app.canvas, app.gc, rects, count);
+    if (tl > 0) {
+        XFillArc(app.display, app.canvas, app.gc, x, y,
+                 tl * 2, tl * 2, 90 * 64, 90 * 64);
+    }
+    if (tr > 0) {
+        XFillArc(app.display, app.canvas, app.gc, right - tr * 2, y,
+                 tr * 2, tr * 2, 0, 90 * 64);
+    }
+    if (br > 0) {
+        XFillArc(app.display, app.canvas, app.gc,
+                 right - br * 2, y + height - br * 2,
+                 br * 2, br * 2, 270 * 64, 90 * 64);
+    }
+    if (bl > 0) {
+        XFillArc(app.display, app.canvas, app.gc, x, y + height - bl * 2,
+                 bl * 2, bl * 2, 180 * 64, 90 * 64);
+    }
+}
+
 void fillRoundedRect(App &app, int x, int y, int width, int height,
                      int radius, unsigned long color)
 {
-    if (width <= 0 || height <= 0) return;
-    radius = std::clamp(radius, 0, std::min(width, height) / 2);
-    XSetForeground(app.display, app.gc, color);
-    XFillRectangle(app.display, app.canvas, app.gc,
-                   x + radius, y, width - radius * 2, height);
-    XFillRectangle(app.display, app.canvas, app.gc,
-                   x, y + radius, width, height - radius * 2);
-    XFillArc(app.display, app.canvas, app.gc, x, y,
-             radius * 2, radius * 2, 90 * 64, 90 * 64);
-    XFillArc(app.display, app.canvas, app.gc, x + width - radius * 2, y,
-             radius * 2, radius * 2, 0, 90 * 64);
-    XFillArc(app.display, app.canvas, app.gc, x, y + height - radius * 2,
-             radius * 2, radius * 2, 180 * 64, 90 * 64);
-    XFillArc(app.display, app.canvas, app.gc,
-             x + width - radius * 2, y + height - radius * 2,
-             radius * 2, radius * 2, 270 * 64, 90 * 64);
+    fillRoundedRectRadii(app, x, y, width, height, radius, radius, radius, radius, color);
 }
 
 void fillCircle(App &app, int centerX, int centerY, int radius,
@@ -651,39 +692,6 @@ void fillCircle(App &app, int centerX, int centerY, int radius,
     XFillArc(app.display, app.canvas, app.gc,
              centerX - radius, centerY - radius,
              radius * 2, radius * 2, 0, 360 * 64);
-}
-
-void fillRoundedRectRadii(App &app, int x, int y, int width, int height,
-                          int topLeft, int topRight, int bottomRight,
-                          int bottomLeft, unsigned long color)
-{
-    const int half = std::min(width, height) / 2;
-    const int tl = std::clamp(topLeft, 0, half);
-    const int tr = std::clamp(topRight, 0, half);
-    const int br = std::clamp(bottomRight, 0, half);
-    const int bl = std::clamp(bottomLeft, 0, half);
-    XSetForeground(app.display, app.gc, color);
-    XFillRectangle(app.display, app.canvas, app.gc,
-                   x + tl, y, width - tl - tr, height);
-    XFillRectangle(app.display, app.canvas, app.gc,
-                   x, y + tl, width, height - tl - bl);
-    if (tl > 0) {
-        XFillArc(app.display, app.canvas, app.gc, x, y,
-                 tl * 2, tl * 2, 90 * 64, 90 * 64);
-    }
-    if (tr > 0) {
-        XFillArc(app.display, app.canvas, app.gc, x + width - tr * 2, y,
-                 tr * 2, tr * 2, 0, 90 * 64);
-    }
-    if (br > 0) {
-        XFillArc(app.display, app.canvas, app.gc,
-                 x + width - br * 2, y + height - br * 2,
-                 br * 2, br * 2, 270 * 64, 90 * 64);
-    }
-    if (bl > 0) {
-        XFillArc(app.display, app.canvas, app.gc, x, y + height - bl * 2,
-                 bl * 2, bl * 2, 180 * 64, 90 * 64);
-    }
 }
 
 void strokeRoundedRect(App &app, int x, int y, int width, int height,
@@ -800,17 +808,17 @@ void drawSendIcon(App &app, int centerX, int centerY, unsigned long color)
 
 void drawPinIcon(App &app, int centerX, int centerY, unsigned long color)
 {
+    XPoint pin[] = {
+        {-4, -8}, {4, -8}, {4, -6}, {3, -6}, {3, -1}, {6, 2}, {6, 4},
+        {1, 4}, {1, 7}, {0, 8}, {-1, 7}, {-1, 4},
+        {-6, 4}, {-6, 2}, {-3, -1}, {-3, -6}, {-4, -6},
+    };
+    for (auto &point : pin) {
+        point.x += centerX;
+        point.y += centerY;
+    }
     XSetForeground(app.display, app.gc, color);
-    XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
-    XDrawLine(app.display, app.canvas, app.gc,
-              centerX - 4, centerY + 5, centerX + 4, centerY - 5);
-    XDrawLine(app.display, app.canvas, app.gc,
-              centerX - 5, centerY - 1, centerX, centerY - 6);
-    XDrawLine(app.display, app.canvas, app.gc,
-              centerX + 1, centerY - 6, centerX + 6, centerY - 1);
-    XDrawLine(app.display, app.canvas, app.gc,
-              centerX - 2, centerY + 7, centerX - 5, centerY + 10);
-    XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
+    XFillPolygon(app.display, app.canvas, app.gc, pin, std::size(pin), Nonconvex, CoordModeOrigin);
 }
 
 void drawQqMark(App &app, int centerX, int centerY, unsigned long color)
@@ -966,11 +974,46 @@ void drawFace(App &app, const AvatarImage &face, int x, int y, unsigned long bac
     XPutImage(app.display, app.canvas, app.gc, &image, 0, 0, x, y, kFaceSide, kFaceSide);
 }
 
+std::uint32_t blendMediaPixel(std::uint32_t pixel)
+{
+    const std::uint32_t alpha = pixel >> 24;
+    if (alpha == 255) return pixel & 0xffffffU;
+    const std::uint32_t rest = 255 - alpha;
+    std::uint32_t result = 0;
+    for (const unsigned shift : {0, 8, 16}) {
+        const auto foreground = (pixel >> shift) & 255;
+        const auto background = (kPhotoBackdrop >> shift) & 255;
+        result |= ((foreground * alpha + background * rest + 127) / 255) << shift;
+    }
+    return result;
+}
+
 std::unique_ptr<MediaImage> makeMediaImage(
     App &app, const std::vector<std::uint8_t> &encoded,
     int maximumWidth = 300, int maximumHeight = 190)
 {
     if (encoded.empty()) return nullptr;
+    if (qq::ui::isGif(encoded)) {
+        auto decoded = qq::ui::decodeGif(encoded, maximumWidth, maximumHeight);
+        if (!decoded || decoded->frames.empty()) return nullptr;
+        auto result = std::make_unique<MediaImage>();
+        result->width = decoded->width;
+        result->height = decoded->height;
+        result->frames = std::move(decoded->frames);
+        for (auto &frame : result->frames) {
+            for (auto &pixel : frame.pixels) pixel = blendMediaPixel(pixel);
+        }
+        result->pixels = result->frames.front().pixels;
+        result->image = XCreateImage(
+            app.display, app.visual, DefaultDepth(app.display, 0), ZPixmap, 0,
+            reinterpret_cast<char *>(result->pixels.data()),
+            result->width, result->height, 32, 0);
+        if (!result->image) return nullptr;
+        result->image->red_mask = 0xff0000;
+        result->image->green_mask = 0xff00;
+        result->image->blue_mask = 0xff;
+        return result;
+    }
     png_image image{};
     image.version = PNG_IMAGE_VERSION;
     if (!png_image_begin_read_from_memory(&image, encoded.data(), encoded.size())) {
@@ -1023,6 +1066,36 @@ std::unique_ptr<MediaImage> makeMediaImage(
     result->image->blue_mask = 0xff;
     png_image_free(&image);
     return result;
+}
+
+bool advanceMediaFrame(MediaImage &image, Clock::time_point now)
+{
+    if (image.frames.size() <= 1 || !image.image) return false;
+    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - image.frameStarted);
+    bool advanced = false;
+    for (std::size_t steps = 0; steps < image.frames.size(); ++steps) {
+        const int delay = std::max(20, image.frames[image.frameIndex].delayMs);
+        if (elapsed.count() < delay) break;
+        elapsed -= std::chrono::milliseconds(delay);
+        image.frameIndex = (image.frameIndex + 1) % image.frames.size();
+        advanced = true;
+    }
+    if (!advanced) return false;
+    image.pixels = image.frames[image.frameIndex].pixels;
+    image.image->data = reinterpret_cast<char *>(image.pixels.data());
+    image.frameStarted = now;
+    return true;
+}
+
+int mediaFrameDelay(const MediaImage *image, Clock::time_point now)
+{
+    if (!image || image->frames.size() <= 1) return -1;
+    const int delay = std::max(20, image->frames[image->frameIndex].delayMs);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        now - image->frameStarted);
+    return static_cast<int>(std::clamp<std::int64_t>(
+        delay - elapsed.count(), 0, delay));
 }
 
 void drawFittedPhoto(App &app, const MediaImage &image, const qq::ui::ComposerBox &box)
@@ -1204,6 +1277,7 @@ void renderMain(App &app)
 {
     ensureMainBuffer(app);
     app.photoCards.clear();
+    app.animatedMedia.clear();
     app.nextAvatarRetry = Clock::time_point::max();
     const int width = app.windowWidth;
     const int height = app.windowHeight;
@@ -1266,11 +1340,13 @@ void renderMain(App &app)
             }
             int previewWidth = kSidebarWidth - 88 - 24;
             if (chat.pinned) {
-                const int pinX = kSidebarWidth - 58;
-                drawPinIcon(app, pinX, y + 59, kPrimary);
+                const std::string pinLabel = "置顶";
+                const int labelX = kSidebarWidth - 22 - textWidth(app, app.bodyFont, pinLabel);
+                const int pinX = labelX - 11;
+                drawPinIcon(app, pinX, y + 57, kPrimary);
                 drawText(app, app.bodyFont, app.mutedColor,
-                         pinX + 10, y + 64, "置顶");
-                previewWidth -= 66;
+                         labelX, y + 63, pinLabel);
+                previewWidth = pinX - 6 - 12 - 88;
             }
             const std::string preview = chat.preview.empty()
                 ? (chat.type == 82 ? "暂无群消息" : "暂无消息")
@@ -1446,6 +1522,7 @@ void renderMain(App &app)
                 }
             }
             int y = 112;
+            const auto animationNow = Clock::now();
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
                 if (message.mediaId != 0 && !app.thumbnails.images.contains(message.mediaId)) {
@@ -1510,6 +1587,10 @@ void renderMain(App &app)
                     const int centerX = x + kPhotoCardSide / 2;
                     const int centerY = photoY + kPhotoCardSide / 2;
                     if (bubble.media) {
+                        advanceMediaFrame(*bubble.media, animationNow);
+                        if (bubble.media->frames.size() > 1) {
+                            app.animatedMedia.push_back(message.mediaId);
+                        }
                         drawFittedPhoto(app, *bubble.media,
                             {card.x + 3, card.y + 3, card.width - 6, card.height - 6});
                     } else {
@@ -1537,6 +1618,10 @@ void renderMain(App &app)
                             message.mediaId, message.mediaUrl});
                     }
                 } else if (bubble.media && bubble.media->image) {
+                    advanceMediaFrame(*bubble.media, animationNow);
+                    if (bubble.media->frames.size() > 1) {
+                        app.animatedMedia.push_back(message.mediaId);
+                    }
                     XPutImage(app.display, app.canvas, app.gc,
                               bubble.media->image, 0, 0,
                               bubbleX + 10, contentY + 10,
@@ -1661,8 +1746,9 @@ void drawPhotoViewer(App &app)
     XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
     const int centerX = viewer.width / 2;
     const int centerY = viewer.height / 2;
-    const auto *image = viewer.image ? viewer.image.get() : app.thumbnails.get(viewer.id);
+    auto *image = viewer.image ? viewer.image.get() : app.thumbnails.get(viewer.id);
     if (image && viewer.state != App::PhotoViewer::State::Loading) {
+        advanceMediaFrame(*image, Clock::now());
         fillRoundedRect(app, 16, 80, viewer.width - 32, viewer.height - 120,
                         20, kSurfaceContainerLowest);
         drawFittedPhoto(app, *image, {24, 88, viewer.width - 48, viewer.height - 136});
@@ -1828,6 +1914,23 @@ bool handlePhotoClick(App &app, const XButtonEvent &mouse)
     }
     app.photoClick = {};
     return false;
+}
+
+int nextMediaAnimationDelay(App &app)
+{
+    const auto now = Clock::now();
+    int delay = -1;
+    const auto consider = [&](const MediaImage *image) {
+        const int remaining = mediaFrameDelay(image, now);
+        if (remaining >= 0 && (delay < 0 || remaining < delay)) delay = remaining;
+    };
+    for (const auto id : app.animatedMedia) consider(app.thumbnails.get(id));
+    if (app.photoViewer) {
+        auto &viewer = *app.photoViewer;
+        consider(viewer.image ? viewer.image.get()
+                              : app.thumbnails.get(viewer.id));
+    }
+    return delay;
 }
 
 void render(App &app)
@@ -2332,6 +2435,11 @@ int main()
         if (app.photoViewer && app.photoViewer->state == App::PhotoViewer::State::Loading) {
             timeout = timeout < 0 ? 55 : std::min(timeout, 55);
         }
+        const int animationDelay = nextMediaAnimationDelay(app);
+        if (animationDelay >= 0) {
+            timeout = timeout < 0 ? animationDelay
+                                  : std::min(timeout, animationDelay);
+        }
         const int ready = ::poll(fds, 3, timeout);
         if (ready < 0) {
             if (errno == EINTR) continue;
@@ -2340,6 +2448,11 @@ int main()
         if (ready == 0 && app.composer.scrollDrag()) render(app);
         if (ready == 0 && app.photoViewer
             && app.photoViewer->state == App::PhotoViewer::State::Loading) drawPhotoViewer(app);
+        if (ready == 0 && app.page == Page::Main
+            && nextMediaAnimationDelay(app) == 0) render(app);
+        if (ready == 0 && app.photoViewer
+            && app.photoViewer->state == App::PhotoViewer::State::Ready
+            && nextMediaAnimationDelay(app) == 0) drawPhotoViewer(app);
         if (app.page == Page::Main && Clock::now() >= app.nextAvatarRetry) app.mainDirty = true;
         if (eventFd >= 0 && (fds[1].revents & POLLIN)) app.api.readEvents();
         if (app.mainDirty && app.page == Page::Main) {

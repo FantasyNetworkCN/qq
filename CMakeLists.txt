@@ -18,6 +18,7 @@ if(NOT QRENCODE_LIBRARY)
     find_file(QRENCODE_LIBRARY NAMES libqrencode.so.4 REQUIRED
             PATHS /usr/lib/x86_64-linux-gnu /usr/lib)
 endif()
+find_library(GIF_LIBRARY NAMES gif libgif.so.7 REQUIRED)
 
 set(QQ_SIGNING_APP_DIR "" CACHE PATH "QQ 3.2.36-55123 resources/app directory")
 set(qq_signing_vendor_dir "${CMAKE_CURRENT_SOURCE_DIR}/vendor/qq-signing")
@@ -71,6 +72,10 @@ add_library(qq_image_loader STATIC src/ui/image_loader.cpp)
 target_include_directories(qq_image_loader PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qq_image_loader PUBLIC Threads::Threads)
 
+add_library(qq_gif STATIC src/ui/gif_image.cpp)
+target_include_directories(qq_gif PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qq_gif PUBLIC ${GIF_LIBRARY})
+
 add_executable(qq
         src/main.cpp
         src/ui/x11composer.cpp
@@ -103,6 +108,7 @@ target_link_directories(qq PRIVATE ${X11_LIBRARY_DIRS})
 target_link_libraries(qq PRIVATE
         qq_composer
         qq_image_loader
+        qq_gif
         ${X11_LIBRARIES}
         OpenSSL::Crypto
         OpenSSL::SSL
@@ -123,6 +129,10 @@ if(BUILD_TESTING)
     add_executable(qq_image_loader_tests tests/test_image_loader.cpp)
     target_link_libraries(qq_image_loader_tests PRIVATE qq_image_loader)
     add_test(NAME qq_image_loader_tests COMMAND qq_image_loader_tests)
+
+    add_executable(qq_gif_image_tests tests/test_gif_image.cpp)
+    target_link_libraries(qq_gif_image_tests PRIVATE qq_gif)
+    add_test(NAME qq_gif_image_tests COMMAND qq_gif_image_tests)
 
     add_executable(qq_chat_history_tests tests/test_chat_history.cpp)
     target_include_directories(qq_chat_history_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)

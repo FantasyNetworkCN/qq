@@ -874,8 +874,27 @@ void parseRichText(const Bytes &richText, IncomingMessage &message, bool allowRe
                     break;
                 }
                 case 6: {
-                    auto summary = readProtoStringAt(element.data, std::array{1});
-                    remember(summary.empty() ? "[动画表情]" : std::move(summary), MediaKind::Sticker);
+                    std::string summary;
+                    Bytes faceId;
+                    for (const auto &entry : parseProtoFields(element.data)) {
+                        if (entry.number == 1 && entry.wire == 2) {
+                            summary.assign(entry.data.begin(), entry.data.end());
+                        } else if (entry.number == 4 && entry.wire == 2) {
+                            faceId = entry.data;
+                        }
+                    }
+                    remember(summary.empty() ? "[动画表情]" : summary,
+                             MediaKind::Sticker);
+                    if (faceId.size() >= 2) {
+                        const auto encoded = hexLower(faceId);
+                        const std::string emojiId(encoded.begin(), encoded.end());
+                        setMedia(
+                            MediaKind::Sticker,
+                            "https://gxh.vip.qq.com/club/item/parcel/item/"
+                                + emojiId.substr(0, 2) + "/" + emojiId
+                                + "/raw300.gif",
+                            true);
+                    }
                     break;
                 }
                 case 12: remember("[卡片消息]"); break;
