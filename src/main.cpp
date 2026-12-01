@@ -2453,6 +2453,21 @@ void renderMain(App &app)
             const auto animationNow = Clock::now();
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
+                if (message.recalled) {
+                    const std::string text = message.text.empty()
+                        ? "消息已撤回" : message.text;
+                    const int pillWidth =
+                        textWidth(app, app.bodyFont, text) + 28;
+                    const int pillX =
+                        kSidebarWidth + (width - kSidebarWidth - pillWidth) / 2;
+                    const int pillY = y + std::max(0, (bubble.height - 30) / 2);
+                    fillRoundedRect(app, pillX, pillY, pillWidth, 30, 15,
+                                    kSurfaceContainer);
+                    drawText(app, app.bodyFont, app.mutedColor,
+                             pillX + 14, pillY + 20, text);
+                    y += bubble.height + 10;
+                    continue;
+                }
                 if (message.mediaId != 0
                     && (!message.mediaUrl.empty()
                         || (message.mediaKind == MediaKind::Video
@@ -2861,7 +2876,7 @@ void renderMain(App &app)
                         message.mediaId, message.forwardResId,
                         selected->uin, selected->type, message.text});
                 }
-                if (message.uiId != 0) {
+                if (message.uiId != 0 && !message.recalled) {
                     app.messageHits.push_back({
                         {bubbleX, bubbleY, bubble.width, bodyHeight},
                         message.uiId});
