@@ -1,5 +1,7 @@
 #pragma once
 
+#include "qqhistory.h"
+
 #include <cstdint>
 #include <atomic>
 #include <chrono>
@@ -43,9 +45,9 @@ public:
     using MessageCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, std::int64_t,
         const std::string &, const std::string &, const std::string &,
-        bool, bool, int, const std::string &)>;
+        bool, bool, int, const std::string &, std::uint64_t)>;
     using HistoryDoneCallback =
-        std::function<void(std::uint64_t, int, const std::string &)>;
+        std::function<void(std::uint64_t, int, qq::HistoryCursor, const std::string &)>;
     using RecentCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &,
         std::int64_t, std::uint64_t)>;
@@ -61,7 +63,7 @@ public:
     void sendMessage(std::uint64_t uin, const std::string &uid,
                      const std::string &text, int type = 166);
     void loadHistory(std::uint64_t uin, const std::string &uid, int type,
-                     std::uint64_t lastSequence = 0);
+                     qq::HistoryCursor cursor);
     void shutdown();
     void readEvents();
     int eventFd() const;
@@ -113,7 +115,7 @@ private:
         std::uint64_t uin = 0;
         std::string uid;
         int type = 166;
-        std::uint64_t lastSequence = 0;
+        qq::HistoryCursor cursor;
         std::chrono::steady_clock::time_point queuedAt;
     };
     std::mutex historyMutex_;

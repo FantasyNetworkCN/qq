@@ -22,6 +22,8 @@ void testBlockedFetch()
     const ImageLoader::Key user{Kind::UserAvatar, 1};
     const ImageLoader::Key group{Kind::GroupAvatar, 1};
     const ImageLoader::Key media{Kind::Thumbnail, 2};
+    const ImageLoader::Key sidebar{Kind::UserAvatar, 3};
+    const ImageLoader::Key sender{Kind::UserAvatar, 4};
     std::promise<void> started;
     std::promise<void> release;
     auto startedSignal = started.get_future();
@@ -36,6 +38,7 @@ void testBlockedFetch()
         }
         if (key == media && url == "https://example.test/preview") return {2, 0, 2};
         if (key == group) return {3};
+        if (key == sidebar || key == sender) return {4};
         throw std::runtime_error("mock network error");
     });
     require(loader.start(), "cannot start image loader");
@@ -44,27 +47,36 @@ void testBlockedFetch()
             "mock slow asset did not begin");
     // A blocked fetch must not prevent the UI from enqueuing other work.
     loader.request(user);
+    // Same numeric user/group keys stay distinct and a visible sender is
+    // promoted out of the sidebar queue instead of being requested twice.
     loader.request(group);
+    loader.request(sidebar);
+    loader.request(sender);
+    loader.request(sender, {}, ImageLoader::Priority::VisibleSender);
     loader.request(media, "https://example.test/preview");
     loader.request(media, "https://example.test/preview");
     pollfd event{loader.eventFd(), POLLIN, 0};
-    const auto readyWhileBlocked = ::poll(&event, 1, 0);
+    const auto readyWhileBlocked = ::poll(&event, 1, 2000);
+    const auto thumbnail = loader.takeResults();
     release.set_value();
-    require(readyWhileBlocked == 0, "asset completed before the CDN released it");
+    require(readyWhileBlocked == 1 && thumbnail.size() == 1
+                && thumbnail.front().key == media
+                && thumbnail.front().bytes == ImageLoader::Bytes{2, 0, 2},
+            "a blocked avatar stalled or corrupted the thumbnail result");
 
     std::vector<ImageLoader::Result> received;
-    while (received.size() < 3) {
+    while (received.size() < 4) {
         require(::poll(&event, 1, 2000) == 1 && (event.revents & POLLIN),
                 "background image result did not wake the UI");
         for (auto &result : loader.takeResults()) received.push_back(std::move(result));
     }
-    require(received.size() == 3 && calls == 3, "duplicate assets were downloaded");
+    require(received.size() == 4 && calls == 5, "duplicate assets were downloaded");
     require(received[0].key == user && received[0].bytes == ImageLoader::Bytes{1},
             "user avatar result was lost");
-    require(received[1].key == media && received[1].bytes == ImageLoader::Bytes{2, 0, 2},
-            "visible thumbnail did not get priority or its bytes were changed");
+    require(received[1].key == sender, "visible group sender did not get priority");
     require(received[2].key == group && received[2].bytes == ImageLoader::Bytes{3},
             "user and group avatar keys were conflated");
+    require(received[3].key == sidebar, "normal avatar was lost after promotion");
 
     const ImageLoader::Key failed{Kind::Thumbnail, 4};
     loader.request(failed, "https://example.test/fail");
@@ -79,12 +91,41 @@ void testBlockedFetch()
         break;
     }
 }
+
+void testBlockedThumbnail()
+{
+    std::promise<void> started;
+    std::promise<void> release;
+    auto startedSignal = started.get_future();
+    auto releaseSignal = release.get_future();
+    const ImageLoader::Key media{Kind::Thumbnail, 1};
+    const ImageLoader::Key sender{Kind::UserAvatar, 2};
+    ImageLoader loader([&](auto key, const auto &) -> ImageLoader::Bytes {
+        if (key == media) {
+            started.set_value();
+            releaseSignal.wait_for(3s);
+        }
+        return {1};
+    });
+    require(loader.start(), "cannot start image loader");
+    loader.request(media);
+    require(startedSignal.wait_for(2s) == std::future_status::ready,
+            "mock slow thumbnail did not begin");
+    loader.request(sender, {}, ImageLoader::Priority::VisibleSender);
+    pollfd event{loader.eventFd(), POLLIN, 0};
+    const auto readiness = ::poll(&event, 1, 2000);
+    const auto results = loader.takeResults();
+    release.set_value();
+    require(readiness == 1 && results.size() == 1 && results.front().key == sender,
+            "group sender avatar was blocked behind a thumbnail");
+}
 } // namespace
 
 int main()
 {
     try {
         testBlockedFetch();
+        testBlockedThumbnail();
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "image loader tests failed: " << error.what() << '\n';

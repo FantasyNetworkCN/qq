@@ -12,6 +12,7 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -1746,36 +1747,44 @@ std::uint64_t Session::sendGroupTextMessage(std::uint64_t groupUin,
     return sequence;
 }
 
-std::vector<IncomingMessage> Session::fetchRecentDirectMessages(
-    const std::string &peerUid, std::uint64_t selfUin, std::uint32_t count)
+Bytes buildDirectHistoryRequest(const std::string &peerUid, HistoryCursor cursor,
+                                std::uint32_t count)
 {
-    if (peerUid.empty() || selfUin == 0 || count == 0) {
+    if (peerUid.empty() || cursor.position == 0 || count == 0) {
         throw std::invalid_argument("invalid QQ direct message history request");
     }
     BinaryWriter request;
     writeProtoString(request, 1, peerUid);
-    writeProtoUInt(request, 2, unixTime());
-    writeProtoUInt(request, 3, 0);
+    writeProtoUInt(request, 2, cursor.position);
+    writeProtoUInt(request, 3, cursor.random);
     writeProtoUInt(request, 4, std::min<std::uint32_t>(count, 30));
     writeProtoUInt(request, 5, 1);
-    const Bytes response = requestService(
-        "trpc.msg.register_proxy.RegisterProxy.SsoGetRoamMsg",
-        request.take());
+    return request.take();
+}
 
+HistoryPage parseDirectHistoryResponse(const Bytes &response, std::uint64_t selfUin,
+                                       HistoryCursor cursor)
+{
     const auto fields = parseProtoFields(response);
     std::int32_t result = 0;
     std::string error;
-    std::vector<IncomingMessage> messages;
+    HistoryPage page;
+    bool hasRecords = false;
     for (const auto &field : fields) {
         if (field.number == 1 && field.wire == 0) {
             result = static_cast<std::int32_t>(field.value);
         } else if (field.number == 2 && field.wire == 2) {
             error.assign(field.data.begin(), field.data.end());
+        } else if (field.number == 5 && field.wire == 0) {
+            page.next.position = field.value;
+        } else if (field.number == 6 && field.wire == 0) {
+            page.next.random = static_cast<std::uint32_t>(field.value);
         } else if (field.number == 7 && field.wire == 2) {
+            hasRecords = true;
             BinaryWriter wrapper;
             writeProtoMessage(wrapper, 1, field.data);
-            auto message = parseMessagePush(wrapper.data(), selfUin);
-            if (message.chatUin != 0) messages.push_back(std::move(message));
+            auto message = Session::parseMessagePush(wrapper.data(), selfUin);
+            if (message.chatUin != 0) page.messages.push_back(std::move(message));
         }
     }
     if (result != 0) {
@@ -1784,12 +1793,30 @@ std::vector<IncomingMessage> Session::fetchRecentDirectMessages(
                                            + std::to_string(result)
                                      : error);
     }
-    std::stable_sort(messages.begin(), messages.end(),
+    if (!hasRecords || page.next.position == 0
+        || page.next.position > cursor.position || page.next == cursor) page.next = {};
+    std::stable_sort(page.messages.begin(), page.messages.end(),
                      [](const IncomingMessage &left,
                         const IncomingMessage &right) {
                          return left.time < right.time;
                      });
-    return messages;
+    return page;
+}
+
+HistoryPage Session::fetchDirectMessages(const std::string &peerUid,
+                                         HistoryCursor cursor, std::uint32_t count)
+{
+    if (cursor.position == 0) cursor = {unixTime(), 0};
+    const Bytes request = buildDirectHistoryRequest(peerUid, cursor, count);
+    return parseDirectHistoryResponse(
+        requestService("trpc.msg.register_proxy.RegisterProxy.SsoGetRoamMsg", request),
+        state_.uin, cursor);
+}
+
+static std::uint64_t groupHistoryStart(std::uint64_t endSequence, std::uint32_t count)
+{
+    const auto pageSize = std::min<std::uint64_t>({count, endSequence, 30});
+    return pageSize ? endSequence - pageSize + 1 : 0;
 }
 
 Bytes buildGroupHistoryRequest(
@@ -1797,9 +1824,7 @@ Bytes buildGroupHistoryRequest(
 {
     if (groupUin == 0 || endSequence == 0 || count == 0) return {};
     // Both endpoints are inclusive; keep each request to one 30-sequence page.
-    const std::uint64_t pageSize = std::min<std::uint64_t>(
-        {count, endSequence, 30});
-    const std::uint64_t startSequence = endSequence - (pageSize - 1);
+    const auto startSequence = groupHistoryStart(endSequence, count);
     BinaryWriter info;
     writeProtoUInt(info, 1, groupUin);
     writeProtoUInt(info, 2, startSequence);
@@ -1810,28 +1835,43 @@ Bytes buildGroupHistoryRequest(
     return request.take();
 }
 
-std::vector<IncomingMessage> parseGroupHistoryResponse(
-    const Bytes &response, std::uint64_t selfUin)
+HistoryPage parseGroupHistoryResponse(
+    const Bytes &response, std::uint64_t selfUin,
+    std::uint64_t endSequence, std::uint32_t count)
 {
-    Bytes body;
+    std::optional<Bytes> body;
     for (const auto &field : parseProtoFields(response)) {
         if (field.number == 3 && field.wire == 2) body = field.data;
     }
-    if (body.empty()) throw std::runtime_error("QQ group history response is empty");
+    if (!body) throw std::runtime_error("QQ group history response is missing");
 
     std::int32_t result = 0;
     std::string error;
-    std::vector<IncomingMessage> messages;
-    for (const auto &field : parseProtoFields(body)) {
+    HistoryPage page;
+    const auto requestedStart = groupHistoryStart(endSequence, count);
+    std::uint64_t responseStart = 0;
+    std::uint64_t responseEnd = 0;
+    std::uint64_t firstSequence = 0;
+    bool hasRecords = false;
+    for (const auto &field : parseProtoFields(*body)) {
         if (field.number == 1 && field.wire == 0) {
             result = static_cast<std::int32_t>(field.value);
         } else if (field.number == 2 && field.wire == 2) {
             error.assign(field.data.begin(), field.data.end());
+        } else if (field.number == 4 && field.wire == 0) {
+            responseStart = field.value;
+        } else if (field.number == 5 && field.wire == 0) {
+            responseEnd = field.value;
         } else if (field.number == 6 && field.wire == 2) {
+            hasRecords = true;
             BinaryWriter wrapper;
             writeProtoMessage(wrapper, 1, field.data);
             auto message = Session::parseMessagePush(wrapper.data(), selfUin);
-            if (message.chatUin != 0) messages.push_back(std::move(message));
+            if (message.sequence >= requestedStart && message.sequence <= endSequence
+                && (firstSequence == 0 || message.sequence < firstSequence)) {
+                firstSequence = message.sequence;
+            }
+            if (message.chatUin != 0) page.messages.push_back(std::move(message));
         }
     }
     if (result != 0) {
@@ -1840,22 +1880,30 @@ std::vector<IncomingMessage> parseGroupHistoryResponse(
                                            + std::to_string(result)
                                      : error);
     }
-    std::stable_sort(messages.begin(), messages.end(),
+    // The server may return fewer sequences than requested. Continue just
+    // before the earliest actual record, including records hidden by the UI.
+    // An empty but acknowledged sequence range can be a gap in history.
+    const bool acknowledgedRange = responseStart == requestedStart
+        && responseEnd == endSequence;
+    if ((hasRecords || acknowledgedRange) && requestedStart != 0) {
+        page.next.position = (firstSequence ? firstSequence : requestedStart) - 1;
+    }
+    std::stable_sort(page.messages.begin(), page.messages.end(),
                      [](const IncomingMessage &left,
                         const IncomingMessage &right) {
                          return left.time < right.time;
                      });
-    return messages;
+    return page;
 }
 
-std::vector<IncomingMessage> Session::fetchGroupMessages(
+HistoryPage Session::fetchGroupMessages(
     std::uint64_t groupUin, std::uint64_t endSequence, std::uint32_t count)
 {
     const Bytes request = buildGroupHistoryRequest(groupUin, endSequence, count);
     if (request.empty()) return {};
     const Bytes response = requestService(
         "trpc.msg.register_proxy.RegisterProxy.SsoGetGroupMsg", request);
-    return parseGroupHistoryResponse(response, state_.uin);
+    return parseGroupHistoryResponse(response, state_.uin, endSequence, count);
 }
 
 bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload)

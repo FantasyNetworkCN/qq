@@ -117,6 +117,10 @@ if(BUILD_TESTING)
     target_link_libraries(qq_image_loader_tests PRIVATE qq_image_loader)
     add_test(NAME qq_image_loader_tests COMMAND qq_image_loader_tests)
 
+    add_executable(qq_chat_history_tests tests/test_chat_history.cpp)
+    target_include_directories(qq_chat_history_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    add_test(NAME qq_chat_history_tests COMMAND qq_chat_history_tests)
+
     add_executable(qq_protocol_tests
             tests/test_protocol.cpp
             src/protocol/qqcrypto.cpp

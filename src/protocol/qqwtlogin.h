@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qqcrypto.h"
+#include "qqhistory.h"
 #include "qqtcp.h"
 #include "qqsign.h"
 
@@ -119,6 +120,12 @@ struct IncomingMessage
     bool outgoing = false;
 };
 
+struct HistoryPage
+{
+    std::vector<IncomingMessage> messages;
+    HistoryCursor next;
+};
+
 struct RecentChat
 {
     std::uint64_t uin = 0;
@@ -168,10 +175,9 @@ public:
                                        const std::string &text);
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload);
-    std::vector<IncomingMessage> fetchRecentDirectMessages(
-        const std::string &peerUid, std::uint64_t selfUin,
-        std::uint32_t count = 30);
-    std::vector<IncomingMessage> fetchGroupMessages(
+    HistoryPage fetchDirectMessages(
+        const std::string &peerUid, HistoryCursor cursor, std::uint32_t count = 30);
+    HistoryPage fetchGroupMessages(
         std::uint64_t groupUin, std::uint64_t endSequence,
         std::uint32_t count = 30);
     static IncomingMessage parseMessagePush(
@@ -210,8 +216,13 @@ std::vector<std::uint8_t> buildSendTextRequest(
     std::uint32_t random, bool group = false);
 std::vector<std::uint8_t> buildGroupHistoryRequest(
     std::uint64_t groupUin, std::uint64_t endSequence, std::uint32_t count);
-std::vector<IncomingMessage> parseGroupHistoryResponse(
-    const std::vector<std::uint8_t> &response, std::uint64_t selfUin);
+HistoryPage parseGroupHistoryResponse(const std::vector<std::uint8_t> &response,
+                                      std::uint64_t selfUin,
+                                      std::uint64_t endSequence, std::uint32_t count);
+std::vector<std::uint8_t> buildDirectHistoryRequest(
+    const std::string &peerUid, HistoryCursor cursor, std::uint32_t count);
+HistoryPage parseDirectHistoryResponse(const std::vector<std::uint8_t> &response,
+                                       std::uint64_t selfUin, HistoryCursor cursor);
 std::vector<std::uint8_t> buildPollRequest(const AppInfo &appInfo,
                                            const SessionState &state);
 std::vector<std::uint8_t> buildLoginRequest(const AppInfo &appInfo,

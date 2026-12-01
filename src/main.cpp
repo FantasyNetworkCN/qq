@@ -1,6 +1,7 @@
 #include "qqloginapi.h"
 #include "qqavatar.h"
 #include "qqsign.h"
+#include "ui/chat_history.h"
 #include "ui/image_loader.h"
 #include "ui/x11composer.h"
 
@@ -18,13 +19,16 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <clocale>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -39,6 +43,8 @@ constexpr int kSidebarWidth = 360;
 constexpr int kComposerLeft = kSidebarWidth + 28;
 constexpr int kComposerWidth = kMainWidth - kSidebarWidth - 154;
 constexpr int kComposerBottom = kMainHeight - 16;
+// Leave room under the application's 100 MiB budget for image caches and I/O.
+constexpr std::size_t kMessageCacheBytes = 48 * 1024 * 1024;
 constexpr qq::ui::ComposerBox kSendButton{kMainWidth - 112, kMainHeight - 58, 84, 42};
 constexpr unsigned long kBackground = 0x17212b;
 constexpr unsigned long kPanel = 0x242f3d;
@@ -78,15 +84,24 @@ struct MediaImage : AvatarImage
 template <typename Image, std::size_t Limit>
 struct ImageCache
 {
+    using Clock = std::chrono::steady_clock;
+    struct Entry
+    {
+        std::unique_ptr<Image> image;
+        Clock::time_point retryAt = Clock::time_point::max();
+    };
+
     Image *get(std::uint64_t id) const
     {
         const auto found = images.find(id);
-        return found == images.end() ? nullptr : found->second.get();
+        return found == images.end() ? nullptr : found->second.image.get();
     }
 
-    void store(std::uint64_t id, std::unique_ptr<Image> image)
+    void store(std::uint64_t id, std::unique_ptr<Image> image, bool retry = false)
     {
-        if (!images.try_emplace(id, std::move(image)).second) return;
+        const auto retryAt = !image && retry ? Clock::now() + std::chrono::seconds(30)
+                                            : Clock::time_point::max();
+        if (!images.insert_or_assign(id, Entry{std::move(image), retryAt}).second) return;
         order.push_back(id);
         if (order.size() > Limit) {
             images.erase(order.front());
@@ -94,12 +109,14 @@ struct ImageCache
         }
     }
 
-    std::unordered_map<std::uint64_t, std::unique_ptr<Image>> images;
+    std::unordered_map<std::uint64_t, Entry> images;
     std::deque<std::uint64_t> order;
 };
 
 using ImageLoader = qq::ui::ImageLoader;
 using ImageKind = ImageLoader::Kind;
+using ChatHistory = qq::ui::ChatHistory;
+using Clock = std::chrono::steady_clock;
 
 struct ChatItem
 {
@@ -118,6 +135,12 @@ struct ChatItem
         int mediaType = 0;
         std::uint64_t mediaId = 0;
         std::string mediaUrl;
+        std::uint64_t sequence = 0;
+        std::size_t storageSize() const
+        {
+            return 2 * sizeof(Message) + senderName.capacity()
+                + text.capacity() + mediaUrl.capacity();
+        }
     };
     std::vector<Message> messages;
     std::int64_t lastActivity = 0;
@@ -125,9 +148,8 @@ struct ChatItem
     int pinnedRank = 0;
     std::string draft;
     std::uint64_t lastSequence = 0;
-    enum class History { Waiting, Loading, Loaded, Failed };
-    History history = History::Waiting;
-    int messageScroll = 0;
+    ChatHistory history;
+    bool historyLimitReached = false;
 };
 
 struct App
@@ -154,6 +176,8 @@ struct App
     ImageCache<AvatarImage, 128> groupAvatars;
     ImageCache<MediaImage, 96> thumbnails;
     std::uint64_t nextMediaId = 0;
+    std::size_t messageBytes = 0;
+    Clock::time_point nextAvatarRetry = Clock::time_point::max();
     std::unordered_map<int, Pixmap> avatarMasks;
     ImageLoader assetLoader{[](ImageLoader::Key key, const std::string &url) {
         if (key.kind == ImageKind::Thumbnail) return qq::avatar::fetchMediaPng(url);
@@ -193,33 +217,35 @@ std::vector<ChatItem>::iterator findChat(App &app, std::uint64_t uin, int type)
         });
 }
 
-AvatarImage *avatarFor(App &app, std::uint64_t uin, int type)
+AvatarImage *avatarFor(App &app, std::uint64_t uin, int type, bool sender = false)
 {
     const auto &avatars = type == 82 ? app.groupAvatars : app.userAvatars;
-    if (uin != 0 && !avatars.images.contains(uin)) {
-        app.assetLoader.request(
-            {type == 82 ? ImageKind::GroupAvatar : ImageKind::UserAvatar, uin});
+    const auto cached = avatars.images.find(uin);
+    if (cached != avatars.images.end() && cached->second.image) {
+        return cached->second.image.get();
     }
-    return avatars.get(uin);
+    if (uin == 0) return nullptr;
+    if (cached == avatars.images.end() || cached->second.retryAt <= Clock::now()) {
+        app.assetLoader.request(
+            {type == 82 ? ImageKind::GroupAvatar : ImageKind::UserAvatar, uin}, {},
+            sender ? ImageLoader::Priority::VisibleSender : ImageLoader::Priority::Normal);
+    } else {
+        app.nextAvatarRetry = std::min(app.nextAvatarRetry, cached->second.retryAt);
+    }
+    return nullptr;
 }
 
-void ensureHistoryLoaded(App &app, std::size_t index, bool retry = false)
+void ensureHistoryLoaded(App &app, std::size_t index,
+                         ChatHistory::Trigger trigger = ChatHistory::Trigger::Automatic)
 {
     if (index >= app.chats.size()) return;
     auto &chat = app.chats[index];
-    if (chat.history != ChatItem::History::Waiting
-        && !(retry && chat.history == ChatItem::History::Failed)) return;
-    if (chat.type == 82 && chat.lastSequence == 0) return;
-    if (chat.type == 166 && chat.uid.empty()) return;
-    chat.history = ChatItem::History::Loading;
-    if (std::getenv("QQ_HISTORY_DEBUG")) {
-        std::fprintf(stderr,
-                     "history request type=%d uin=%llu seq=%llu\n",
-                     chat.type,
-                     static_cast<unsigned long long>(chat.uin),
-                     static_cast<unsigned long long>(chat.lastSequence));
+    std::optional<qq::HistoryCursor> initial;
+    if (chat.type == 82 && chat.lastSequence != 0) initial = {chat.lastSequence, 0};
+    if (chat.type == 166 && !chat.uid.empty()) initial = qq::HistoryCursor{};
+    if (const auto cursor = chat.history.begin(trigger, initial)) {
+        app.api.loadHistory(chat.uin, chat.uid, chat.type, *cursor);
     }
-    app.api.loadHistory(chat.uin, chat.uid, chat.type, chat.lastSequence);
 }
 
 void reorderChats(App &app)
@@ -665,7 +691,9 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
     fillCircle(app, centerX, centerY, radius, kAccent);
     std::string initial = "Q";
     if (!fallback.empty()) {
-        initial = fallback.substr(0, std::min<std::size_t>(fallback.size(), 3));
+        std::size_t length = 0;
+        decodeUtf8(fallback, length);
+        initial = fallback.substr(0, length);
     }
     XGlyphInfo extents{};
     XftTextExtentsUtf8(app.display, app.titleFont,
@@ -703,6 +731,7 @@ void renderLogin(App &app)
 
 void renderMain(App &app)
 {
+    app.nextAvatarRetry = Clock::time_point::max();
     XSetForeground(app.display, app.gc, rgb(kMainBackground));
     XFillRectangle(app.display, app.canvas, app.gc, 0, 0, kMainWidth, kMainHeight);
 
@@ -766,13 +795,13 @@ void renderMain(App &app)
     XSetForeground(app.display, app.gc, rgb(kDivider));
     XFillRectangle(app.display, app.canvas, app.gc,
                    kSidebarWidth, 63, kMainWidth - kSidebarWidth, 1);
-    const ChatItem *selected =
+    ChatItem *selected =
         app.selectedChat >= 0
                 && static_cast<std::size_t>(app.selectedChat) < app.chats.size()
             ? &app.chats[app.selectedChat]
             : nullptr;
-    const bool historyFailed = selected && selected->history == ChatItem::History::Failed;
-    constexpr const char *historyRetry = "历史消息加载失败，点击左侧会话重试";
+    const bool historyFailed = selected && selected->history.state == ChatHistory::State::Failed;
+    constexpr const char *historyRetry = "历史消息加载失败，向上滚动或点击会话重试";
     drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 37,
              selected ? selected->name : "会话");
     drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 28, 56,
@@ -800,11 +829,13 @@ void renderMain(App &app)
             drawText(app, app.bodyFont, app.mutedColor,
                      centerX - extents.xOff / 2, centerY + 108, account);
             const char *historyStatus = "等待会话同步后加载历史消息";
-            switch (selected->history) {
-            case ChatItem::History::Waiting: break;
-            case ChatItem::History::Loading: historyStatus = "正在加载历史消息…"; break;
-            case ChatItem::History::Loaded: historyStatus = "暂无消息"; break;
-            case ChatItem::History::Failed: historyStatus = historyRetry; break;
+            switch (selected->history.state) {
+            case ChatHistory::State::Waiting: break;
+            case ChatHistory::State::Loading: historyStatus = "正在加载历史消息…"; break;
+            case ChatHistory::State::Ready: historyStatus = "向上滚动加载更早的消息"; break;
+            case ChatHistory::State::Exhausted: historyStatus = "暂无消息"; break;
+            case ChatHistory::State::Failed: historyStatus = historyRetry; break;
+            case ChatHistory::State::Limited: historyStatus = "已达到本次运行的历史缓存上限"; break;
             }
             drawText(app, app.bodyFont, app.mutedColor,
                      centerX - textWidth(app, app.bodyFont, historyStatus) / 2,
@@ -826,11 +857,8 @@ void renderMain(App &app)
             const int availableHeight = messageBottom - 112;
             std::vector<BubbleLayout> bubbles;
             int usedHeight = 0;
-            const std::size_t scroll =
-                std::min<std::size_t>(selected->messageScroll,
-                                      selected->messages.size());
-            auto messageEnd =
-                selected->messages.end() - static_cast<std::ptrdiff_t>(scroll);
+            const auto messageEnd =
+                selected->messages.begin() + selected->history.end(selected->messages.size());
             for (auto iterator = messageEnd;
                  iterator != selected->messages.begin();) {
                 --iterator;
@@ -874,8 +902,24 @@ void renderMain(App &app)
                 bubbles.push_back(std::move(bubble));
                 if (consumed > availableHeight) break;
             }
+            selected->history.firstVisible = static_cast<std::size_t>(
+                messageEnd - selected->messages.begin()) - bubbles.size();
             std::reverse(bubbles.begin(), bubbles.end());
 
+            if (selected->history.firstVisible <= 2) {
+                const char *status = nullptr;
+                switch (selected->history.state) {
+                case ChatHistory::State::Loading: status = "正在加载更早的消息…"; break;
+                case ChatHistory::State::Exhausted: status = "没有更早的消息"; break;
+                case ChatHistory::State::Limited: status = "已达到本次运行的历史缓存上限"; break;
+                default: break;
+                }
+                if (status) {
+                    drawText(app, app.bodyFont, app.mutedColor,
+                             (kSidebarWidth + kMainWidth
+                              - textWidth(app, app.bodyFont, status)) / 2, 92, status);
+                }
+            }
             int y = 112;
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
@@ -892,7 +936,7 @@ void renderMain(App &app)
                 const int bubbleY = y + senderHeight;
                 if (incoming) {
                     AvatarImage *avatar =
-                        avatarFor(app, message.fromUin, 166);
+                        avatarFor(app, message.fromUin, 166, selected->type == 82);
                     drawAvatar(app, avatar, kSidebarWidth + 24,
                                bubbleY + 24, 18,
                                bubble.sender.empty() ? "Q" : bubble.sender);
@@ -990,7 +1034,7 @@ void selectChat(App &app, int index)
         app.chats[index].draft.clear();
     }
     app.composer.setFocused(true);
-    ensureHistoryLoaded(app, static_cast<std::size_t>(index), true);
+    ensureHistoryLoaded(app, static_cast<std::size_t>(index), ChatHistory::Trigger::Reselect);
 }
 
 void sendComposer(App &app)
@@ -1037,6 +1081,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     XftDrawChange(app.textDraw, app.canvas);
     app.composer.setFocused(true);
     app.chats.clear();
+    app.messageBytes = 0;
     app.contacts.clear();
     app.uidToUin.clear();
     app.selectedChat = -1;
@@ -1237,7 +1282,7 @@ int main()
                                const std::string &senderName,
                                const std::string &text, bool outgoing,
                                bool history, int mediaType,
-                               const std::string &mediaUrl) {
+                               const std::string &mediaUrl, std::uint64_t sequence) {
         if (chatUin == 0) return;
         if (time <= 0) time = static_cast<std::int64_t>(std::time(nullptr));
         auto iterator = findChat(app, chatUin, type);
@@ -1258,18 +1303,30 @@ int main()
         }
         if (!chatName.empty()) iterator->name = chatName;
         iterator->type = type;
+        if (!history && type == 82) {
+            iterator->lastSequence = std::max(iterator->lastSequence, sequence);
+        }
         if (iterator->uid.empty()) {
             const auto contact = app.contacts.find(chatUin);
             if (contact != app.contacts.end()) iterator->uid = contact->second.uid;
         }
+        const auto near = std::lower_bound(
+            iterator->messages.begin(), iterator->messages.end(), time - 15,
+            [](const ChatItem::Message &message, std::int64_t earliest) {
+                return message.time < earliest;
+            });
+        const auto until = std::upper_bound(
+            near, iterator->messages.end(), time + 15,
+            [](std::int64_t latest, const ChatItem::Message &message) {
+                return latest < message.time;
+            });
         const bool duplicate = std::any_of(
-            iterator->messages.rbegin(), iterator->messages.rend(),
+            near, until,
             [&](const ChatItem::Message &message) {
                 if (message.outgoing != outgoing || message.fromUin != fromUin
-                    || message.text != text || message.mediaUrl != mediaUrl) {
-                    return false;
-                }
-                return std::llabs(message.time - time) <= 15;
+                    || message.text != text || message.mediaUrl != mediaUrl) return false;
+                if (message.sequence && sequence) return message.sequence == sequence;
+                return true;
             });
         if (!duplicate) {
             std::string sender = senderName;
@@ -1282,21 +1339,39 @@ int main()
                         ? std::to_string(fromUin) : contact->second.name;
                 }
             }
-            const auto position = std::upper_bound(
-                iterator->messages.begin(), iterator->messages.end(), time,
-                [](std::int64_t time, const ChatItem::Message &message) {
-                    return time < message.time;
-                });
-            iterator->messages.insert(position,
-                {outgoing, fromUin, std::move(sender), text, time,
-                 mediaType, mediaUrl.empty() ? 0 : ++app.nextMediaId, mediaUrl});
-            constexpr std::size_t maximumMessages = 300;
-            if (iterator->messages.size() > maximumMessages) {
-                iterator->messages.erase(
-                    iterator->messages.begin(),
-                    iterator->messages.begin()
-                        + (iterator->messages.size() - maximumMessages));
+            ChatItem::Message message{outgoing, fromUin, std::move(sender), text, time,
+                 mediaType, mediaUrl.empty() ? 0 : ++app.nextMediaId, mediaUrl, sequence};
+            const auto size = message.storageSize();
+            if (app.messageBytes + size > kMessageCacheBytes) {
+                if (history || iterator->history.scroll != 0) {
+                    iterator->historyLimitReached = true;
+                    return;
+                }
+                // Real-time messages may replace older cached messages while
+                // viewing the newest end; never evict the viewport during paging.
+                while (!iterator->messages.empty()
+                       && app.messageBytes + size > kMessageCacheBytes) {
+                    app.messageBytes -= iterator->messages.front().storageSize();
+                    iterator->messages.erase(iterator->messages.begin());
+                    iterator->historyLimitReached = true;
+                }
+                if (app.messageBytes + size > kMessageCacheBytes) return;
+                iterator->history.state = ChatHistory::State::Limited;
             }
+            const auto position = std::upper_bound(
+                iterator->messages.begin(), iterator->messages.end(), message,
+                [type](const ChatItem::Message &left, const ChatItem::Message &right) {
+                    if (left.time != right.time) return left.time < right.time;
+                    if (type != 82) return false;
+                    const auto sequenceKey = [](std::uint64_t seq) {
+                        return seq ? seq : std::numeric_limits<std::uint64_t>::max();
+                    };
+                    return sequenceKey(left.sequence) < sequenceKey(right.sequence);
+                });
+            iterator->history.inserted(iterator->messages.size(),
+                                       position - iterator->messages.begin());
+            const auto inserted = iterator->messages.insert(position, std::move(message));
+            app.messageBytes += inserted->storageSize();
         }
         if (time >= iterator->lastActivity) {
             iterator->preview = text;
@@ -1308,15 +1383,18 @@ int main()
         }
         if (!history) {
             reorderChats(app);
+            if (app.selectedChat >= 0) {
+                ensureHistoryLoaded(app, static_cast<std::size_t>(app.selectedChat));
+            }
             app.mainDirty = true;
         }
     };
     app.api.onHistoryDone = [&app](std::uint64_t uin, int type,
+                                   qq::HistoryCursor next,
                                    const std::string &error) {
         const auto chat = findChat(app, uin, type);
-        if (chat == app.chats.end() || chat->history != ChatItem::History::Loading) return;
-        chat->history = error.empty() ? ChatItem::History::Loaded
-                                      : ChatItem::History::Failed;
+        if (chat == app.chats.end() || chat->history.state != ChatHistory::State::Loading) return;
+        chat->history.finish(next, !error.empty(), chat->historyLimitReached);
         reorderChats(app);
         app.mainDirty = true;
     };
@@ -1417,13 +1495,20 @@ int main()
             {eventFd, POLLIN, 0},
             {assetFd, POLLIN, 0},
         };
-        const int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
+        int timeout = XPending(app.display) ? 0 : app.composer.dragOutside() ? 65 : -1;
+        if (app.page == Page::Main && app.nextAvatarRetry != Clock::time_point::max()) {
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                app.nextAvatarRetry - Clock::now()).count();
+            const int retryDelay = static_cast<int>(std::max<std::int64_t>(0, left));
+            timeout = timeout < 0 ? retryDelay : std::min(timeout, retryDelay);
+        }
         const int ready = ::poll(fds, 3, timeout);
         if (ready < 0) {
             if (errno == EINTR) continue;
             break;
         }
         if (ready == 0 && app.composer.scrollDrag()) render(app);
+        if (app.page == Page::Main && Clock::now() >= app.nextAvatarRetry) app.mainDirty = true;
         if (eventFd >= 0 && (fds[1].revents & POLLIN)) app.api.readEvents();
         if (app.mainDirty && app.page == Page::Main) {
             app.mainDirty = false;
@@ -1437,10 +1522,10 @@ int main()
                     app.thumbnails.store(result.key.id, makeMediaImage(app, result.bytes));
                     break;
                 case ImageKind::UserAvatar:
-                    app.userAvatars.store(result.key.id, makeAvatar(app, result.bytes));
+                    app.userAvatars.store(result.key.id, makeAvatar(app, result.bytes), true);
                     break;
                 case ImageKind::GroupAvatar:
-                    app.groupAvatars.store(result.key.id, makeAvatar(app, result.bytes));
+                    app.groupAvatars.store(result.key.id, makeAvatar(app, result.bytes), true);
                     break;
                 }
             }
@@ -1479,14 +1564,13 @@ int main()
                         && static_cast<std::size_t>(app.selectedChat)
                                < app.chats.size()) {
                         auto &chat = app.chats[app.selectedChat];
-                        const int maximum = std::max(
-                            0, static_cast<int>(chat.messages.size()) - 1);
                         if (mouse.button == Button4) {
-                            chat.messageScroll =
-                                std::min(maximum, chat.messageScroll + 1);
+                            if (chat.history.scrollUp(chat.messages.size())) {
+                                ensureHistoryLoaded(app, app.selectedChat,
+                                                    ChatHistory::Trigger::Older);
+                            }
                         } else {
-                            chat.messageScroll =
-                                std::max(0, chat.messageScroll - 1);
+                            chat.history.scrollDown();
                         }
                     }
                 } else if (mouse.x < kSidebarWidth) {

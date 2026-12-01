@@ -322,12 +322,13 @@ void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
 }
 
 void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
-                             int type, std::uint64_t lastSequence)
+                             int type, qq::HistoryCursor cursor)
 {
-    if (uin == 0 || (type == 166 && uid.empty())) return;
+    if (uin == 0 || (type == 166 && uid.empty())
+        || (type == 82 && cursor.position == 0)) return;
     const std::lock_guard lock(historyMutex_);
     historyRequests_.push_back(
-        {uin, uid, type, lastSequence, std::chrono::steady_clock::now()});
+        {uin, uid, type, cursor, std::chrono::steady_clock::now()});
 }
 
 void QqLoginApi::shutdown()
@@ -411,7 +412,7 @@ void QqLoginApi::readEvents()
                                fields.size() >= 3 ? std::string(fields[2]) : "");
             }
         } else if ((kind == "message" || kind == "history_message")
-                   && fields.size() >= 11) {
+                   && fields.size() >= 12) {
             try {
                 const std::uint64_t chatUin =
                     std::stoull(std::string(fields[1]));
@@ -427,16 +428,19 @@ void QqLoginApi::readEvents()
                               std::string(fields[6]), std::string(fields[7]),
                               decodeText(std::string(fields[8])),
                               outgoing, kind == "history_message", mediaType,
-                              decodeText(std::string(fields[10])));
+                              decodeText(std::string(fields[10])),
+                              std::stoull(std::string(fields[11])));
                 }
             } catch (const std::exception &) {
             }
-        } else if (kind == "history_done" && fields.size() >= 4) {
+        } else if (kind == "history_done" && fields.size() >= 5) {
             try {
                 if (onHistoryDone) {
                     onHistoryDone(std::stoull(std::string(fields[1])),
                                   std::stoi(std::string(fields[2])),
-                                  fields.size() >= 5 ? std::string(fields[4]) : "");
+                                  {std::stoull(std::string(fields[3])),
+                                   static_cast<std::uint32_t>(std::stoul(std::string(fields[4])))},
+                                  fields.size() >= 6 ? std::string(fields[5]) : "");
                 }
             } catch (const std::exception &) {
             }
@@ -444,7 +448,7 @@ void QqLoginApi::readEvents()
             if (onMessage) {
                 onMessage(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
                           166, 0, 0, "", "", std::string(fields[2]),
-                          true, false, 0, {});
+                          true, false, 0, {}, 0);
             }
         } else if (kind == "message_send_error" && fields.size() >= 4) {
             if (onMessage) {
@@ -454,7 +458,7 @@ void QqLoginApi::readEvents()
                                           nullptr, 10)),
                           0, 0, "",
                           "", "发送失败: " + std::string(fields[3]),
-                          true, false, 0, {});
+                          true, false, 0, {}, 0);
             }
         } else if (kind == "recent" && fields.size() >= 6) {
             try {
@@ -634,6 +638,9 @@ void QqLoginApi::syncContacts()
 
 void QqLoginApi::messageLoop()
 {
+    using Clock = std::chrono::steady_clock;
+    constexpr auto historyInterval = std::chrono::milliseconds(300);
+    auto nextHistoryAt = Clock::time_point::min();
     while (!stopRequested_ && !restartRequested_ && !cancelRequested_) {
         OutgoingMessage outgoing;
         bool hasOutgoing = false;
@@ -658,7 +665,7 @@ void QqLoginApi::messageLoop()
                           + std::to_string(session_->state().uin) + "\t"
                           + std::to_string(std::time(nullptr))
                           + "\t1\t\t\t" + encodeText(outgoing.text)
-                          + "\t0\t");
+                          + "\t0\t\t0");
             } catch (const std::exception &error) {
                 emitEvent("message_send_error\t"
                           + std::to_string(outgoing.uin) + "\t"
@@ -669,17 +676,24 @@ void QqLoginApi::messageLoop()
 
         HistoryRequest history;
         bool hasHistory = false;
+        int idleWait = 400;
         {
             const std::lock_guard lock(historyMutex_);
             if (!historyRequests_.empty()) {
-                history = std::move(historyRequests_.front());
-                historyRequests_.pop_front();
-                hasHistory = true;
+                const auto now = Clock::now();
+                if (now >= nextHistoryAt) {
+                    history = std::move(historyRequests_.front());
+                    historyRequests_.pop_front();
+                    hasHistory = true;
+                } else {
+                    idleWait = static_cast<int>(
+                        std::chrono::ceil<std::chrono::milliseconds>(nextHistoryAt - now).count());
+                }
             }
         }
         if (hasHistory) {
-            using Clock = std::chrono::steady_clock;
             const auto started = Clock::now();
+            nextHistoryAt = started + historyInterval;
             const bool debug = std::getenv("QQ_HISTORY_DEBUG");
             const auto millis = [](Clock::duration duration) {
                 return static_cast<long long>(
@@ -688,36 +702,37 @@ void QqLoginApi::messageLoop()
             try {
                 if (debug) {
                     std::fprintf(stderr,
-                                 "history fetch type=%d uin=%llu seq=%llu queue_ms=%lld\n",
+                                 "history fetch type=%d uin=%llu cursor=%llu queue_ms=%lld\n",
                                  history.type,
                                  static_cast<unsigned long long>(history.uin),
                                  static_cast<unsigned long long>(
-                                     history.lastSequence),
+                                     history.cursor.position),
                                  millis(started - history.queuedAt));
                 }
-                const auto messages =
+                const auto page =
                     history.type == 82
                         ? session_->fetchGroupMessages(
-                              history.uin, history.lastSequence, 30)
-                        : session_->fetchRecentDirectMessages(
-                              history.uid, session_->state().uin, 30);
+                              history.uin, history.cursor.position, 30)
+                        : session_->fetchDirectMessages(history.uid, history.cursor, 30);
                 const auto received = Clock::now();
                 std::size_t delivered = 0;
-                for (const auto &message : messages) {
-                    if (message.chatUin == 0 || message.fromUin == 0
+                for (const auto &message : page.messages) {
+                    if (message.chatUin != history.uin || message.type != history.type
+                        || message.fromUin == 0
                         || message.text.empty() || message.text == "[已删除]") continue;
                     emitIncomingMessage(message, true);
                     ++delivered;
                 }
                 emitEvent("history_done\t" + std::to_string(history.uin)
                           + "\t" + std::to_string(history.type) + "\t"
-                          + std::to_string(delivered));
+                          + std::to_string(page.next.position) + "\t"
+                          + std::to_string(page.next.random));
                 if (debug) {
                     std::fprintf(stderr, "history result type=%d uin=%llu received=%zu "
                                  "delivered=%zu fetch_ms=%lld dispatch_ms=%lld\n",
                                  history.type,
                                  static_cast<unsigned long long>(history.uin),
-                                 messages.size(), delivered, millis(received - started),
+                                 page.messages.size(), delivered, millis(received - started),
                                  millis(Clock::now() - received));
                 }
             } catch (const std::exception &error) {
@@ -729,7 +744,7 @@ void QqLoginApi::messageLoop()
                                  error.what());
                 }
                 emitEvent("history_done\t" + std::to_string(history.uin)
-                          + "\t" + std::to_string(history.type) + "\t0\t"
+                          + "\t" + std::to_string(history.type) + "\t0\t0\t"
                           + cleanField(error.what()));
             }
         }
@@ -737,7 +752,7 @@ void QqLoginApi::messageLoop()
         std::string command;
         Bytes payload;
         try {
-            if (session_->pollService(hasHistory || hasOutgoing ? 0 : 400, command, payload)
+            if (session_->pollService(hasHistory || hasOutgoing ? 0 : idleWait, command, payload)
                 && (command == "trpc.msg.olpush.OlPushService.MsgPush"
                     || command ==
                            "trpc.msg.register_proxy.RegisterProxy.InfoSyncPush")) {
@@ -806,7 +821,8 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
               + cleanField(message.senderName) + "\t"
               + encodeText(message.text) + "\t"
               + std::to_string(message.mediaType) + "\t"
-              + encodeText(message.mediaUrl));
+              + encodeText(message.mediaUrl) + "\t"
+              + std::to_string(message.sequence));
 }
 
 void QqLoginApi::emitEvent(const std::string &event)

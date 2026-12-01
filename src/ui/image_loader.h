@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -18,6 +19,7 @@ class ImageLoader
 {
 public:
     enum class Kind { UserAvatar, GroupAvatar, Thumbnail };
+    enum class Priority { Normal, VisibleSender };
     struct Key
     {
         Kind kind;
@@ -32,22 +34,23 @@ public:
     ~ImageLoader();
     bool start();
     int eventFd() const { return eventFd_; }
-    void request(Key key, const std::string &url = {});
+    void request(Key key, const std::string &url = {},
+                 Priority priority = Priority::Normal);
     std::deque<Result> takeResults();
     void shutdown();
 
 private:
-    struct Request { Key key; std::string url; };
-    void run();
+    struct Request { Key key; std::string url; Priority priority; };
+    void run(std::size_t lane);
 
     Fetch fetch_;
     int eventFd_ = -1;
-    std::thread worker_;
+    std::array<std::thread, 2> workers_;
     std::mutex mutex_;
     std::condition_variable changed_;
     bool stopping_ = false;
-    std::deque<Request> requests_;
-    std::optional<Key> active_;
+    std::array<std::deque<Request>, 2> requests_;
+    std::array<std::optional<Key>, 2> active_;
     std::deque<Result> results_;
 };
 

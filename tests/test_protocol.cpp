@@ -629,19 +629,31 @@ void testGroupHistory()
     auto parseBody = [&] {
         qq::BinaryWriter response;
         writeProtoMessage(response, 3, body.data());
-        return parseGroupHistoryResponse(response.data(), selfUin);
+        return parseGroupHistoryResponse(response.data(), selfUin, 1000, 30);
     };
-    require(parseBody().empty(), "valid empty group history should succeed");
+    const auto empty = parseBody();
+    require(empty.messages.empty() && empty.next.position == 970,
+            "an acknowledged empty group range should not stop pagination");
+    qq::BinaryWriter emptyResponse;
+    writeProtoMessage(emptyResponse, 3, {});
+    require(parseGroupHistoryResponse(emptyResponse.data(), selfUin, 1000, 30).next.position == 0,
+            "an empty response without a sequence range should end pagination");
 
     writeProtoMessage(body, 6, messageCommon(selfUin, 0, groupUin, 82,
                                               "newer", 200, 1000));
     writeProtoMessage(body, 6, messageCommon(senderUin, 0, groupUin, 82,
                                               "older", 100, 999));
-    const auto messages = parseBody();
+    const auto page = parseBody();
+    const auto &messages = page.messages;
     require(messages.size() == 2 && messages[0].chatUin == groupUin
                 && messages[0].text == "older" && messages[0].sequence == 999
                 && messages[1].sequence == 1000 && messages[1].outgoing,
             "group history responses should be decoded in chronological order");
+    require(page.next.position == 998, "short group page must not skip older sequences");
+    const auto next = parseProto(buildGroupHistoryRequest(groupUin, page.next.position, 30));
+    const auto range = parseProto(protoField(next, 1, 2).data);
+    require(protoField(range, 2, 0).value == 969 && protoField(range, 3, 0).value == 998,
+            "rolling up must request the next older group page without overlap");
 
     auto addVideo = [&](const Bytes &media, std::uint64_t sequence) {
         const auto base = parseProto(messageCommon(senderUin, 0, groupUin, 82, "",
@@ -681,18 +693,56 @@ void testGroupHistory()
     qq::BinaryWriter malformedMedia;
     writeProtoMessage(malformedMedia, 1, {0x0f});
     addVideo(malformedMedia.data(), 997);
-    const auto mixedMessages = parseBody();
+    const auto mixedPage = parseBody();
+    const auto &mixedMessages = mixedPage.messages;
     require(mixedMessages.size() == 4 && mixedMessages.front().text == "older"
                 && mixedMessages.back().text == "newer"
                 && mixedMessages[1].text == "[视频]" && mixedMessages[1].mediaUrl.empty()
                 && mixedMessages[2].text == "[视频]"
                 && mixedMessages[2].mediaUrl == "https://example.test/preview?spec=198&rkey=test",
             "opaque or malformed video metadata discarded group history");
+    require(mixedPage.next.position == 996, "next cursor ignored older media records");
 
     writeProtoUInt(body, 1, 1);
     requireThrows([&] { parseBody(); }, "group history service error was ignored");
-    requireThrows([&] { parseGroupHistoryResponse({}, selfUin); },
+    requireThrows([&] { parseGroupHistoryResponse({}, selfUin, 1000, 30); },
                   "missing group history response was treated as an empty page");
+
+    qq::BinaryWriter firstBody;
+    writeProtoMessage(firstBody, 6, messageCommon(senderUin, 0, groupUin, 82,
+                                                 "first", 50, 1));
+    qq::BinaryWriter firstResponse;
+    writeProtoMessage(firstResponse, 3, firstBody.data());
+    require(parseGroupHistoryResponse(firstResponse.data(), selfUin, 8, 30).next.position == 0,
+            "sequence one should exhaust group history without underflow");
+}
+
+void testDirectHistory()
+{
+    using qq::wtlogin::buildDirectHistoryRequest;
+    using qq::wtlogin::parseDirectHistoryResponse;
+    constexpr std::uint64_t self = 100;
+    constexpr std::uint64_t peer = 200;
+    constexpr qq::HistoryCursor first{1000, 0};
+    constexpr qq::HistoryCursor cursor{900, 12345};
+    qq::BinaryWriter response;
+    writeProtoUInt(response, 5, cursor.position);
+    writeProtoUInt(response, 6, cursor.random);
+    writeProtoMessage(response, 7, messageCommon(peer, self, 0, 166, "older", 900));
+    const auto page = parseDirectHistoryResponse(response.data(), self, first);
+    require(page.messages.size() == 1 && page.messages.front().chatUin == peer
+                && page.next == cursor,
+            "direct history did not retain its server timestamp/random cursor");
+    const auto request = parseProto(buildDirectHistoryRequest("u_peer", page.next, 30));
+    require(protoField(request, 2, 0).value == cursor.position
+                && protoField(request, 3, 0).value == cursor.random,
+            "older direct history request dropped part of the cursor");
+    require(parseDirectHistoryResponse(response.data(), self, {900, 42}).next == cursor,
+            "distinct cursors within one second must still page");
+    require(parseDirectHistoryResponse(response.data(), self, cursor).next.position == 0,
+            "repeated direct history cursor must stop pagination");
+    require(parseDirectHistoryResponse({}, self, first).next.position == 0,
+            "empty direct history must stop pagination");
 }
 
 void testInfoSyncParsing()
@@ -949,6 +999,7 @@ int main(int argc, char **argv)
         testSendMessagePayload();
         testMessagePushParsing();
         testGroupHistory();
+        testDirectHistory();
         testInfoSyncParsing();
         testPinnedChatParsing();
         testCode2dResponse();
