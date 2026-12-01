@@ -37,13 +37,24 @@ const emit=(type,p={})=>{
 const encodeArgs=a=>a.map(v=>{try{return typeof v==="string"?v:JSON.stringify(v,(k,x)=>typeof x==="bigint"?x.toString():Buffer.isBuffer(x)?{buffer:x.length}:x)}catch{return String(v)}});
 let s;
 try{
- const w=require(process.env.QQ_WRAPPER_NODE);s=w.NodeIKernelLoginService.get();
+ const w=require(process.env.QQ_WRAPPER_NODE);
+ try{
+  const engine=w.NodeIQQNTWrapperEngine.get();
+  const root=process.cwd();
+  engine.initWithDeskTopConfig({
+   platform_type:2,app_type:1,app_version:"3.2.35",os_version:os.release(),
+   global_path_config:{desktopGlobalPath:root,mobileGlobalDBPath:root+"/nt_data",mobileGlobalDataPath:root+"/nt_data",mobileGlobalTempPath:root+"/tmp",base_path_prefix:root},
+   thumb_config:{maxSide:960,minSide:128,longLimit:960,density:1},
+   use_xlog:false,qua:"V1_LNX_NQ_3.2.35_54395_GW_B",enableEnvConfig:false
+  },()=>{});emit("engine_ready");
+ }catch(e){emit("engine_failed",{message:String(e.message||e)})}
+ s=w.NodeIKernelLoginService.get();
  let machineSource="";
  try{machineSource=fs.readFileSync("/etc/machine-id","utf8").trim()}catch{}
  const machineId=crypto.createHash("sha256").update(machineSource||os.hostname()).digest("hex");
  s.initConfig({machineId,platVer:"linux",commonPath:process.cwd(),clientVer:"3.2.35-54395",hostName:os.hostname(),externalVersion:"3.2.35"});
  s.addKernelLoginListener({
-  onQRCodeGetPicture:i=>{const u=i?.pngBase64QrcodeData||"",m="base64,";const p=u.indexOf(m);emit("qr",{url:i?.qrcodeUrl||"",png:p>=0?u.slice(p+m.length):u})},
+  onQRCodeGetPicture:i=>{const u=i?.pngBase64QrcodeData||"",m="base64,";const p=u.indexOf(m);emit("qr",{url:i?.qrcodeUrl||"",png:p>=0?u.slice(p+m.length):u});try{s.startPolling()}catch{}},
   onQRCodeLoginPollingStarted:()=>{},
   onQRCodeSessionUserScaned:()=>emit("scanned"),
   onUserLoggedIn:(...a)=>emit("logged_in",{data:JSON.stringify(a,(k,v)=>typeof v==="bigint"?v.toString():Buffer.isBuffer(v)?{buffer:v.length}:v)}),
@@ -55,10 +66,9 @@ try{
  });emit("ready");
  try{s.connect()}catch{}
  s.getQRCodePicture();
- try{s.startPolling()}catch{}
 }catch(e){emit("fatal",{message:String(e.message||e)})}
 const input=readline.createInterface({input:fs.createReadStream(null,{fd:inFd}),crlfDelay:Infinity});
-input.on("line",line=>{try{const c=JSON.parse(line);if(c.type==="get_qr"){s.abortPolling();const ok=!!s.getQRCodePicture();try{s.startPolling()}catch{};emit("qr_requested",{ok})}else if(c.type==="cancel"){s.abortPolling();emit("cancelled")}}catch(e){emit("fatal",{message:String(e.message||e)})}});
+input.on("line",line=>{try{const c=JSON.parse(line);if(c.type==="get_qr"){s.abortPolling();const ok=!!s.getQRCodePicture();emit("qr_requested",{ok})}else if(c.type==="cancel"){s.abortPolling();emit("cancelled")}}catch(e){emit("fatal",{message:String(e.message||e)})}});
 input.on("line",line=>{if(line.includes('"shutdown"')){try{s.abortPolling()}catch{};try{s.destroy()}catch{};process.exit(0)}});
 input.on("close",()=>{try{s.abortPolling()}catch{};try{s.destroy()}catch{}});
 )JS";
