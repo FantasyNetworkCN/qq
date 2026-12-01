@@ -163,16 +163,17 @@ void addBoolOption(DBusMessageIter &options, const char *name, bool value)
     dbus_message_iter_close_container(&options, &entry);
 }
 
-std::string firstUri(DBusMessage *response)
+std::vector<std::string> responseUris(DBusMessage *response)
 {
+    std::vector<std::string> result;
     DBusMessageIter arguments;
-    if (!dbus_message_iter_init(response, &arguments)) return {};
-    if (dbus_message_iter_get_arg_type(&arguments) != DBUS_TYPE_UINT32) return {};
+    if (!dbus_message_iter_init(response, &arguments)) return result;
+    if (dbus_message_iter_get_arg_type(&arguments) != DBUS_TYPE_UINT32) return result;
     dbus_uint32_t status = 1;
     dbus_message_iter_get_basic(&arguments, &status);
     if (status != 0 || !dbus_message_iter_next(&arguments)
         || dbus_message_iter_get_arg_type(&arguments) != DBUS_TYPE_ARRAY) {
-        return {};
+        return result;
     }
     DBusMessageIter results;
     dbus_message_iter_recurse(&arguments, &results);
@@ -189,16 +190,17 @@ std::string firstUri(DBusMessage *response)
             if (dbus_message_iter_get_arg_type(&variant) == DBUS_TYPE_ARRAY) {
                 DBusMessageIter uris;
                 dbus_message_iter_recurse(&variant, &uris);
-                if (dbus_message_iter_get_arg_type(&uris) == DBUS_TYPE_STRING) {
+                while (dbus_message_iter_get_arg_type(&uris) == DBUS_TYPE_STRING) {
                     const char *uri = nullptr;
                     dbus_message_iter_get_basic(&uris, &uri);
-                    return uri ? uri : "";
+                    if (uri) result.emplace_back(uri);
+                    dbus_message_iter_next(&uris);
                 }
             }
         }
         dbus_message_iter_next(&results);
     }
-    return {};
+    return result;
 }
 
 std::string fileUriToPath(std::string uri)
@@ -324,7 +326,7 @@ std::optional<PickedImage> imageFromUri(const std::string &uri)
     return path.empty() ? std::nullopt : readPickedFile(path);
 }
 
-std::optional<PickedImage> chooseImageFile()
+std::vector<PickedImage> chooseImageFiles()
 {
     DBusError error;
     dbus_error_init(&error);
@@ -332,7 +334,7 @@ std::optional<PickedImage> chooseImageFile()
         dbus_bus_get_private(DBUS_BUS_SESSION, &error);
     if (!connection) {
         dbus_error_free(&error);
-        return std::nullopt;
+        return {};
     }
     dbus_connection_set_exit_on_disconnect(connection, false);
     static unsigned counter = 0;
@@ -344,7 +346,7 @@ std::optional<PickedImage> chooseImageFile()
     if (!request) {
         dbus_connection_close(connection);
         dbus_connection_unref(connection);
-        return std::nullopt;
+        return {};
     }
     DBusMessageIter arguments;
     DBusMessageIter options;
@@ -357,6 +359,7 @@ std::optional<PickedImage> chooseImageFile()
         &arguments, DBUS_TYPE_ARRAY, "{sv}", &options);
     addStringOption(options, "handle_token", token);
     addBoolOption(options, "modal", true);
+    addBoolOption(options, "multiple", true);
     dbus_message_iter_close_container(&arguments, &options);
     DBusMessage *reply = dbus_connection_send_with_reply_and_block(
         connection, request, 2500, &error);
@@ -365,7 +368,7 @@ std::optional<PickedImage> chooseImageFile()
         dbus_error_free(&error);
         dbus_connection_close(connection);
         dbus_connection_unref(connection);
-        return std::nullopt;
+        return {};
     }
     const char *handle = nullptr;
     if (!dbus_message_get_args(reply, &error, DBUS_TYPE_OBJECT_PATH,
@@ -374,7 +377,7 @@ std::optional<PickedImage> chooseImageFile()
         dbus_message_unref(reply);
         dbus_connection_close(connection);
         dbus_connection_unref(connection);
-        return std::nullopt;
+        return {};
     }
     const std::string requestPath = handle;
     dbus_message_unref(reply);
@@ -387,14 +390,14 @@ std::optional<PickedImage> chooseImageFile()
     if (dbus_error_is_set(&error)) dbus_error_free(&error);
     dbus_connection_flush(connection);
 
-    std::string uri;
+    std::vector<std::string> uris;
     for (;;) {
         if (!dbus_connection_read_write(connection, 250)) break;
         while (DBusMessage *message = dbus_connection_pop_message(connection)) {
             if (dbus_message_is_signal(
                     message, "org.freedesktop.portal.Request", "Response")
                 && requestPath == dbus_message_get_path(message)) {
-                uri = firstUri(message);
+                uris = responseUris(message);
                 dbus_message_unref(message);
                 goto response_received;
             }
@@ -406,7 +409,13 @@ response_received:
     dbus_connection_flush(connection);
     dbus_connection_close(connection);
     dbus_connection_unref(connection);
-    return imageFromUri(uri);
+    std::vector<PickedImage> images;
+    for (const auto &uri : uris) {
+        if (auto image = imageFromUri(uri)) {
+            images.push_back(std::move(*image));
+        }
+    }
+    return images;
 }
 
 std::optional<PickedImage> clipboardImage()

@@ -15,7 +15,7 @@ struct PickedImage
     std::uint32_t pictureFormat = 0;
 };
 
-std::optional<PickedImage> chooseImageFile();
+std::vector<PickedImage> chooseImageFiles();
 std::optional<PickedImage> imageFromUri(const std::string &uri);
 std::optional<PickedImage> clipboardImage();
 

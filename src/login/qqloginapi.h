@@ -25,6 +25,13 @@ struct IncomingMessage;
 class QqLoginApi
 {
 public:
+    struct ImageSend
+    {
+        std::vector<std::uint8_t> bytes;
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::uint32_t pictureFormat = 0;
+    };
     enum class State
     {
         Starting,
@@ -76,6 +83,9 @@ public:
                    std::vector<std::uint8_t> image, int type,
                    std::uint32_t width, std::uint32_t height,
                    std::uint32_t pictureFormat, std::uint64_t localId);
+    void sendBatch(std::uint64_t uin, const std::string &uid,
+                   const std::string &text, std::vector<ImageSend> images,
+                   int type, std::uint64_t localId);
     void loadHistory(std::uint64_t uin, const std::string &uid, int type,
                      qq::HistoryCursor cursor);
     void shutdown();
@@ -130,6 +140,8 @@ private:
         std::uint32_t pictureFormat = 0;
         std::uint64_t localId = 0;
         bool imageMessage = false;
+        std::vector<ImageSend> imageBatch;
+        bool batchMessage = false;
     };
     std::mutex outgoingMutex_;
     std::deque<OutgoingMessage> outgoing_;

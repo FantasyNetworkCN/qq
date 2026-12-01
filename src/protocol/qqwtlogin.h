@@ -131,6 +131,14 @@ struct IncomingMessage
     bool outgoing = false;
 };
 
+struct ImageAttachment
+{
+    std::vector<std::uint8_t> bytes;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t pictureFormat = 0;
+};
+
 struct HistoryPage
 {
     std::vector<IncomingMessage> messages;
@@ -196,6 +204,10 @@ public:
         std::uint64_t groupUin, const std::vector<std::uint8_t> &image,
         std::uint32_t width, std::uint32_t height,
         std::uint32_t pictureFormat);
+    std::uint64_t sendBatchMessage(
+        std::uint64_t peerUin, const std::string &peerUid,
+        const std::string &text, const std::vector<ImageAttachment> &images,
+        int type);
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload);
     HistoryPage fetchDirectMessages(

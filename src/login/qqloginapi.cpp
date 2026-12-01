@@ -386,6 +386,24 @@ void QqLoginApi::sendImage(std::uint64_t uin, const std::string &uid,
     outgoing_.push_back(std::move(message));
 }
 
+void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
+                           const std::string &text,
+                           std::vector<ImageSend> images, int type,
+                           std::uint64_t localId)
+{
+    if (uin == 0 || images.empty() || (type == 166 && uid.empty())) return;
+    const std::lock_guard lock(outgoingMutex_);
+    OutgoingMessage message;
+    message.uin = uin;
+    message.uid = uid;
+    message.text = text;
+    message.type = type;
+    message.imageBatch = std::move(images);
+    message.localId = localId;
+    message.batchMessage = true;
+    outgoing_.push_back(std::move(message));
+}
+
 void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
                              int type, qq::HistoryCursor cursor)
 {
@@ -751,7 +769,23 @@ void QqLoginApi::messageLoop()
         }
         if (hasOutgoing) {
             try {
-                if (outgoing.imageMessage) {
+                if (outgoing.batchMessage) {
+                    std::vector<qq::wtlogin::ImageAttachment> attachments;
+                    attachments.reserve(outgoing.imageBatch.size());
+                    for (auto &image : outgoing.imageBatch) {
+                        attachments.push_back({
+                            std::move(image.bytes), image.width, image.height,
+                            image.pictureFormat});
+                    }
+                    const std::uint64_t sequence = session_->sendBatchMessage(
+                        outgoing.uin, outgoing.uid, outgoing.text,
+                        attachments, outgoing.type);
+                    emitEvent("image_sent\t"
+                              + std::to_string(outgoing.uin) + "\t"
+                              + std::to_string(outgoing.type) + "\t"
+                              + std::to_string(outgoing.localId) + "\t"
+                              + std::to_string(sequence));
+                } else if (outgoing.imageMessage) {
                     const std::uint64_t sequence = outgoing.type == 82
                         ? session_->sendGroupImageMessage(
                               outgoing.uin, outgoing.image,
@@ -772,7 +806,7 @@ void QqLoginApi::messageLoop()
                     session_->sendTextMessage(outgoing.uin, outgoing.uid,
                                               outgoing.text);
                 }
-                if (!outgoing.imageMessage) emitEvent(
+                if (!outgoing.imageMessage && !outgoing.batchMessage) emitEvent(
                           "message\t" + std::to_string(outgoing.uin)
                           + "\t" + std::to_string(outgoing.type) + "\t"
                           + std::to_string(session_->state().uin) + "\t"
@@ -780,7 +814,7 @@ void QqLoginApi::messageLoop()
                           + "\t1\t\t\t" + encodeText(outgoing.text)
                           + "\t0\t\t\t0\t0\t0\t\t");
             } catch (const std::exception &error) {
-                if (outgoing.imageMessage) {
+                if (outgoing.imageMessage || outgoing.batchMessage) {
                     emitEvent("image_send_error\t"
                               + std::to_string(outgoing.uin) + "\t"
                               + std::to_string(outgoing.type) + "\t"

@@ -174,11 +174,13 @@ struct ChatItem
         bool failed = false;
         bool statusVisible = false;
         std::uint64_t localId = 0;
+        std::vector<std::uint64_t> extraMediaIds;
         std::size_t storageSize() const
         {
             return 2 * sizeof(Message) + senderName.capacity()
                 + text.capacity() + mediaUrl.capacity()
                 + mediaDownloadUrl.capacity()
+                + extraMediaIds.capacity() * sizeof(std::uint64_t)
                 + faces.capacity() * sizeof(qq::FaceSpan)
                 + (reply ? reply->text.capacity() : 0);
         }
@@ -298,6 +300,13 @@ struct App
     Window fileDragSource = None;
     Atom fileDropProperty = None;
     Time fileDropTime = CurrentTime;
+    struct PendingImage
+    {
+        qq::ui::PickedImage image;
+        std::uint64_t previewId = 0;
+    };
+    std::vector<PendingImage> attachments;
+    int attachmentHover = -1;
     int windowWidth = kLoginWidth;
     int windowHeight = kLoginHeight;
     int bufferWidth = 0;
@@ -336,6 +345,40 @@ qq::ui::ComposerBox attachButton(App &app)
     const int height = app.composer.preferredHeight(composerWidth(app));
     return {composerLeft(app), composerBottom(app) - height,
             kAttachSide, height};
+}
+
+int composerInputHeight(App &app)
+{
+    return app.composer.preferredHeight(composerWidth(app));
+}
+
+int attachmentRowHeight(const App &app)
+{
+    return app.attachments.empty() ? 0 : 64;
+}
+
+qq::ui::ComposerBox attachmentBox(App &app, int index)
+{
+    constexpr int side = 56;
+    constexpr int gap = 8;
+    const int rowBottom = composerBottom(app) - composerInputHeight(app) - 6;
+    return {composerLeft(app) + index * (side + gap),
+            rowBottom - side, side, side};
+}
+
+qq::ui::ComposerBox attachmentRemoveBox(App &app, int index)
+{
+    const auto box = attachmentBox(app, index);
+    return {box.x + box.width - 14, box.y - 2, 18, 18};
+}
+
+int attachmentAt(App &app, int x, int y)
+{
+    for (int index = 0; index < static_cast<int>(app.attachments.size());
+         ++index) {
+        if (attachmentBox(app, index).contains(x, y)) return index;
+    }
+    return -1;
 }
 
 int messageMaximumWidth(const App &app)
@@ -1589,6 +1632,11 @@ void renderMain(App &app)
                 std::vector<MessageLine> lines;
                 std::string sender;
                 int statusHeight = 0;
+                int mediaColumns = 1;
+                int mediaRows = 1;
+                int mediaTile = kPhotoCardSide;
+                int mediaGridHeight = kPhotoCardSide;
+                int mediaCount = 0;
                 int width = 0;
                 int height = 0;
             };
@@ -1596,7 +1644,8 @@ void renderMain(App &app)
             const int composerHeight =
                 app.composer.preferredHeight(conversationWidth);
             const int messageBottom =
-                composerBottom(app) - composerHeight - 18;
+                composerBottom(app) - composerHeight
+                - attachmentRowHeight(app) - 18;
             const int availableHeight = messageBottom - 112;
             const int maximumBubbleWidth = messageMaximumWidth(app);
             const int wrapWidth = std::max(120, maximumBubbleWidth - 40);
@@ -1612,6 +1661,15 @@ void renderMain(App &app)
                 bubble.photo = iterator->mediaKind == MediaKind::Image
                     || iterator->mediaKind == MediaKind::Video;
                 bubble.media = app.thumbnails.get(iterator->mediaId);
+                bubble.mediaCount = iterator->mediaKind == MediaKind::Image
+                    ? 1 + static_cast<int>(iterator->extraMediaIds.size()) : 1;
+                bubble.mediaColumns = bubble.mediaCount > 1 ? 2 : 1;
+                bubble.mediaRows =
+                    (bubble.mediaCount + bubble.mediaColumns - 1)
+                    / bubble.mediaColumns;
+                bubble.mediaTile = bubble.mediaCount > 1 ? 112 : kPhotoCardSide;
+                bubble.mediaGridHeight = bubble.mediaRows * bubble.mediaTile
+                    + std::max(0, bubble.mediaRows - 1) * 6;
                 const bool visual = bubble.photo || bubble.media;
                 if (!iterator->text.empty() && (!visual || !iterator->mediaOnly)) {
                     bubble.lines = wrapMessageText(app, *iterator, wrapWidth);
@@ -1626,7 +1684,10 @@ void renderMain(App &app)
                     }
                 }
                 int maximumLineWidth =
-                    bubble.photo ? kPhotoCardSide - 16 : bubble.media ? bubble.media->width : 0;
+                    bubble.photo
+                        ? bubble.mediaColumns * bubble.mediaTile
+                            + std::max(0, bubble.mediaColumns - 1) * 6
+                        : bubble.media ? bubble.media->width : 0;
                 if (iterator->reply) {
                     const auto &quote = *iterator->reply;
                     const auto previewWidth = textWidth(app, app.bodyFont, quote.text);
@@ -1642,7 +1703,8 @@ void renderMain(App &app)
                 bubble.width =
                     std::clamp(maximumLineWidth + 40, 140, maximumBubbleWidth);
                 const int mediaHeight =
-                    (bubble.photo ? kPhotoCardSide : bubble.media ? bubble.media->height : 0)
+                    (bubble.photo ? bubble.mediaGridHeight
+                                  : bubble.media ? bubble.media->height : 0)
                     + (visual ? 20 : 0);
                 bubble.statusHeight =
                     iterator->outgoing && iterator->statusVisible
@@ -1750,66 +1812,108 @@ void renderMain(App &app)
                              fitQuoteLine(app, preview, bubble.width - 48));
                 }
                 if (bubble.photo) {
-                    const int x = bubbleX + 10;
-                    const int photoY = contentY + 10;
-                    const qq::ui::ComposerBox card{x, photoY, kPhotoCardSide, kPhotoCardSide};
-                    fillRoundedRect(app, x, photoY, kPhotoCardSide, kPhotoCardSide, 14,
-                                    bubble.media ? kPhotoBackdrop : kSurfaceContainerHighest);
-                    const int centerX = x + kPhotoCardSide / 2;
-                    const int centerY = photoY + kPhotoCardSide / 2;
-                    if (bubble.media) {
-                        advanceMediaFrame(*bubble.media, animationNow);
-                        if (bubble.media->frames.size() > 1) {
-                            app.animatedMedia.push_back(message.mediaId);
+                    if (bubble.mediaCount > 1) {
+                        std::vector<std::uint64_t> mediaIds{message.mediaId};
+                        mediaIds.insert(mediaIds.end(),
+                                        message.extraMediaIds.begin(),
+                                        message.extraMediaIds.end());
+                        const int gridX = bubbleX + 10;
+                        const int gridY = contentY + 10;
+                        for (int index = 0;
+                             index < static_cast<int>(mediaIds.size()); ++index) {
+                            const int column = index % bubble.mediaColumns;
+                            const int row = index / bubble.mediaColumns;
+                            const int tileX =
+                                gridX + column * (bubble.mediaTile + 6);
+                            const int tileY =
+                                gridY + row * (bubble.mediaTile + 6);
+                            const qq::ui::ComposerBox tile{
+                                tileX, tileY, bubble.mediaTile, bubble.mediaTile};
+                            auto *image = app.thumbnails.get(mediaIds[index]);
+                            fillRoundedRect(app, tile.x, tile.y, tile.width,
+                                            tile.height, 12,
+                                            image ? kPhotoBackdrop
+                                                  : kSurfaceContainerHighest);
+                            if (image) {
+                                advanceMediaFrame(*image, animationNow);
+                                if (image->frames.size() > 1) {
+                                    app.animatedMedia.push_back(mediaIds[index]);
+                                }
+                                drawFittedPhoto(
+                                    app, *image,
+                                    {tile.x + 2, tile.y + 2,
+                                     tile.width - 4, tile.height - 4});
+                            }
+                            if (tileY < messageBottom) {
+                                app.photoCards.push_back({
+                                    {tile.x, tile.y, tile.width,
+                                     std::min(tile.height,
+                                              messageBottom - tile.y)},
+                                    mediaIds[index], "", "", MediaKind::Image});
+                            }
                         }
-                        drawFittedPhoto(app, *bubble.media,
-                            {card.x + 3, card.y + 3, card.width - 6, card.height - 6});
-                    } else if (message.mediaKind != MediaKind::Video) {
-                        fillCircle(app, centerX, centerY, 22, kSurfaceContainer);
-                        XSetForeground(app.display, app.gc,
-                                       message.mediaId ? kPrimary : kOnSurfaceVariant);
-                        XDrawLine(app.display, app.canvas, app.gc, centerX, centerY - 8,
-                                  centerX, centerY + 6);
-                        XDrawLine(app.display, app.canvas, app.gc, centerX - 5, centerY + 1,
-                                  centerX, centerY + 6);
-                        XDrawLine(app.display, app.canvas, app.gc, centerX, centerY + 6,
-                                  centerX + 5, centerY + 1);
-                        const bool failed = !message.mediaId
-                            || app.thumbnails.images.contains(message.mediaId);
-                        const std::string hint = !message.mediaId ? "图片不可用"
-                            : failed ? "双击重试" : "正在加载…";
-                        drawText(app, app.bodyFont, app.mutedColor,
-                                 centerX - textWidth(app, app.bodyFont, hint) / 2,
-                                 centerY + 43, hint);
-                    }
-                    if (message.mediaKind == MediaKind::Video) {
-                        fillCircle(app, centerX, centerY, 24, kPrimary);
-                        XSetForeground(app.display, app.gc, kOnPrimary);
-                        XPoint play[] = {
-                            {static_cast<short>(centerX - 6),
-                             static_cast<short>(centerY - 10)},
-                            {static_cast<short>(centerX - 6),
-                             static_cast<short>(centerY + 10)},
-                            {static_cast<short>(centerX + 10),
-                             static_cast<short>(centerY)},
-                        };
-                        XFillPolygon(app.display, app.canvas, app.gc,
-                                     play, 3, Convex, CoordModeOrigin);
-                        if (!bubble.media) {
-                            const std::string hint = message.mediaId
-                                ? "视频封面加载中…" : "双击播放视频";
+                    } else {
+                        const int x = bubbleX + 10;
+                        const int photoY = contentY + 10;
+                        const qq::ui::ComposerBox card{x, photoY, kPhotoCardSide, kPhotoCardSide};
+                        fillRoundedRect(app, x, photoY, kPhotoCardSide, kPhotoCardSide, 14,
+                                        bubble.media ? kPhotoBackdrop : kSurfaceContainerHighest);
+                        const int centerX = x + kPhotoCardSide / 2;
+                        const int centerY = photoY + kPhotoCardSide / 2;
+                        if (bubble.media) {
+                            advanceMediaFrame(*bubble.media, animationNow);
+                            if (bubble.media->frames.size() > 1) {
+                                app.animatedMedia.push_back(message.mediaId);
+                            }
+                            drawFittedPhoto(app, *bubble.media,
+                                {card.x + 3, card.y + 3, card.width - 6, card.height - 6});
+                        } else if (message.mediaKind != MediaKind::Video) {
+                            fillCircle(app, centerX, centerY, 22, kSurfaceContainer);
+                            XSetForeground(app.display, app.gc,
+                                           message.mediaId ? kPrimary : kOnSurfaceVariant);
+                            XDrawLine(app.display, app.canvas, app.gc, centerX, centerY - 8,
+                                      centerX, centerY + 6);
+                            XDrawLine(app.display, app.canvas, app.gc, centerX - 5, centerY + 1,
+                                      centerX, centerY + 6);
+                            XDrawLine(app.display, app.canvas, app.gc, centerX, centerY + 6,
+                                      centerX + 5, centerY + 1);
+                            const bool failed = !message.mediaId
+                                || app.thumbnails.images.contains(message.mediaId);
+                            const std::string hint = !message.mediaId ? "图片不可用"
+                                : failed ? "双击重试" : "正在加载…";
                             drawText(app, app.bodyFont, app.mutedColor,
-                                     centerX
-                                         - textWidth(app, app.bodyFont, hint) / 2,
+                                     centerX - textWidth(app, app.bodyFont, hint) / 2,
                                      centerY + 43, hint);
                         }
-                    }
-                    if (message.mediaId && photoY < messageBottom) {
-                        app.photoCards.push_back({
-                            {x, photoY, kPhotoCardSide,
-                             std::min(kPhotoCardSide, messageBottom - photoY)},
-                            message.mediaId, message.mediaUrl,
-                            message.mediaDownloadUrl, message.mediaKind});
+                        if (message.mediaKind == MediaKind::Video) {
+                            fillCircle(app, centerX, centerY, 24, kPrimary);
+                            XSetForeground(app.display, app.gc, kOnPrimary);
+                            XPoint play[] = {
+                                {static_cast<short>(centerX - 6),
+                                 static_cast<short>(centerY - 10)},
+                                {static_cast<short>(centerX - 6),
+                                 static_cast<short>(centerY + 10)},
+                                {static_cast<short>(centerX + 10),
+                                 static_cast<short>(centerY)},
+                            };
+                            XFillPolygon(app.display, app.canvas, app.gc,
+                                         play, 3, Convex, CoordModeOrigin);
+                            if (!bubble.media) {
+                                const std::string hint = message.mediaId
+                                    ? "视频封面加载中…" : "双击播放视频";
+                                drawText(app, app.bodyFont, app.mutedColor,
+                                         centerX
+                                             - textWidth(app, app.bodyFont, hint) / 2,
+                                         centerY + 43, hint);
+                            }
+                        }
+                        if (message.mediaId && photoY < messageBottom) {
+                            app.photoCards.push_back({
+                                {x, photoY, kPhotoCardSide,
+                                 std::min(kPhotoCardSide, messageBottom - photoY)},
+                                message.mediaId, message.mediaUrl,
+                                message.mediaDownloadUrl, message.mediaKind});
+                        }
                     }
                 } else if (bubble.media && bubble.media->image) {
                     advanceMediaFrame(*bubble.media, animationNow);
@@ -1838,7 +1942,7 @@ void renderMain(App &app)
                                      triangle, 3, Convex, CoordModeOrigin);
                     }
                 }
-                int textY = contentY + (bubble.photo ? kPhotoCardSide + 38
+                int textY = contentY + (bubble.photo ? bubble.mediaGridHeight + 38
                                        : bubble.media ? bubble.media->height + 38 : 25);
                 for (const auto &line : bubble.lines) {
                     int textX = bubbleX + 18;
@@ -1878,6 +1982,38 @@ void renderMain(App &app)
                  centerY + 30, empty);
     }
 
+    if (!app.attachments.empty()) {
+        for (int index = 0; index < static_cast<int>(app.attachments.size());
+             ++index) {
+            const auto attachment = attachmentBox(app, index);
+            fillRoundedRect(app, attachment.x, attachment.y,
+                            attachment.width, attachment.height, 12,
+                            kSurfaceContainerHigh);
+            if (auto *image =
+                    app.thumbnails.get(app.attachments[index].previewId)) {
+                drawFittedPhoto(app, *image,
+                                {attachment.x + 2, attachment.y + 2,
+                                 attachment.width - 4, attachment.height - 4});
+            }
+            if (app.attachmentHover == index) {
+                const auto remove = attachmentRemoveBox(app, index);
+                fillCircle(app, remove.x + remove.width / 2,
+                           remove.y + remove.height / 2, 9, kError);
+                XSetForeground(app.display, app.gc, kSurface);
+                XSetLineAttributes(app.display, app.gc, 2, LineSolid,
+                                   CapRound, JoinRound);
+                XDrawLine(app.display, app.canvas, app.gc,
+                          remove.x + 5, remove.y + 5,
+                          remove.x + 13, remove.y + 13);
+                XDrawLine(app.display, app.canvas, app.gc,
+                          remove.x + 5, remove.y + 13,
+                          remove.x + 13, remove.y + 5);
+                XSetLineAttributes(app.display, app.gc, 0, LineSolid,
+                                   CapButt, JoinMiter);
+            }
+        }
+    }
+
     const int conversationWidth = composerWidth(app);
     const int composerHeight = app.composer.preferredHeight(conversationWidth);
     const qq::ui::ComposerBox box{composerLeft(app),
@@ -1895,7 +2031,8 @@ void renderMain(App &app)
                       box.y + box.height / 2, kOnSurfaceVariant);
     const auto send = sendButton(app);
     const bool canSend = selected
-        && app.composer.text().find_first_not_of(" \t\n") != std::string::npos;
+        && (app.composer.text().find_first_not_of(" \t\n") != std::string::npos
+            || !app.attachments.empty());
     fillCircle(app, send.x + send.width / 2, send.y + send.height / 2,
                send.width / 2, canSend ? kPrimary : kSurfaceContainerHigh);
     drawSendIcon(app, send.x + send.width / 2, send.y + send.height / 2,
@@ -2154,8 +2291,10 @@ void showPhoto(App &app, const App::PhotoCard &photo)
     viewer.playbackUrl = photo.playbackUrl;
     viewer.kind = photo.kind;
     const bool video = photo.kind == MediaKind::Video;
-    viewer.state = video ? App::PhotoViewer::State::Ready
-                         : App::PhotoViewer::State::Loading;
+    const bool localImage =
+        !video && photo.url.empty() && app.thumbnails.get(photo.id);
+    viewer.state = video || localImage ? App::PhotoViewer::State::Ready
+                                       : App::PhotoViewer::State::Loading;
     const std::string title = video ? "QQ 视频播放" : "QQ 图片预览";
     XStoreName(app.display, viewer.window, title.c_str());
     XChangeProperty(app.display, viewer.window, XInternAtom(app.display, "_NET_WM_NAME", False),
@@ -2184,7 +2323,7 @@ void showPhoto(App &app, const App::PhotoCard &photo)
         } else {
             viewer.videoPlayer->setVolume(viewer.videoVolume);
         }
-    } else {
+    } else if (viewer.state == App::PhotoViewer::State::Loading) {
         loadPhoto(app);
     }
     drawPhotoViewer(app);
@@ -2362,6 +2501,8 @@ void render(App &app)
 void selectChat(App &app, int index)
 {
     if (app.selectedChat != index) {
+        app.attachments.clear();
+        app.attachmentHover = -1;
         if (app.selectedChat >= 0) app.chats[app.selectedChat].draft = app.composer.text();
         app.selectedChat = index;
         app.composer.setText(app.chats[index].draft);
@@ -2374,88 +2515,91 @@ void selectChat(App &app, int index)
 
 void sendComposer(App &app)
 {
-    if (app.selectedChat < 0 || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
-        || app.composer.text().find_first_not_of(" \t\n") == std::string::npos) return;
-    const auto &selected = app.chats[app.selectedChat];
-    const std::uint64_t uin = selected.uin;
-    const std::string uid = selected.uid;
-    const int type = selected.type;
-    const std::string text = app.composer.text();
-    if (type != 82 && (type != 166 || uid.empty())) return;
-
-    auto &chat = app.chats[app.selectedChat];
-    const auto now = static_cast<std::int64_t>(std::time(nullptr));
-    ChatItem::Message optimistic;
-    optimistic.outgoing = true;
-    optimistic.fromUin = app.selfUin;
-    optimistic.text = text;
-    optimistic.time = now;
-    optimistic.pending = true;
-    optimistic.statusVisible = true;
-    const std::size_t previousSize = chat.messages.size();
-    chat.history.inserted(previousSize, previousSize);
-    chat.messages.push_back(optimistic);
-    app.messageBytes += optimistic.storageSize();
-    chat.preview = text;
-    chat.lastActivity = now;
-    chat.history.scroll = 0;
-    chat.history.firstVisible = 0;
-    reorderChats(app);
-
-    app.api.sendMessage(uin, uid, text, type);
-    app.composer.setText();
-    app.composer.setFocused(true);
-    app.mainDirty = false;
-    render(app);
-}
-
-void sendPickedImage(App &app, qq::ui::PickedImage image)
-{
     if (app.selectedChat < 0
-        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
-        || image.bytes.empty() || image.width == 0 || image.height == 0) {
+        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()) {
         return;
     }
     const auto &selected = app.chats[app.selectedChat];
     const std::uint64_t uin = selected.uin;
     const std::string uid = selected.uid;
     const int type = selected.type;
+    const std::string text = app.composer.text();
     if (type != 82 && (type != 166 || uid.empty())) return;
+    const bool hasText =
+        text.find_first_not_of(" \t\n") != std::string::npos;
+    if (!hasText && app.attachments.empty()) return;
 
-    auto thumbnail = makeMediaImage(app, image.bytes);
-    if (!thumbnail) return;
-    const std::uint64_t id = ++app.nextMediaId;
-    const bool animated = thumbnail->frames.size() > 1;
-    app.thumbnails.store(id, std::move(thumbnail));
-
-    auto &chat = app.chats[app.selectedChat];
+    const auto chat = findChat(app, uin, type);
+    if (chat == app.chats.end()) return;
     const auto now = static_cast<std::int64_t>(std::time(nullptr));
     ChatItem::Message optimistic;
     optimistic.outgoing = true;
     optimistic.fromUin = app.selfUin;
-    optimistic.text = "[图片]";
+    optimistic.text = hasText ? text : "[图片]";
     optimistic.time = now;
-    optimistic.mediaKind = MediaKind::Image;
-    optimistic.mediaId = id;
-    optimistic.mediaOnly = true;
-    optimistic.mediaAnimated = animated;
     optimistic.pending = true;
     optimistic.statusVisible = true;
-    optimistic.localId = id;
-    const std::size_t previousSize = chat.messages.size();
-    chat.history.inserted(previousSize, previousSize);
-    chat.messages.push_back(optimistic);
+
+    std::vector<QqLoginApi::ImageSend> outgoingImages;
+    if (!app.attachments.empty()) {
+        std::vector<std::uint64_t> ids;
+        ids.reserve(app.attachments.size());
+        outgoingImages.reserve(app.attachments.size());
+        for (auto &attachment : app.attachments) {
+            ids.push_back(attachment.previewId);
+            outgoingImages.push_back({
+                std::move(attachment.image.bytes),
+                attachment.image.width,
+                attachment.image.height,
+                attachment.image.pictureFormat,
+            });
+        }
+        optimistic.mediaKind = MediaKind::Image;
+        optimistic.mediaId = ids.front();
+        optimistic.extraMediaIds.assign(ids.begin() + 1, ids.end());
+        optimistic.mediaOnly = !hasText;
+        optimistic.localId = ids.front();
+        if (const auto *thumbnail = app.thumbnails.get(ids.front())) {
+            optimistic.mediaAnimated = thumbnail->frames.size() > 1;
+        }
+    }
+    app.attachments.clear();
+    app.attachmentHover = -1;
+
+    const std::size_t previousSize = chat->messages.size();
+    chat->history.inserted(previousSize, previousSize);
+    chat->messages.push_back(optimistic);
     app.messageBytes += optimistic.storageSize();
-    chat.preview = "[图片]";
-    chat.lastActivity = now;
-    chat.history.scroll = 0;
-    chat.history.firstVisible = 0;
+    chat->preview = optimistic.text;
+    chat->lastActivity = now;
+    chat->history.scroll = 0;
+    chat->history.firstVisible = 0;
     reorderChats(app);
 
-    app.api.sendImage(
-        uin, uid, std::move(image.bytes), type, image.width, image.height,
-        image.pictureFormat, id);
+    if (!outgoingImages.empty()) {
+        app.api.sendBatch(uin, uid, hasText ? text : "", std::move(outgoingImages),
+                          type, optimistic.localId);
+    } else if (hasText) {
+        app.api.sendMessage(uin, uid, text, type);
+    }
+    app.composer.setText();
+    app.composer.setFocused(true);
     app.mainDirty = false;
+    render(app);
+}
+
+void stagePickedImages(App &app, std::vector<qq::ui::PickedImage> images)
+{
+    for (auto &image : images) {
+        if (app.attachments.size() >= 8) break;
+        auto thumbnail = makeMediaImage(app, image.bytes);
+        if (!thumbnail) continue;
+        const std::uint64_t id = ++app.nextMediaId;
+        app.thumbnails.store(id, std::move(thumbnail));
+        app.attachments.push_back({std::move(image), id});
+    }
+    if (app.attachments.empty()) return;
+    app.attachmentHover = -1;
     render(app);
 }
 
@@ -2563,7 +2707,7 @@ bool handleFileDropEvent(App &app, const XEvent &event)
         unsigned long count = 0;
         unsigned long remaining = 0;
         unsigned char *data = nullptr;
-        std::optional<qq::ui::PickedImage> image;
+        std::vector<qq::ui::PickedImage> images;
         if (XGetWindowProperty(
                 app.display, app.window, property, 0, 16384, False,
                 AnyPropertyType, &type, &format, &count, &remaining, &data)
@@ -2576,8 +2720,9 @@ bool handleFileDropEvent(App &app, const XEvent &event)
                     uris.substr(start, end == std::string::npos
                                            ? std::string::npos : end - start);
                 if (!uri.empty() && uri.front() != '#') {
-                    image = qq::ui::imageFromUri(uri);
-                    if (image) break;
+                    if (auto image = qq::ui::imageFromUri(uri)) {
+                        images.push_back(std::move(*image));
+                    }
                 }
                 if (end == std::string::npos) break;
                 start = uris.find_first_not_of("\r\n", end);
@@ -2587,9 +2732,9 @@ bool handleFileDropEvent(App &app, const XEvent &event)
         if (data) XFree(data);
         const Window source = app.fileDragSource;
         resetFileDrag(app);
-        sendXdndFinished(app, source, image.has_value());
-        if (image) sendPickedImage(app, std::move(*image));
-        else render(app);
+        sendXdndFinished(app, source, !images.empty());
+        if (images.empty()) render(app);
+        else stagePickedImages(app, std::move(images));
         return true;
     }
     return false;
@@ -3244,7 +3389,9 @@ int main()
                 const KeySym key = XLookupKeysym(&event.xkey, 0);
                 if (key == XK_v || key == XK_V) {
                     if (auto image = qq::ui::clipboardImage()) {
-                        sendPickedImage(app, std::move(*image));
+                        std::vector<qq::ui::PickedImage> images;
+                        images.push_back(std::move(*image));
+                        stagePickedImages(app, std::move(images));
                         continue;
                     }
                 }
@@ -3283,11 +3430,20 @@ int main()
                     render(app);
                     continue;
                 }
+                const int hoveredAttachment =
+                    attachmentAt(app, mouse.x, mouse.y);
+                if (mouse.button == Button1 && hoveredAttachment >= 0
+                    && attachmentRemoveBox(app, hoveredAttachment)
+                           .contains(mouse.x, mouse.y)) {
+                    app.attachments.erase(
+                        app.attachments.begin() + hoveredAttachment);
+                    app.attachmentHover = -1;
+                    render(app);
+                    continue;
+                }
                 if (mouse.button == Button1
                     && attachButton(app).contains(mouse.x, mouse.y)) {
-                    if (auto image = qq::ui::chooseImageFile()) {
-                        sendPickedImage(app, std::move(*image));
-                    }
+                    stagePickedImages(app, qq::ui::chooseImageFiles());
                     render(app);
                     continue;
                 }
@@ -3342,9 +3498,19 @@ int main()
                 if (app.composer.buttonRelease(event.xbutton)) render(app);
             } else if (event.type == MotionNotify && event.xmotion.window == app.window
                        && app.page == Page::Main) {
-                if (app.composer.motion(event.xmotion)) render(app);
+                const int hover = attachmentAt(
+                    app, event.xmotion.x, event.xmotion.y);
+                const bool hoverChanged = hover != app.attachmentHover;
+                app.attachmentHover = hover;
+                if (app.composer.motion(event.xmotion) || hoverChanged) {
+                    render(app);
+                }
             } else if (event.type == LeaveNotify && event.xcrossing.window == app.window) {
                 app.composer.pointerLeft();
+                if (app.attachmentHover != -1) {
+                    app.attachmentHover = -1;
+                    render(app);
+                }
             } else if ((event.type == FocusIn || event.type == FocusOut)
                        && event.xfocus.window == app.window && event.xfocus.detail != NotifyInferior
                        && event.xfocus.mode != NotifyGrab && event.xfocus.mode != NotifyUngrab) {

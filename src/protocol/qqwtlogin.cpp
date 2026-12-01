@@ -1915,6 +1915,59 @@ Bytes buildSendImagePayload(std::uint64_t peerUin, const std::string &peerUid,
     return request.take();
 }
 
+Bytes buildSendBatchPayload(std::uint64_t peerUin, const std::string &peerUid,
+                            const std::string &text,
+                            const std::vector<UploadedImage> &images,
+                            std::uint64_t clientSequence,
+                            std::uint32_t random, bool group)
+{
+    BinaryWriter richText;
+    if (!text.empty()) {
+        BinaryWriter textMessage;
+        writeProtoString(textMessage, 1, text);
+        BinaryWriter element;
+        writeProtoMessage(element, 1, textMessage.data());
+        writeProtoMessage(richText, 2, element.data());
+    }
+    for (const auto &image : images) {
+        BinaryWriter element;
+        if (!image.compat.empty()) {
+            writeProtoMessage(element, group ? 8 : 4, image.compat);
+        }
+        BinaryWriter common;
+        writeProtoUInt(common, 1, 48);
+        writeProtoMessage(common, 2, image.messageInfo);
+        writeProtoUInt(common, 3, group ? 20 : 10);
+        writeProtoMessage(element, 53, common.data());
+        writeProtoMessage(richText, 2, element.data());
+    }
+    BinaryWriter body;
+    writeProtoMessage(body, 1, richText.data());
+    BinaryWriter routing;
+    if (group) {
+        BinaryWriter groupRoute;
+        writeProtoUInt(groupRoute, 1, peerUin);
+        writeProtoMessage(routing, 2, groupRoute.data());
+    } else {
+        BinaryWriter c2c;
+        writeProtoUInt(c2c, 1, peerUin);
+        writeProtoString(c2c, 2, peerUid);
+        writeProtoMessage(routing, 1, c2c.data());
+    }
+    BinaryWriter content;
+    writeProtoUInt(content, 1, 1);
+    writeProtoUInt(content, 2, 0);
+    writeProtoUInt(content, 3, 0);
+    writeProtoUInt(content, 4, 0);
+    BinaryWriter request;
+    writeProtoMessage(request, 1, routing.data());
+    writeProtoMessage(request, 2, content.data());
+    writeProtoMessage(request, 3, body.data());
+    writeProtoUInt(request, 4, clientSequence);
+    writeProtoUInt(request, 5, random);
+    return request.take();
+}
+
 std::uint64_t sendImagePayload(Session &session, std::uint64_t peerUin,
                                const std::string &peerUid,
                                const Bytes &image, bool group,
@@ -2553,6 +2606,56 @@ std::uint64_t Session::sendGroupImageMessage(
 {
     return sendImagePayload(*this, groupUin, "", image, true,
                             width, height, pictureFormat);
+}
+
+std::uint64_t Session::sendBatchMessage(
+    std::uint64_t peerUin, const std::string &peerUid,
+    const std::string &text, const std::vector<ImageAttachment> &images,
+    int type)
+{
+    const bool group = type == 82;
+    if (peerUin == 0 || images.empty() || (!group && peerUid.empty())) {
+        throw std::invalid_argument("invalid QQ batch message");
+    }
+    std::vector<UploadedImage> uploaded;
+    uploaded.reserve(images.size());
+    for (const auto &image : images) {
+        uploaded.push_back(uploadImage(
+            *this, peerUin, peerUid, image.bytes, type,
+            image.width, image.height, image.pictureFormat));
+    }
+    const Bytes randomBytes = crypto::randomBytes(4);
+    const std::uint32_t random =
+        (static_cast<std::uint32_t>(randomBytes[0]) << 24)
+        | (static_cast<std::uint32_t>(randomBytes[1]) << 16)
+        | (static_cast<std::uint32_t>(randomBytes[2]) << 8) | randomBytes[3];
+    const std::uint64_t clientSequence =
+        (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
+    const Bytes payload = buildSendBatchPayload(
+        peerUin, peerUid, text, uploaded, clientSequence, random, group);
+    const Bytes response =
+        requestService("MessageSvc.PbSendMsg", payload);
+    std::int32_t result = 0;
+    std::string error;
+    std::uint64_t sequence = clientSequence;
+    for (const auto &field : parseProtoFields(response)) {
+        if (field.number == 1 && field.wire == 0) {
+            result = static_cast<std::int32_t>(field.value);
+        } else if (field.number == 2 && field.wire == 2) {
+            error.assign(field.data.begin(), field.data.end());
+        } else if (field.number == 11 && field.wire == 0) {
+            sequence = field.value;
+        } else if (field.number == 14 && field.wire == 0 && field.value != 0) {
+            sequence = field.value;
+        }
+    }
+    if (result != 0) {
+        throw std::runtime_error(error.empty()
+                                     ? "QQ batch send failed: "
+                                           + std::to_string(result)
+                                     : error);
+    }
+    return sequence;
 }
 
 Bytes buildDirectHistoryRequest(const std::string &peerUid, HistoryCursor cursor,
