@@ -168,6 +168,7 @@ struct ChatItem
         std::uint64_t sequence = 0;
         std::vector<qq::FaceSpan> faces;
         std::optional<qq::ReplyQuote> reply;
+        bool pending = false;
         std::size_t storageSize() const
         {
             return 2 * sizeof(Message) + senderName.capacity()
@@ -2306,11 +2307,36 @@ void sendComposer(App &app)
 {
     if (app.selectedChat < 0 || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
         || app.composer.text().find_first_not_of(" \t\n") == std::string::npos) return;
-    const auto &chat = app.chats[app.selectedChat];
-    if (chat.type != 82 && (chat.type != 166 || chat.uid.empty())) return;
-    app.api.sendMessage(chat.uin, chat.uid, app.composer.text(), chat.type);
+    const auto &selected = app.chats[app.selectedChat];
+    const std::uint64_t uin = selected.uin;
+    const std::string uid = selected.uid;
+    const int type = selected.type;
+    const std::string text = app.composer.text();
+    if (type != 82 && (type != 166 || uid.empty())) return;
+
+    auto &chat = app.chats[app.selectedChat];
+    const auto now = static_cast<std::int64_t>(std::time(nullptr));
+    ChatItem::Message optimistic;
+    optimistic.outgoing = true;
+    optimistic.fromUin = app.selfUin;
+    optimistic.text = text;
+    optimistic.time = now;
+    optimistic.pending = true;
+    const std::size_t previousSize = chat.messages.size();
+    chat.history.inserted(previousSize, previousSize);
+    chat.messages.push_back(optimistic);
+    app.messageBytes += optimistic.storageSize();
+    chat.preview = text;
+    chat.lastActivity = now;
+    chat.history.scroll = 0;
+    chat.history.firstVisible = 0;
+    reorderChats(app);
+
+    app.api.sendMessage(uin, uid, text, type);
     app.composer.setText();
     app.composer.setFocused(true);
+    app.mainDirty = false;
+    render(app);
 }
 
 void setWindowTitle(App &app, const std::string &title)
@@ -2605,16 +2631,33 @@ int main()
             [](std::int64_t latest, const ChatItem::Message &message) {
                 return latest < message.time;
             });
-        const bool duplicate = std::any_of(
-            near, until,
-            [&](const ChatItem::Message &message) {
-                if (message.outgoing != outgoing || message.fromUin != fromUin
-                    || message.text != text || message.faces != faces || message.reply != reply
-                    || message.mediaUrl != mediaUrl
-                    || message.mediaDownloadUrl != mediaDownloadUrl) return false;
-                if (message.sequence && sequence) return message.sequence == sequence;
-                return true;
-            });
+        ChatItem::Message *optimistic = nullptr;
+        if (outgoing && !history) {
+            const auto pending = std::find_if(
+                iterator->messages.rbegin(), iterator->messages.rend(),
+                [&](const ChatItem::Message &message) {
+                    return message.pending && message.outgoing
+                        && message.fromUin == fromUin
+                        && message.text == text;
+                });
+            if (pending != iterator->messages.rend()) optimistic = &*pending;
+        }
+        const bool duplicate = optimistic
+            || std::any_of(
+                near, until,
+                [&](const ChatItem::Message &message) {
+                    if (message.outgoing != outgoing || message.fromUin != fromUin
+                        || message.text != text || message.faces != faces
+                        || message.reply != reply
+                        || message.mediaUrl != mediaUrl
+                        || message.mediaDownloadUrl != mediaDownloadUrl) return false;
+                    if (message.sequence && sequence) return message.sequence == sequence;
+                    return true;
+                });
+        if (optimistic) {
+            optimistic->pending = false;
+            if (sequence) optimistic->sequence = sequence;
+        }
         if (!duplicate) {
             std::string sender = senderName;
             if (sender.empty()) {
