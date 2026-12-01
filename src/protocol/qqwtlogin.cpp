@@ -126,13 +126,16 @@ void writeProtoUInt(BinaryWriter &writer, int field, std::uint64_t value)
     writeProtoVarint(writer, value);
 }
 
-Bytes buildQrExtInfo(const std::string &deviceType, const std::string &deviceName)
+Bytes buildQrExtInfo(const AppInfo &appInfo, const std::string &deviceName)
 {
     BinaryWriter devInfo;
-    writeProtoString(devInfo, 1, deviceType);
+    writeProtoString(devInfo, 1, appInfo.os);
     writeProtoString(devInfo, 2, deviceName);
 
     BinaryWriter genInfo;
+    writeProtoUInt(genInfo, 1, appInfo.platformType);
+    writeProtoUInt(genInfo, 2, appInfo.appClientVersion);
+    writeProtoUInt(genInfo, 3, appInfo.platformAppId);
     writeProtoUInt(genInfo, 6, 1);
 
     BinaryWriter result;
@@ -326,7 +329,7 @@ Bytes buildQrTlvs(const AppInfo &appInfo, const SessionState &state)
     const Bytes versionBytes = version.take();
     entries.push_back({0x35, versionBytes});
     entries.push_back({0x66, versionBytes});
-    entries.push_back({0xd1, buildQrExtInfo(appInfo.os, state.deviceName)});
+    entries.push_back({0xd1, buildQrExtInfo(appInfo, state.deviceName)});
     return buildTlvCollection(entries);
 }
 

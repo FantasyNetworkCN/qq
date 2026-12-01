@@ -93,6 +93,9 @@ void testPacket()
 void testWtLoginShape()
 {
     qq::wtlogin::AppInfo app;
+    require(app.currentVersion == "3.2.35-54395", "Linux client version mismatch");
+    require(app.appClientVersion == 54395, "app client version mismatch");
+    require(app.platformAppId == 537391511, "Linux platform app id mismatch");
     qq::wtlogin::SessionState state;
     state.guid = qq::crypto::randomBytes(16);
     state.randomKey = qq::crypto::randomBytes(16);
@@ -109,6 +112,73 @@ void testWtLoginShape()
             "WTLogin version mismatch");
     require(((request[5] << 8) | request[6]) == 0x0812,
             "WTLogin command mismatch");
+
+    qq::BinaryReader reader(request);
+    reader.readU8();
+    reader.readU16();
+    reader.readU16();
+    reader.readU16();
+    reader.readU16();
+    reader.readU32();
+    reader.readU8();
+    reader.readU8();
+    reader.readU32();
+    reader.readU8();
+    reader.readU16();
+    reader.readU16();
+    reader.readU32();
+    reader.readU8();
+    reader.readU8();
+    reader.skip(16);
+    reader.readU16();
+    reader.readBytes(reader.readU16());
+    auto encrypted = reader.readBytes(reader.remaining());
+    encrypted.pop_back();
+    const auto inner = qq::crypto::teaDecrypt(encrypted, state.shareKey);
+    qq::BinaryReader innerReader(inner);
+    innerReader.readU8();
+    innerReader.readU16();
+    innerReader.readU32();
+    innerReader.readU32();
+    innerReader.readBytes(innerReader.readU16());
+    innerReader.readBytes(innerReader.readU8());
+    auto body = innerReader.readBytes(innerReader.remaining());
+    qq::BinaryReader bodyReader(body);
+    bodyReader.readU32();
+    bodyReader.readU8();
+    bodyReader.readU16();
+    require(bodyReader.readU16() == 0x31, "QR trans_emp command mismatch");
+    bodyReader.skip(21);
+    bodyReader.readU8();
+    bodyReader.readU16();
+    bodyReader.readU16();
+    bodyReader.readU32();
+    bodyReader.readU64();
+    bodyReader.readU16();
+    bodyReader.readU32();
+    bodyReader.readU64();
+    bodyReader.readU8();
+    bodyReader.readBytes(bodyReader.readU16());
+    const auto tlvs = bodyReader.readBytes(bodyReader.remaining());
+    qq::BinaryReader tlvReader(tlvs);
+    const std::uint16_t count = tlvReader.readU16();
+    std::vector<std::uint8_t> qrExtInfo;
+    for (std::uint16_t i = 0; i < count; ++i) {
+        const std::uint16_t tag = tlvReader.readU16();
+        const auto value = tlvReader.readBytes(tlvReader.readU16());
+        if (tag == 0xd1) qrExtInfo = value;
+    }
+    require(!qrExtInfo.empty(), "QR extension info is missing");
+    const std::vector<std::uint8_t> versionMarker =
+        {0x10, 0xfb, 0xa8, 0x03};
+    const std::vector<std::uint8_t> appIdMarker =
+        {0x18, 0x97, 0xe3, 0x9f, 0x80, 0x02};
+    require(std::search(qrExtInfo.begin(), qrExtInfo.end(),
+                        versionMarker.begin(), versionMarker.end()) != qrExtInfo.end(),
+            "QR extension client version is missing");
+    require(std::search(qrExtInfo.begin(), qrExtInfo.end(),
+                        appIdMarker.begin(), appIdMarker.end()) != qrExtInfo.end(),
+            "QR extension platform app id is missing");
 }
 
 void testQrPng()
