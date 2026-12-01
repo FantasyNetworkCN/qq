@@ -37,7 +37,7 @@ public:
     using GroupCallback =
         std::function<void(std::uint64_t, const std::string &)>;
     using AvatarCallback =
-        std::function<void(std::uint64_t, std::vector<std::uint8_t>)>;
+        std::function<void(std::uint64_t, int, std::vector<std::uint8_t>)>;
     using ContactsDoneCallback =
         std::function<void(std::size_t, const std::string &)>;
     using MessageCallback = std::function<void(

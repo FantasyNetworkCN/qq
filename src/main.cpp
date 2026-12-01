@@ -94,7 +94,8 @@ struct App
     XImage *qrImage = nullptr;
     std::vector<uint32_t> qrPixels;
     std::vector<std::unique_ptr<AvatarImage>> avatarStorage;
-    std::unordered_map<std::uint64_t, AvatarImage *> avatars;
+    std::unordered_map<std::uint64_t, AvatarImage *> userAvatars;
+    std::unordered_map<std::uint64_t, AvatarImage *> groupAvatars;
     std::unordered_map<int, Pixmap> avatarMasks;
     AvatarImage *selfAvatar = nullptr;
     struct ContactInfo
@@ -110,12 +111,18 @@ struct App
     bool contactsLoaded = false;
     std::string syncMessage = "正在同步会话…";
     std::string composer;
+    std::string clipboardText;
+    bool clipboardPasteFallback = false;
     std::string title = "QQ 客户端扫码登录";
     std::string status = "正在加载客户端二维码…";
     std::string accountUin;
     std::uint64_t selfUin = 0;
     std::string deviceName;
     Atom wmDeleteWindow = None;
+    Atom clipboardAtom = None;
+    Atom primaryAtom = None;
+    Atom utf8StringAtom = None;
+    Atom selectionProperty = None;
     Page page = Page::Login;
     QqLoginApi api;
 };
@@ -127,6 +134,13 @@ std::vector<ChatItem>::iterator findChat(App &app, std::uint64_t uin, int type)
         [uin, type](const ChatItem &chat) {
             return chat.uin == uin && chat.type == type;
         });
+}
+
+AvatarImage *avatarFor(App &app, std::uint64_t uin, int type)
+{
+    const auto &avatars = type == 82 ? app.groupAvatars : app.userAvatars;
+    const auto iterator = avatars.find(uin);
+    return iterator == avatars.end() ? nullptr : iterator->second;
 }
 
 void reorderChats(App &app)
@@ -255,6 +269,66 @@ void drawText(App &app, XftFont *font, XftColor &color, int x, int y, const std:
         }
     }
     flush(text.size());
+}
+
+void eraseLastUtf8(std::string &text)
+{
+    if (text.empty()) return;
+    std::size_t offset = text.size() - 1;
+    while (offset > 0
+           && (static_cast<std::uint8_t>(text[offset]) & 0xc0) == 0x80) {
+        --offset;
+    }
+    text.erase(offset);
+}
+
+void copyComposerToClipboard(App &app)
+{
+    if (app.composer.empty()) return;
+    app.clipboardText = app.composer;
+    XSetSelectionOwner(app.display, app.clipboardAtom, app.window, CurrentTime);
+}
+
+void handleSelectionRequest(App &app, const XSelectionRequestEvent &request)
+{
+    XSelectionEvent response{};
+    response.type = SelectionNotify;
+    response.display = request.display;
+    response.requestor = request.requestor;
+    response.selection = request.selection;
+    response.target = request.target;
+    response.property = None;
+    response.time = request.time;
+
+    Atom property = request.property;
+    if (property == None) property = request.target;
+    if (request.target == XA_STRING || request.target == app.utf8StringAtom) {
+        const Atom type =
+            request.target == app.utf8StringAtom ? app.utf8StringAtom : XA_STRING;
+        XChangeProperty(app.display, request.requestor, property, type, 8,
+                        PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(
+                            app.clipboardText.data()),
+                        static_cast<int>(app.clipboardText.size()));
+        response.property = property;
+    } else {
+        const Atom supported[] = {app.utf8StringAtom, XA_STRING};
+        XChangeProperty(app.display, request.requestor, property, XA_ATOM, 32,
+                        PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(supported), 2);
+        response.property = property;
+    }
+    XSendEvent(app.display, request.requestor, False, NoEventMask,
+               reinterpret_cast<XEvent *>(&response));
+    XFlush(app.display);
+}
+
+void requestClipboardPaste(App &app)
+{
+    app.clipboardPasteFallback = false;
+    XConvertSelection(app.display, app.clipboardAtom, app.utf8StringAtom,
+                      app.selectionProperty, app.window, CurrentTime);
+    XFlush(app.display);
 }
 
 void drawCenteredText(App &app, XftFont *font, XftColor &color, int y, const std::string &text)
@@ -692,7 +766,8 @@ void showMainPage(App &app, const std::string &loginPayload)
 bool initX11(App &app)
 {
     std::setlocale(LC_ALL, "");
-    XSetLocaleModifiers("");
+    const char *inputModifiers = std::getenv("XMODIFIERS");
+    XSetLocaleModifiers(inputModifiers && *inputModifiers ? inputModifiers : "");
     app.display = XOpenDisplay(nullptr);
     if (!app.display) {
         return false;
@@ -751,16 +826,26 @@ bool initX11(App &app)
                     XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<unsigned char *>(icon.data()),
                     static_cast<int>(icon.size()));
-    XSelectInput(app.display, app.window,
-                 ExposureMask | ButtonPressMask | KeyPressMask | StructureNotifyMask);
+    app.clipboardAtom = XInternAtom(app.display, "CLIPBOARD", False);
+    app.primaryAtom = XInternAtom(app.display, "PRIMARY", False);
+    app.utf8StringAtom = XInternAtom(app.display, "UTF8_STRING", False);
+    app.selectionProperty =
+        XInternAtom(app.display, "QQ_SELECTION", False);
     app.inputMethod = XOpenIM(app.display, nullptr, nullptr, nullptr);
+    unsigned long inputEvents = KeyPressMask | KeyReleaseMask;
     if (app.inputMethod) {
         app.inputContext = XCreateIC(
             app.inputMethod, XNInputStyle,
             XIMPreeditNothing | XIMStatusNothing, XNClientWindow,
             app.window, XNFocusWindow, app.window, nullptr);
-        if (app.inputContext) XSetICFocus(app.inputContext);
+        if (app.inputContext) {
+            XGetICValues(app.inputContext, XNFilterEvents, &inputEvents, nullptr);
+            XSetICFocus(app.inputContext);
+        }
     }
+    XSelectInput(app.display, app.window,
+                 ExposureMask | ButtonPressMask | FocusChangeMask
+                     | StructureNotifyMask | inputEvents);
     app.gc = XCreateGC(app.display, app.window, 0, nullptr);
     app.textDraw = XftDrawCreate(app.display, app.window, app.visual, app.colormap);
     app.titleFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=18:weight=bold");
@@ -830,8 +915,9 @@ int main()
         app.contacts[uin] = {uid, name};
         if (!uid.empty()) app.uidToUin[uid] = uin;
         for (auto &chat : app.chats) {
-            if (chat.uin != uin) continue;
+            if (chat.uin != uin || chat.type != 166) continue;
             if (chat.uid.empty()) chat.uid = uid;
+            if (!chat.avatar) chat.avatar = avatarFor(app, uin, 166);
             if (chat.name.empty()
                 || chat.name == (chat.type == 82 ? "群聊 " + std::to_string(uin)
                                                   : "QQ " + std::to_string(uin))) {
@@ -842,20 +928,23 @@ int main()
     app.api.onGroup = [&app](std::uint64_t uin, const std::string &name) {
         app.contacts[uin] = {"", name};
         for (auto &chat : app.chats) {
-            if (chat.type == 82 && chat.uin == uin) chat.name = name;
+            if (chat.type == 82 && chat.uin == uin) {
+                chat.name = name;
+                if (!chat.avatar) chat.avatar = avatarFor(app, uin, 82);
+            }
         }
     };
-    app.api.onAvatar = [&app](std::uint64_t uin,
+    app.api.onAvatar = [&app](std::uint64_t uin, int type,
                               std::vector<std::uint8_t> encoded) {
         AvatarImage *avatar = makeAvatar(app, encoded);
         if (!avatar) return;
-        app.avatars[uin] = avatar;
-        if (!app.accountUin.empty()
+        (type == 82 ? app.groupAvatars : app.userAvatars)[uin] = avatar;
+        if (type == 166 && !app.accountUin.empty()
             && std::to_string(uin) == app.accountUin) {
             app.selfAvatar = avatar;
         }
         for (auto &chat : app.chats) {
-            if (chat.uin == uin) chat.avatar = avatar;
+            if (chat.uin == uin && chat.type == type) chat.avatar = avatar;
         }
     };
     app.api.onContactsDone = [&app](std::size_t count,
@@ -894,7 +983,8 @@ int main()
                 name = (type == 82 ? "群聊 " : "QQ ") + std::to_string(chatUin);
             }
             app.chats.push_back(
-                ChatItem{chatUin, uid, name, nullptr, type, "", {}, time});
+                ChatItem{chatUin, uid, name, avatarFor(app, chatUin, type),
+                         type, "", {}, time});
             iterator = std::prev(app.chats.end());
         }
         if (!chatName.empty()) iterator->name = chatName;
@@ -942,7 +1032,8 @@ int main()
                     + std::to_string(uin);
             }
             app.chats.push_back(
-                ChatItem{uin, uid, display, nullptr, type, "", {}, time});
+                ChatItem{uin, uid, display, avatarFor(app, uin, type),
+                         type, "", {}, time});
             iterator = std::prev(app.chats.end());
         }
         if (iterator->uid.empty()) {
@@ -982,7 +1073,8 @@ int main()
                 name = (type == 82 ? "群聊 " : "QQ ") + std::to_string(uin);
             }
             app.chats.push_back(ChatItem{
-                uin, resolvedUid, name, nullptr, type, "", {}, 0, true, order});
+                uin, resolvedUid, name, avatarFor(app, uin, type),
+                type, "", {}, 0, true, order});
             iterator = std::prev(app.chats.end());
         } else {
             iterator->pinned = true;
@@ -1012,9 +1104,18 @@ int main()
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
+            const Bool filtered = XFilterEvent(&event, app.window);
+            if (filtered) continue;
             if (event.type == Expose && event.xexpose.count == 0) {
                 render(app);
+            } else if (event.type == MapNotify) {
+                XSetInputFocus(app.display, app.window, RevertToParent,
+                               CurrentTime);
+                if (app.inputContext) XSetICFocus(app.inputContext);
             } else if (event.type == ButtonPress) {
+                XSetInputFocus(app.display, app.window, RevertToParent,
+                               CurrentTime);
+                if (app.inputContext) XSetICFocus(app.inputContext);
                 if (app.page == Page::Login) {
                     if (event.xbutton.x >= 140 && event.xbutton.x <= 280
                         && event.xbutton.y >= 458 && event.xbutton.y <= 496) {
@@ -1043,7 +1144,8 @@ int main()
                             render(app);
                         }
                     }
-                } else if (event.xbutton.x >= kMainWidth - 112
+                } else if (event.xbutton.button == Button1
+                           && event.xbutton.x >= kMainWidth - 112
                            && event.xbutton.x <= kMainWidth - 28
                            && event.xbutton.y >= kMainHeight - 58
                            && event.xbutton.y <= kMainHeight - 16) {
@@ -1060,10 +1162,71 @@ int main()
                     }
                     render(app);
                 }
+            } else if (event.type == FocusIn) {
+                if (app.inputContext) XSetICFocus(app.inputContext);
+            } else if (event.type == FocusOut) {
+                if (app.inputContext) XUnsetICFocus(app.inputContext);
+            } else if (event.type == SelectionRequest) {
+                handleSelectionRequest(app, event.xselectionrequest);
+            } else if (event.type == SelectionNotify) {
+                if (event.xselection.requestor == app.window) {
+                    Atom type = None;
+                    int format = 0;
+                    unsigned long count = 0;
+                    unsigned long remaining = 0;
+                    unsigned char *data = nullptr;
+                    if (event.xselection.property != None
+                        && XGetWindowProperty(
+                               app.display, app.window,
+                               event.xselection.property, 0,
+                               1024 * 1024, False, AnyPropertyType, &type,
+                               &format, &count, &remaining, &data)
+                               == Success
+                        && data) {
+                        if (format == 8
+                            && (type == app.utf8StringAtom
+                                || type == XA_STRING)) {
+                            app.composer.append(
+                                reinterpret_cast<char *>(data), count);
+                            app.composer.erase(
+                                std::remove(app.composer.begin(),
+                                            app.composer.end(), '\0'),
+                                app.composer.end());
+                            render(app);
+                        }
+                        XFree(data);
+                        XDeleteProperty(app.display, app.window,
+                                        event.xselection.property);
+                    } else if (!app.clipboardPasteFallback) {
+                        app.clipboardPasteFallback = true;
+                        XConvertSelection(app.display, app.primaryAtom,
+                                          app.utf8StringAtom,
+                                          app.selectionProperty, app.window,
+                                          CurrentTime);
+                        XFlush(app.display);
+                    }
+                }
             } else if (event.type == KeyPress) {
                 KeySym key = XLookupKeysym(&event.xkey, 0);
-                if (key == XK_Escape) {
+                const bool control =
+                    (event.xkey.state & ControlMask) != 0;
+                const bool alt = (event.xkey.state & Mod1Mask) != 0;
+                if (app.page == Page::Main && control
+                    && (key == XK_q || key == XK_Q)) {
                     running = false;
+                } else if (app.page == Page::Main && control
+                    && (key == XK_v || key == XK_V)) {
+                    requestClipboardPaste(app);
+                } else if (app.page == Page::Main && control
+                           && (key == XK_c || key == XK_C)) {
+                    copyComposerToClipboard(app);
+                } else if (key == XK_Escape) {
+                    if (app.page == Page::Main) {
+                        app.composer.clear();
+                        render(app);
+                    } else {
+                        running = false;
+                    }
                 } else if (app.page == Page::Main) {
                     if (key == XK_Return || key == XK_KP_Enter) {
                         if (!app.composer.empty() && app.selectedChat >= 0
@@ -1079,21 +1242,35 @@ int main()
                         }
                         render(app);
                     } else if (key == XK_BackSpace) {
-                        if (!app.composer.empty()) app.composer.pop_back();
+                        eraseLastUtf8(app.composer);
                         render(app);
-                    } else {
-                        char text[64]{};
+                    } else if (!control && !alt) {
+                        char text[256]{};
                         KeySym ignored = NoSymbol;
                         Status status = 0;
-                        const int length = app.inputContext
+                        int length = app.inputContext
                             ? Xutf8LookupString(app.inputContext, &event.xkey,
                                                 text, sizeof(text) - 1,
                                                 &ignored, &status)
                             : XLookupString(&event.xkey, text,
                                             sizeof(text) - 1, &ignored,
                                             nullptr);
-                        if (length > 0 && status != XBufferOverflow) {
-                            app.composer.append(text, static_cast<std::size_t>(length));
+                        std::string dynamicText;
+                        if (status == XBufferOverflow && length > 0) {
+                            dynamicText.resize(static_cast<std::size_t>(length) + 1);
+                            length = Xutf8LookupString(
+                                app.inputContext, &event.xkey,
+                                dynamicText.data(),
+                                static_cast<int>(dynamicText.size()), &ignored,
+                                &status);
+                        }
+                        const char *committed = dynamicText.empty()
+                            ? text : dynamicText.data();
+                        if (length > 0 && status != XBufferOverflow
+                            && status != XLookupNone
+                            && status != XLookupKeySym) {
+                            app.composer.append(
+                                committed, static_cast<std::size_t>(length));
                             render(app);
                         }
                     }

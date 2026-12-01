@@ -382,12 +382,13 @@ void QqLoginApi::readEvents()
                 if (onGroup) onGroup(uin, std::string(fields[2]));
             } catch (const std::exception &) {
             }
-        } else if (kind == "avatar" && fields.size() >= 3) {
+        } else if (kind == "avatar" && fields.size() >= 4) {
             try {
                 const std::uint64_t uin =
                     std::stoull(std::string(fields[1]));
+                const int type = std::stoi(std::string(fields[2]));
                 if (onAvatar) {
-                    onAvatar(uin, decodeBase64(std::string(fields[2])));
+                    onAvatar(uin, type, decodeBase64(std::string(fields[3])));
                 }
             } catch (const std::exception &) {
             }
@@ -588,7 +589,7 @@ void QqLoginApi::syncContacts(std::uint64_t uin)
                   + std::to_string(contacts.size() + groups.size()));
         const auto selfAvatar = qq::avatar::fetchPng(uin);
         if (!selfAvatar.empty()) {
-            emitEvent("avatar\t" + std::to_string(uin) + "\t"
+            emitEvent("avatar\t" + std::to_string(uin) + "\t166\t"
                       + encodeBase64(selfAvatar));
         }
         for (const auto &contact : contacts) {
@@ -724,6 +725,7 @@ void QqLoginApi::requestAvatar(std::uint64_t uin, int type)
         return;
     }
     emitEvent("avatar\t" + std::to_string(uin) + "\t"
+              + std::to_string(type) + "\t"
               + encodeBase64(image));
 }
 
