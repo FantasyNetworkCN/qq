@@ -1386,32 +1386,43 @@ void renderMain(App &app)
             drawAvatar(app, avatarFor(app, chat.uin, chat.type),
                        48, y + 43, 26, chat.name);
             const int titleWidth =
-                kSidebarWidth - 88 - 28 - (time.empty() ? 0 : timeWidth + 14);
+                kSidebarWidth - 88 - 28
+                - (time.empty() ? 0 : timeWidth + 14)
+                - (chat.pinned ? 16 : 0);
             drawText(app, app.titleFont, app.textColor, 88, y + 34,
                      ellipsizeText(app, app.titleFont, chat.name, titleWidth));
             if (!time.empty()) {
                 drawText(app, app.bodyFont, app.mutedColor,
                          kSidebarWidth - 22 - timeWidth, y + 31, time);
             }
-            if (chat.unreadCount > 0) {
-                fillCircle(app, kSidebarWidth - 13, y + 24, 4,
-                           chat.muted ? kOutline : kPrimary);
-            }
-            int previewWidth = kSidebarWidth - 88 - 24;
             if (chat.pinned) {
-                const std::string pinLabel = "置顶";
-                const int labelX = kSidebarWidth - 22 - textWidth(app, app.bodyFont, pinLabel);
-                const int pinX = labelX - 11;
-                drawPinIcon(app, pinX, y + 57, kPrimary);
-                drawText(app, app.bodyFont, app.mutedColor,
-                         labelX, y + 63, pinLabel);
-                previewWidth = pinX - 6 - 12 - 88;
+                const int pinX = time.empty()
+                    ? kSidebarWidth - 34 : kSidebarWidth - 34 - timeWidth;
+                drawPinIcon(app, pinX, y + 28, kPrimary);
             }
+            const bool hasUnread = chat.unreadCount > 0;
+            const std::string unreadText =
+                hasUnread ? std::to_string(chat.unreadCount) : std::string{};
+            const int badgeWidth = hasUnread
+                ? std::max(24, textWidth(app, app.bodyFont, unreadText) + 16)
+                : 0;
+            const int badgeX = kSidebarWidth - 22 - badgeWidth;
+            const int previewWidth = (hasUnread ? badgeX - 8 : kSidebarWidth - 22)
+                - 88;
             const std::string preview = chat.preview.empty()
                 ? (chat.type == 82 ? "暂无群消息" : "暂无消息")
                 : chat.preview;
             drawText(app, app.bodyFont, app.mutedColor, 88, y + 63,
                      ellipsizeText(app, app.bodyFont, preview, previewWidth));
+            if (hasUnread) {
+                fillRoundedRect(app, badgeX, y + 47, badgeWidth, 24, 12,
+                                chat.muted ? kOutlineVariant : kPrimary);
+                drawText(app, app.bodyFont,
+                         chat.muted ? app.textColor : app.onPrimaryColor,
+                         badgeX + (badgeWidth
+                             - textWidth(app, app.bodyFont, unreadText)) / 2,
+                         y + 64, unreadText);
+            }
             if (index != app.selectedChat && index + 1 < end) {
                 XSetForeground(app.display, app.gc, rgb(kOutlineVariant));
                 XDrawLine(app.display, app.canvas, app.gc,
@@ -2372,7 +2383,7 @@ int main()
             app.messageBytes += inserted->storageSize();
             if (!history && !outgoing && !viewingThisChat) {
                 iterator->unreadCount =
-                    std::min(9999, iterator->unreadCount + 1);
+                    std::min(999999, iterator->unreadCount + 1);
                 notifyIncomingMessage(app, *iterator, inserted->senderName,
                                       inserted->text);
             }
@@ -2436,7 +2447,7 @@ int main()
         iterator->lastSequence =
             std::max(iterator->lastSequence, lastSequence);
         iterator->unreadCount = std::max(
-            iterator->unreadCount, std::min(unreadCount, 9999));
+            iterator->unreadCount, std::min(unreadCount, 999999));
         iterator->muted = muted;
         if (!lastText.empty()) iterator->preview = lastText;
         if (app.selectedChat < 0) {
