@@ -5472,7 +5472,7 @@ int main()
     App app;
     if (!initX11(app)) return 1;
     std::fprintf(stderr, "安全签名: %s\n",
-                 qq::security::usingVmSigner() ? "内置 VM 签名" : "内置 HMAC");
+                 qq::security::usingVmSigner() ? "内置 VM 签名" : "签名不可用");
     app.api.onState = [&app](QqLoginApi::State, const std::string &message) {
         app.status = message;
         render(app);

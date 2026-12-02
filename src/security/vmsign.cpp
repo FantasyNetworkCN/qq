@@ -146,13 +146,7 @@ void applyRelocations(std::uint64_t base, const std::vector<unsigned char> &rel)
 bool initialise()
 {
     try {
-        for (const char *library : {"libgnutls.so.30", "libglib-2.0.so.0",
-                                    "libgobject-2.0.so.0", "libgio-2.0.so.0",
-                                    "libuv.so.1", "libnss3.so", "libnspr4.so",
-                                    "libX11.so.6", "libX11-xcb.so.1",
-                                    "libXext.so.6", "libuuid.so.1", "libz.so.1"}) {
-            dlopen(library, RTLD_LAZY | RTLD_GLOBAL | RTLD_NODELETE);
-        }
+        // No external module is loaded: the embedded image is self-contained.
         dl_iterate_phdr(findTlsModule, nullptr);
         const auto image = gunzip(kVmImageGz, kVmImageGzSize);
         const auto rel = gunzip(kVmRelocGz, kVmRelocGzSize);
