@@ -5472,8 +5472,8 @@ int main()
     App app;
     if (!initX11(app)) return 1;
     std::fprintf(stderr, "安全签名: %s\n",
-                 qq::security::signingAvailable() ? "使用本机官方模块"
-                                                  : "未启用（扫码授权将被服务器拒绝）");
+                 qq::security::signingAvailable() ? "内置实现"
+                                                  : "未启用");
     app.api.onState = [&app](QqLoginApi::State, const std::string &message) {
         app.status = message;
         render(app);

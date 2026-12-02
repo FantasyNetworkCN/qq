@@ -7,37 +7,27 @@
 - 原生 X11 登录界面与 libqrencode 二维码渲染
 - 登录成功后切换到 Telegram 风格主界面并展示账号、设备与会话状态
 - 登录后执行在线注册，拉取真实好友会话并通过 QQ 官方头像 CDN 加载头像
-- 在主进程内调用 QQ 3.2.36-55123 原生库计算每个请求的安全签名
+- 在项目内用纯 C++ 计算每个请求的安全签名
 - 登录票据持久化到 `~/.cache/qq-login-api/session.bin`（权限 `0600`）
 
-应用运行时使用一个 C++ 进程。签名依赖通过 `dlopen` 加载，并随构建产物保存在
-`qq-signing/`。该目录中的 `wrapper.node` 是 ELF 原生共享库，项目直接调用其 C++ 签名入口。
-界面、报文构造、TCP 收发和登录状态机由项目自身实现。
-加载签名库前启用 Linux seccomp，禁止创建子进程，允许进程内线程。
+应用运行时使用一个 C++ 进程。安全签名由项目自身实现，不加载任何官方 QQ 二进制，
+不依赖 `wrapper.node`、`qq-signing/` 或 `vendor/`。界面、报文构造、TCP 收发和登录状态机
+均由项目自身实现。
 
 ### 构建
 
 ```bash
-python3 scripts/import_qq_signing.py /path/to/linuxqq_3.2.36-55123_amd64.deb
 cmake -S . -B build -G Ninja
 cmake --build build
 ctest --test-dir build --output-on-failure
 ./build/qq
 ```
 
-导入脚本通过 `dpkg-deb` 读取本地 QQ **3.2.36-55123 amd64** 安装包，不安装或启动官方客户端。
-它校验并提取所需文件到 `vendor/qq-signing/`；二进制不纳入 Git。CLion 刷新 CMake 后会自动
-使用该目录，无需配置 `QQ_SIGNING_APP_DIR`。如果已有匹配版本的解包目录，也可用
-`-DQQ_SIGNING_APP_DIR=/path/to/QQ/resources/app` 显式指定。
-
-不导入也能构建和运行离线协议测试，但无法扫码登录，CTest 不会注册原生签名测试。
-构建时校验所有签名依赖的 SHA-256，运行时再校验原生模块本身。
-分发或移动程序时，将 `qq-signing/`、`qq-faces/` 与可执行文件放在同一目录。
-仓库的 `assets/qq-faces/` 收录 QQ 静态黄豆表情，构建时复制为 `qq-faces/`；运行时不需要安装官方 QQ 或联网加载这些图标。缺少对应图标的表情仍显示 `[表情]`。
+仓库不再包含或导入任何官方安装包文件。`assets/qq-faces/` 收录 QQ 静态黄豆表情，
+构建时复制为 `qq-faces/`；运行时不需要安装官方 QQ 或联网加载这些图标。缺少对应图标的
+表情仍显示 `[表情]`。
 
 构建依赖包括 OpenSSL、X11/Xft、Pango（`pangoxft`）、libpng、libqrencode 和 json-c。
-签名运行时还使用 libgnutls、GLib/GObject/GIO、libuv、NSS 和 NSPR。
-签名状态缓存在进程内，容量上限为 1MiB。`qq-signing/` 属于程序运行依赖。
 
 ### 消息输入框
 
