@@ -173,6 +173,7 @@ struct FileUploadData
     std::uint64_t inode = 0;
     std::vector<std::uint8_t> md5;
     std::vector<std::uint8_t> sha1;
+    std::vector<std::uint8_t> serverSha1;
     std::vector<std::uint8_t> md5First10MiB;
     std::string fileId;
     std::string fileHash;
@@ -180,6 +181,11 @@ struct FileUploadData
     bool exists = false;
     std::string host;
     std::uint16_t port = 0;
+    std::vector<std::string> hosts;
+    std::vector<std::uint16_t> ports;
+    std::string applyIp;
+    std::uint16_t applyPort = 80;
+    std::uint64_t peerUin = 0;
     std::vector<std::uint8_t> uploadKey;
     std::vector<std::uint8_t> ticket;
     std::vector<std::uint8_t> extension;

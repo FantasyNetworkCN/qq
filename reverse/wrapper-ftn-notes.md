@@ -212,3 +212,67 @@ std::string out;
 下一步选择：
 1. 直接移植 `0x690e739` 的函数树（VM 状态机，工作量大）；
 2. 用页面触碰测量 `0x690e739` 真正执行的代码/数据页，把这段实现以嵌入镜像方式编进程序（不含 .so 文件）。
+
+## 官方文件上传抓包（strace，2026-12-03）
+
+官方客户端文件上传**不走 /ftn_handler**，而是：
+
+```
+POST /cgi-bin/httpconn?htcmd=0x6FF0087&uin=...
+DataUp frame: 0x28 | u32 headLen | u32 chunkLen | head | chunk | 0x29
+```
+
+head 关键字段（群文件，814 B 测试文件）：
+
+```
+base:
+  1: 1
+  2: uin
+  3: "PicUp.DataUp"
+  4: 1 (seq)
+  5: 0
+  6: appid
+  7: 16
+  8: 102          # 不是 71
+
+segment:
+  1: 0
+  2: total size
+  3: offset
+  4: length
+  6: 104 B HttpConn ticket
+  8: chunk md5
+  9: file md5
+  10: 0
+  13: 0
+```
+
+extend（370 B）：
+
+```
+1: 100
+2: 1
+100: {
+  100: {100: uin, 200: groupUin, 400: groupUin}
+  200: {
+    100: size
+    200: md5
+    300: sha1
+    400: md5
+    500: 20 B 服务端/累计 sha1（官方样例与文件 sha1 不同）
+    600: fileId
+    700: 101 B uploadKey
+    800: 5242880
+    801: {1: sha1}
+  }
+  300: {100:3, 200:"100", 300:3, 400:"1.1.1", 600:4}
+  400: {100: fileName}
+  500: {200: {1: {1:1, 2:applyIp}, 3: applyPort}}
+}
+```
+
+复现结果：
+
+- 按该格式上传后 **100362 消失，分片返回 0（成功）**，response field9 等于文件大小。
+- `OidbSvcTrpcTcp.0x6d9_4` 仍然返回 `-1002 file not upload complete`。
+- 说明格式正确，剩余问题在“完成状态/feed 请求”这一层。

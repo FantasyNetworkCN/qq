@@ -23,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <utility>
+#include <thread>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <unicode/ucol.h>
@@ -2449,7 +2450,7 @@ struct HighwayEndpoint
     Bytes ticket;
 };
 
-HighwayEndpoint fetchHighwayEndpoint(Session &session)
+std::vector<HighwayEndpoint> fetchHighwayEndpoints(Session &session)
 {
     BinaryWriter body;
     writeProtoUInt(body, 1, 0);
@@ -2476,14 +2477,14 @@ HighwayEndpoint fetchHighwayEndpoint(Session &session)
         throw std::runtime_error("QQ highway session returned no data");
     }
     const Bytes bytes(responseBody.begin(), responseBody.end());
-    HighwayEndpoint endpoint;
     const auto ticket = readProtoStringAt(bytes, std::array{1});
-    endpoint.ticket.assign(ticket.begin(), ticket.end());
+    std::vector<HighwayEndpoint> endpoints;
     for (const auto &server : readProtoMessages(bytes, 3)) {
         const auto service = readProtoUIntAt(server, std::array{1});
         if (!service || *service != 1) continue;
         for (const auto &address : readProtoMessages(server, 2)) {
             std::uint32_t ip = 0;
+            std::uint16_t port = 0;
             bool haveIp = false;
             for (const auto &field : parseProtoFields(address)) {
                 if (field.number == 2 && field.wire == 5
@@ -2497,25 +2498,31 @@ HighwayEndpoint fetchHighwayEndpoint(Session &session)
                     ip = static_cast<std::uint32_t>(field.value);
                     haveIp = true;
                 } else if (field.number == 3 && field.wire == 0) {
-                    endpoint.port = static_cast<std::uint16_t>(field.value);
+                    port = static_cast<std::uint16_t>(field.value);
                 }
             }
-            if (haveIp && endpoint.port != 0) {
+            if (haveIp && port != 0) {
+                HighwayEndpoint endpoint;
+                endpoint.ticket.assign(ticket.begin(), ticket.end());
                 endpoint.host =
                     std::to_string(ip & 0xff) + "."
                     + std::to_string((ip >> 8) & 0xff) + "."
                     + std::to_string((ip >> 16) & 0xff) + "."
                     + std::to_string((ip >> 24) & 0xff);
-                break;
+                endpoint.port = port;
+                endpoints.push_back(std::move(endpoint));
             }
         }
-        if (!endpoint.host.empty()) break;
     }
-    if (endpoint.host.empty() || endpoint.port == 0
-        || endpoint.ticket.empty()) {
+    if (endpoints.empty() || ticket.empty()) {
         throw std::runtime_error("QQ highway endpoint is unavailable");
     }
-    return endpoint;
+    return endpoints;
+}
+
+HighwayEndpoint fetchHighwayEndpoint(Session &session)
+{
+    return fetchHighwayEndpoints(session).front();
 }
 
 Bytes buildHighwayExtend(const std::string &ukey, const Bytes &msgInfo,
@@ -4590,43 +4597,104 @@ FileUploadData Session::prepareFileUpload(
     const auto key = readProtoStringAt(
         result, std::array{file.group ? 9 : 220});
     file.uploadKey.assign(key.begin(), key.end());
+    if (file.group) {
+        const auto serverSha1 = readProtoStringAt(result, std::array{8});
+        file.serverSha1.assign(serverSha1.begin(), serverSha1.end());
+        file.applyIp = readProtoStringAt(result, std::array{4});
+        file.applyPort = static_cast<std::uint16_t>(
+            readProtoUIntAt(result, std::array{14}).value_or(80));
+        file.peerUin = peerUin;
+    }
 
     if (!file.exists) {
-        const auto endpoint = fetchHighwayEndpoint(*this);
+        const auto endpoints = fetchHighwayEndpoints(*this);
+        const auto &endpoint = endpoints.front();
         file.host = endpoint.host;
         file.port = endpoint.port;
         file.ticket = endpoint.ticket;
+        for (const auto &candidate : endpoints) {
+            file.hosts.push_back(candidate.host);
+            file.ports.push_back(candidate.port);
+        }
         if (file.uploadKey.empty()) {
             throw std::runtime_error("文件上传未返回上传凭证");
         }
-        BinaryWriter client;
-        writeProtoUInt(client, 100, state_.uin);
-        writeProtoUInt(client, 200, peerUin);
-        writeProtoUInt(client, 400, peerUin);
-        BinaryWriter entry;
-        writeProtoUInt(entry, 100, file.size);
-        writeProtoMessage(entry, 200, file.md5);
-        writeProtoMessage(entry, 300, file.sha1);
-        writeProtoString(entry, 400, file.fileId);
-        writeProtoMessage(entry, 500, file.uploadKey);
-        writeProtoString(entry, 600, file.name);
-        writeProtoMessage(entry, 700, file.md5First10MiB);
-        BinaryWriter network;
-        writeProtoUInt(network, 100, 3);
-        writeProtoString(network, 200, "100");
-        writeProtoUInt(network, 300, 3);
-        writeProtoString(network, 400, std::to_string(state_.uin));
-        writeProtoUInt(network, 600, 4);
-        BinaryWriter data;
-        writeProtoMessage(data, 100, client.data());
-        writeProtoMessage(data, 200, entry.data());
-        writeProtoMessage(data, 300, network.data());
-        BinaryWriter extension;
-        writeProtoUInt(extension, 1, 100);
-        writeProtoUInt(extension, 2, 1);
-        writeProtoMessage(extension, 100, data.data());
-        writeProtoUInt(extension, 200, 1);
-        file.extension = extension.take();
+        if (file.group) {
+            BinaryWriter client;
+            writeProtoUInt(client, 100, state_.uin);
+            writeProtoUInt(client, 200, peerUin);
+            writeProtoUInt(client, 400, peerUin);
+            BinaryWriter entry;
+            writeProtoUInt(entry, 100, file.size);
+            writeProtoMessage(entry, 200, file.md5);
+            writeProtoMessage(entry, 300, file.sha1);
+            writeProtoMessage(entry, 400, file.md5);
+            writeProtoMessage(entry, 500,
+                              file.serverSha1.empty() ? file.sha1 : file.serverSha1);
+            writeProtoString(entry, 600, file.fileId);
+            writeProtoMessage(entry, 700, file.uploadKey);
+            writeProtoUInt(entry, 800, 5 * 1024 * 1024);
+            BinaryWriter firstHash;
+            writeProtoMessage(firstHash, 1, file.sha1);
+            writeProtoMessage(entry, 801, firstHash.take());
+            BinaryWriter scheme;
+            writeProtoUInt(scheme, 100, 3);
+            writeProtoString(scheme, 200, "100");
+            writeProtoUInt(scheme, 300, 3);
+            writeProtoString(scheme, 400, "1.1.1");
+            writeProtoUInt(scheme, 600, 4);
+            BinaryWriter fileInfo;
+            writeProtoString(fileInfo, 100, file.name);
+            BinaryWriter endpoint;
+            writeProtoUInt(endpoint, 1, 1);
+            writeProtoString(endpoint, 2, file.applyIp);
+            BinaryWriter address;
+            writeProtoMessage(address, 1, endpoint.take());
+            writeProtoUInt(address, 3, file.applyPort ? file.applyPort : 80);
+            BinaryWriter addressOuter;
+            writeProtoMessage(addressOuter, 200, address.take());
+            BinaryWriter data;
+            writeProtoMessage(data, 100, client.take());
+            writeProtoMessage(data, 200, entry.take());
+            writeProtoMessage(data, 300, scheme.take());
+            writeProtoMessage(data, 400, fileInfo.take());
+            writeProtoMessage(data, 500, addressOuter.take());
+            BinaryWriter extension;
+            writeProtoUInt(extension, 1, 100);
+            writeProtoUInt(extension, 2, 1);
+            writeProtoMessage(extension, 100, data.take());
+            writeProtoUInt(extension, 200, 1);
+            file.extension = extension.take();
+        } else {
+            BinaryWriter client;
+            writeProtoUInt(client, 100, state_.uin);
+            writeProtoUInt(client, 200, peerUin);
+            writeProtoUInt(client, 400, peerUin);
+            BinaryWriter entry;
+            writeProtoUInt(entry, 100, file.size);
+            writeProtoMessage(entry, 200, file.md5);
+            writeProtoMessage(entry, 300, file.sha1);
+            writeProtoString(entry, 400, file.fileId);
+            writeProtoMessage(entry, 500, file.uploadKey);
+            writeProtoString(entry, 600, file.name);
+            writeProtoMessage(entry, 700, file.md5First10MiB);
+            BinaryWriter network;
+            writeProtoUInt(network, 100, 3);
+            writeProtoString(network, 200, "100");
+            writeProtoUInt(network, 300, 3);
+            writeProtoString(network, 400, std::to_string(state_.uin));
+            writeProtoUInt(network, 600, 4);
+            BinaryWriter data;
+            writeProtoMessage(data, 100, client.data());
+            writeProtoMessage(data, 200, entry.data());
+            writeProtoMessage(data, 300, network.data());
+            BinaryWriter extension;
+            writeProtoUInt(extension, 1, 100);
+            writeProtoUInt(extension, 2, 1);
+            writeProtoMessage(extension, 100, data.data());
+            writeProtoUInt(extension, 200, 1);
+            file.extension = extension.take();
+        }
     }
     return file;
 }
@@ -4655,6 +4723,7 @@ void uploadFileData(
     constexpr std::size_t chunkSize = 1024 * 1024;
     std::uint64_t offset = 0;
     std::uint32_t sequence = 0;
+    std::size_t endpointIndex = 0;
     do {
         if (cancelled && cancelled()) throw std::runtime_error("已取消发送");
         const auto length = static_cast<std::size_t>(
@@ -4668,16 +4737,20 @@ void uploadFileData(
         writeProtoString(base, 2, std::to_string(file.selfUin));
         writeProtoString(base, 3, "PicUp.DataUp");
         writeProtoUInt(base, 4, ++sequence);
+        writeProtoUInt(base, 5, 0);
         writeProtoUInt(base, 6, file.appId);
         writeProtoUInt(base, 7, 16);
-        writeProtoUInt(base, 8, file.group ? 71 : 69);
+        writeProtoUInt(base, 8, file.group ? 102 : 69);
         BinaryWriter segment;
+        writeProtoUInt(segment, 1, 0);
         writeProtoUInt(segment, 2, file.size);
         writeProtoUInt(segment, 3, offset);
         writeProtoUInt(segment, 4, length);
         writeProtoMessage(segment, 6, file.ticket);
         writeProtoMessage(segment, 8, digest(chunk, EVP_md5()));
         writeProtoMessage(segment, 9, file.md5);
+        writeProtoUInt(segment, 10, 0);
+        writeProtoUInt(segment, 13, 0);
         BinaryWriter signature;
         writeProtoUInt(signature, 1, 8);
         writeProtoMessage(signature, 2, file.a2);
@@ -4695,10 +4768,23 @@ void uploadFileData(
         frame.writeBytes(head.data());
         frame.writeBytes(chunk);
         frame.writeU8(0x29);
-        const auto response = httpPostInsecure(
-            file.host, file.port,
-            "/cgi-bin/httpconn?htcmd=0x6FF0087&uin=" + std::to_string(file.selfUin),
-            frame.data(), nullptr);
+        debugDump("file-chunk-request", frame.data());
+        Bytes response;
+        const std::size_t candidates = file.hosts.empty() ? 1 : file.hosts.size();
+        const std::size_t attempts = std::min<std::size_t>(candidates, 4);
+        for (std::size_t attempt = 0; attempt < attempts; ++attempt) {
+            const std::string &host = file.hosts.empty()
+                ? file.host : file.hosts[endpointIndex % file.hosts.size()];
+            const std::uint16_t port = file.ports.empty()
+                ? file.port : file.ports[endpointIndex % file.ports.size()];
+            response = httpPostInsecure(
+                host, port,
+                "/cgi-bin/httpconn?htcmd=0x6FF0087&uin=" + std::to_string(file.selfUin),
+                frame.data(), nullptr);
+            if (!response.empty()) break;
+            ++endpointIndex;
+        }
+        debugDump("file-chunk-response", response);
         checkFileChunkResponse(response);
         offset += length;
         if (progress) progress(offset);
@@ -4741,11 +4827,19 @@ IncomingMessage Session::finishFileUpload(
         writeProtoUInt(feed, 2, 4);
         writeProtoMessage(feed, 3, entry.data());
         writeProtoMessage(request, 5, feed.data());
-        const auto response = requestService(
-            "OidbSvcTrpcTcp.0x6d9_4",
-            buildOidbEnvelope(0x6d9, 4, request.data()));
-        debugDump("file-send-response", response);
-        checkGroupFileFeedResponse(response);
+        for (int attempt = 1; ; ++attempt) {
+            const auto response = requestService(
+                "OidbSvcTrpcTcp.0x6d9_4",
+                buildOidbEnvelope(0x6d9, 4, request.data()));
+            debugDump("file-send-response", response);
+            try {
+                checkGroupFileFeedResponse(response);
+                break;
+            } catch (const std::exception &) {
+                if (attempt >= 5) throw;
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            }
+        }
         sent.fileId = file.fileId;
     } else {
         BinaryWriter completed;
