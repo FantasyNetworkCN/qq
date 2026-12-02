@@ -154,3 +154,48 @@ ELF 动态信息：
 1. 继续补 NAPI 桩，确认构造函数顺序/上下文差异；
 2. 只执行安全相关构造函数子集（先定位签名初始化对应的 constructor）；
 3. 放弃全模块加载，改为逐函数移植 `0x690e739` 树。
+
+## 突破：内存 ELF loader 已能产出 48 B 签名
+
+修正两处关键问题后，`memload_probe.cpp` 已完整跑通：
+
+1. **RELATIVE 重定位 addend 解析**
+   - readelf 的 RELATIVE 行没有 `+`，addend 是行尾十六进制数。
+   - 之前误当 0，导致 INIT_ARRAY 第一项变成 `base+0`，构造函数直接跳 0。
+
+2. **TLS 重定位**
+   - `_ZSt11__once_call` / `_ZSt15__once_callable` 是 libstdc++ 的 TLS 符号。
+   - DTPMOD 必须是 libstdc++ 的 `dlpi_tls_modid`。
+   - DTPOFF 不能取 `dlsym - TP`，要用链接期偏移：
+     `__once_call = 0x10`、`__once_callable = 0x18`。
+   - 修好后 `std::call_once` 不再跳 0，构造函数和 configure 全部通过。
+
+当前结果：
+
+```
+ctors done
+init done
+conf done
+sign done
+BLOB len=48 <48 bytes>
+```
+
+即：从原始文件字节加载、应用 360,391 条重定位、执行 265 个构造函数、
+`init`、`configure`、`0x690e739`，全程不需要 dlopen，也不需要 loader 之外的官方代码。
+
+验证说明：
+
+- BLOB 与同进程 dlopen 原生模块的输出**前 16 B 相同，后 32 B 不同**。
+- 冻结 time/gettimeofday/clock_gettime 后，同一进程内连续调用一致；
+  跨进程仍会变，说明后 32 B 含随机化/进程相关输入（很可能是随机 nonce）。
+- 因此不能靠逐字节比对验证；正确性应由服务端扫码/请求是否接受来判定。
+
+下一步：测量“构造函数 + init + configure + sign”全生命周期的页面集合，
+生成最终嵌入 blob + 重定位表，接入产品。
+
+样例（固定时钟、同进程）：
+
+```
+BLOB a393f13a2ae03bd65d5787e58160d9e0938f40d5e86523f2cd9ba3d755be8ee45f440aa0711c594c1aff39b1e675189f
+NATV a393f13a2ae03bd65d5787e58160d9e0e49778a5e4f05003f2ec027592363a1f94ea1a9d08f599c11a836f9036d3f444
+```
