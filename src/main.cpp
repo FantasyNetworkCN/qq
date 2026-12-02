@@ -1802,7 +1802,7 @@ AvatarImage *faceFor(App &app, std::uint32_t id)
     static const auto directory = [] {
         std::error_code error;
         const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
-        return error ? std::filesystem::path{} : executable.parent_path() / "qq-faces";
+        return error ? std::filesystem::path{} : executable.parent_path() / "resources" / "qq-faces";
     }();
     if (directory.empty()) return nullptr;
     const auto path = directory / (std::to_string(id) + ".png");

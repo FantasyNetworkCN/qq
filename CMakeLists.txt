@@ -25,11 +25,11 @@ if(NOT QRENCODE_LIBRARY)
 endif()
 find_library(GIF_LIBRARY NAMES gif libgif.so.7 REQUIRED)
 
-# The checked-in face icons ship independently of the native signing module.
-file(GLOB face_icons CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/qq-faces/*.png")
+# Runtime resources are packaged under resources/ next to the executable.
+file(GLOB face_icons CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/qq-faces/*.png")
 foreach(face_icon IN LISTS face_icons)
     get_filename_component(face_name "${face_icon}" NAME)
-    configure_file("${face_icon}" "${CMAKE_CURRENT_BINARY_DIR}/qq-faces/${face_name}" COPYONLY)
+    configure_file("${face_icon}" "${CMAKE_CURRENT_BINARY_DIR}/resources/qq-faces/${face_name}" COPYONLY)
 endforeach()
 
 add_library(qq_composer STATIC src/ui/composer.cpp)

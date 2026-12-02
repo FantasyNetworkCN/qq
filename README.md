@@ -23,8 +23,8 @@ ctest --test-dir build --output-on-failure
 ./build/qq
 ```
 
-仓库不再包含或导入任何官方安装包文件。`assets/qq-faces/` 收录 QQ 静态黄豆表情，
-构建时复制为 `qq-faces/`；运行时不需要安装官方 QQ 或联网加载这些图标。缺少对应图标的
+仓库不再包含或导入任何官方安装包文件。`resources/qq-faces/` 收录 QQ 静态黄豆表情，
+构建时复制为 `resources/qq-faces/`；运行时不需要安装官方 QQ 或联网加载这些图标。缺少对应图标的
 表情仍显示 `[表情]`。
 
 构建依赖包括 OpenSSL、X11/Xft、Pango（`pangoxft`）、libpng、libqrencode 和 json-c。
