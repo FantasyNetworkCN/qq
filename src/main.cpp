@@ -5472,8 +5472,7 @@ int main()
     App app;
     if (!initX11(app)) return 1;
     std::fprintf(stderr, "安全签名: %s\n",
-                 qq::security::usingNativeModule() ? "使用本机官方模块"
-                                                  : "内置实现");
+                 "内置实现");
     app.api.onState = [&app](QqLoginApi::State, const std::string &message) {
         app.status = message;
         render(app);

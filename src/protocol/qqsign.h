@@ -26,8 +26,4 @@ std::optional<Signature> trySignRequest(const std::string &machineId, std::uint6
 
 bool signingAvailable();
 
-// True when an installed official wrapper.node is used; otherwise the
-// built-in HMAC fallback signs requests.
-bool usingNativeModule();
-
 } // namespace qq::security
