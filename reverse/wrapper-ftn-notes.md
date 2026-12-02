@@ -276,3 +276,22 @@ extend（370 B）：
 - 按该格式上传后 **100362 消失，分片返回 0（成功）**，response field9 等于文件大小。
 - `OidbSvcTrpcTcp.0x6d9_4` 仍然返回 `-1002 file not upload complete`。
 - 说明格式正确，剩余问题在“完成状态/feed 请求”这一层。
+
+## 私聊文件上传抓包（2026-12-03）
+
+私聊文件同样走 `POST /cgi-bin/httpconn?htcmd=0x6FF0087`，但 head 布局与群文件不同：
+
+- `base.field3` 是 102 B 的自定义 blob：原始 `"PicUp.DataUp"` + `4:1,5:0,6:appid,7:16,8:95`
+  （群文件是普通字符串 + `8:102`）
+- `extend.100` 里文件项字段号是 **1640** 而不是 200：
+  - `1640.100` = size
+  - `1640.1640` = md5
+  - `1640.300` = sha1
+  - `1640.400` = md5
+  - `1640.500` = 另一个 20 B hash
+  - `1640.600` = c2c fileId（`md5_uuid` 形式）
+  - `1640.700` = 523 B uploadKey
+- `extend.100.500` = 多个 `{1:{1:1,2:ip},3:port}` 地址（IPv6/IPv4）
+- 私聊按 32 KiB 分片（chunkLen=0x8000），群文件抓包是整文件一片
+
+抓包样本：`/tmp/pm_frame.bin`（33934 B，head 1156 B，chunk 32768 B）。
