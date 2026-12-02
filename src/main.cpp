@@ -461,6 +461,21 @@ struct App
         std::uint64_t previewId = 0;
     };
     std::vector<PendingImage> attachments;
+    struct PendingFile
+    {
+        qq::ui::PickedFile file;
+        std::uint64_t id = 0;
+        std::uint64_t chatUin = 0;
+        int chatType = 0;
+        std::string chatUid;
+        std::uint64_t bytes = 0;
+        std::uint64_t total = 0;
+        double speed = 0;
+        int stage = 0;
+        std::string error;
+        bool hovering = false;
+    };
+    std::vector<PendingFile> fileAttachments;
     int attachmentHover = -1;
     std::uint64_t nextUiMessageId = 0;
     std::uint64_t selectedMessageId = 0;
@@ -542,6 +557,13 @@ struct App
         std::string name;
     };
     std::vector<AvatarHit> avatarHits;
+    struct AttachmentTile
+    {
+        qq::ui::ComposerBox bounds;
+        bool file = false;
+        int index = 0;
+    };
+    std::vector<AttachmentTile> attachmentTiles;
     struct AvatarMenu
     {
         bool open = false;
@@ -605,7 +627,7 @@ int composerInputHeight(App &app)
 
 int attachmentRowHeight(const App &app)
 {
-    return app.attachments.empty() ? 0 : 64;
+    return app.attachments.empty() && app.fileAttachments.empty() ? 0 : 64;
 }
 
 int replyRowHeight(const App &app)
@@ -644,11 +666,37 @@ qq::ui::ComposerBox attachmentRemoveBox(App &app, int index)
     return {box.x + box.width - 14, box.y - 2, 18, 18};
 }
 
+int attachmentCount(const App &app)
+{
+    return static_cast<int>(app.attachments.size()
+                            + app.fileAttachments.size());
+}
+
+void removeAttachment(App &app, int tileIndex)
+{
+    if (tileIndex < 0) return;
+    const int imageCount = static_cast<int>(app.attachments.size());
+    if (tileIndex < imageCount) {
+        app.attachments.erase(app.attachments.begin() + tileIndex);
+    } else {
+        const int fileIndex = tileIndex - imageCount;
+        if (fileIndex >= 0
+            && fileIndex < static_cast<int>(app.fileAttachments.size())) {
+            app.fileAttachments.erase(
+                app.fileAttachments.begin() + fileIndex);
+        }
+    }
+    app.attachmentHover = -1;
+}
+
 int attachmentAt(App &app, int x, int y)
 {
-    for (int index = 0; index < static_cast<int>(app.attachments.size());
-         ++index) {
-        if (attachmentBox(app, index).contains(x, y)) return index;
+    for (const auto &tile : app.attachmentTiles) {
+        if (tile.bounds.contains(x, y)) {
+            return tile.file
+                ? static_cast<int>(app.attachments.size()) + tile.index
+                : tile.index;
+        }
     }
     return -1;
 }
@@ -2673,6 +2721,7 @@ void renderMain(App &app)
     app.fileCards.clear();
     app.forwardCards.clear();
     app.voiceCards.clear();
+    app.attachmentTiles.clear();
     app.messageHits.clear();
     app.replyHits.clear();
     app.messageTextLayouts.clear();
@@ -3616,35 +3665,105 @@ void renderMain(App &app)
                  centerY + 30, empty);
     }
 
-    if (!app.attachments.empty()) {
-        for (int index = 0; index < static_cast<int>(app.attachments.size());
-             ++index) {
-            const auto attachment = attachmentBox(app, index);
-            fillRoundedRect(app, attachment.x, attachment.y,
-                            attachment.width, attachment.height, 12,
-                            kSurfaceContainerHigh);
+    for (int tileIndex = 0; tileIndex < attachmentCount(app); ++tileIndex) {
+        const auto bounds = attachmentBox(app, tileIndex);
+        const bool isFile =
+            tileIndex >= static_cast<int>(app.attachments.size());
+        const int itemIndex = isFile
+            ? tileIndex - static_cast<int>(app.attachments.size())
+            : tileIndex;
+        app.attachmentTiles.push_back({bounds, isFile, itemIndex});
+        fillRoundedRect(app, bounds.x, bounds.y, bounds.width, bounds.height,
+                        12, kSurfaceContainerHigh);
+        if (!isFile) {
             if (auto *image =
-                    app.thumbnails.get(app.attachments[index].previewId)) {
+                    app.thumbnails.get(app.attachments[itemIndex].previewId)) {
                 drawFittedPhoto(app, *image,
-                                {attachment.x + 2, attachment.y + 2,
-                                 attachment.width - 4, attachment.height - 4});
+                                {bounds.x + 2, bounds.y + 2,
+                                 bounds.width - 4, bounds.height - 4});
             }
-            if (app.attachmentHover == index) {
-                const auto remove = attachmentRemoveBox(app, index);
-                fillCircle(app, remove.x + remove.width / 2,
-                           remove.y + remove.height / 2, 9, kError);
-                XSetForeground(app.display, app.gc, kSurface);
-                XSetLineAttributes(app.display, app.gc, 2, LineSolid,
-                                   CapRound, JoinRound);
-                XDrawLine(app.display, app.canvas, app.gc,
-                          remove.x + 5, remove.y + 5,
-                          remove.x + 13, remove.y + 13);
-                XDrawLine(app.display, app.canvas, app.gc,
-                          remove.x + 5, remove.y + 13,
-                          remove.x + 13, remove.y + 5);
-                XSetLineAttributes(app.display, app.gc, 0, LineSolid,
-                                   CapButt, JoinMiter);
+        } else {
+            const auto &pending = app.fileAttachments[itemIndex];
+            if (pending.stage >= 5) {
+                fillCircle(app, bounds.x + bounds.width / 2,
+                           bounds.y + bounds.height / 2, 15, kError);
+                drawText(app, app.bodyFont, app.textColor, bounds.x + 20,
+                         bounds.y + 33, "!");
+            } else {
+            fillRoundedRect(app, bounds.x + 5, bounds.y + 5,
+                            bounds.width - 10, bounds.height - 10,
+                            10, kSurfaceContainerHighest);
+            const auto dot = pending.file.name.find_last_of('.');
+            std::string extension = dot == std::string::npos
+                ? "FILE" : pending.file.name.substr(dot + 1);
+            if (extension.size() > 4) extension.resize(4);
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                           [](unsigned char c) {
+                               return static_cast<char>(std::toupper(c));
+                           });
+            drawText(app, app.bodyFont, app.textColor,
+                     bounds.x + 7
+                         + (bounds.width - 14
+                            - textWidth(app, app.bodyFont, extension)) / 2,
+                     bounds.y + 24, extension);
+            std::string detail = formatFileSize(pending.file.size);
+            if (pending.stage == 1) detail = "校验中";
+            else if (pending.stage == 2) detail = "准备上传";
+            else if (pending.stage == 3) {
+                detail = formatDownloadSpeed(pending.speed);
+                if (pending.total != 0) {
+                    detail += " "
+                        + std::to_string(static_cast<int>(
+                              100.0 * pending.bytes / pending.total))
+                        + "%";
+                }
+            } else if (pending.stage >= 5) {
+                detail = "失败 · 点击重试";
             }
+            drawText(app, app.bodyFont, app.mutedColor,
+                     bounds.x + 7
+                         + (bounds.width - 14
+                            - textWidth(app, app.bodyFont, detail)) / 2,
+                     bounds.y + 43,
+                     ellipsizeText(app, app.bodyFont, detail, bounds.width - 14));
+            }
+            if (pending.stage >= 1 && pending.stage <= 3) {
+                const double progress = pending.total == 0
+                    ? 0.0
+                    : std::clamp(
+                        static_cast<double>(pending.bytes)
+                            / static_cast<double>(pending.total),
+                        0.0, 1.0);
+                fillRoundedRect(app, bounds.x + 7, bounds.y + bounds.height - 5,
+                                bounds.width - 14, 3, 2,
+                                kSurfaceContainerLowest);
+                if (progress > 0) {
+                    fillRoundedRect(
+                        app, bounds.x + 7, bounds.y + bounds.height - 5,
+                        std::max(2, static_cast<int>(
+                            (bounds.width - 14) * progress)),
+                        3, 2, kPrimary);
+                }
+            }
+        }
+        const bool removable = !isFile
+            || app.fileAttachments[itemIndex].stage == 0
+            || app.fileAttachments[itemIndex].stage >= 5;
+        if (app.attachmentHover == tileIndex && removable) {
+            const auto remove = attachmentRemoveBox(app, tileIndex);
+            fillCircle(app, remove.x + remove.width / 2,
+                       remove.y + remove.height / 2, 9, kError);
+            XSetForeground(app.display, app.gc, kSurface);
+            XSetLineAttributes(app.display, app.gc, 2, LineSolid,
+                               CapRound, JoinRound);
+            XDrawLine(app.display, app.canvas, app.gc,
+                      remove.x + 5, remove.y + 5,
+                      remove.x + 13, remove.y + 13);
+            XDrawLine(app.display, app.canvas, app.gc,
+                      remove.x + 5, remove.y + 13,
+                      remove.x + 13, remove.y + 5);
+            XSetLineAttributes(app.display, app.gc, 0, LineSolid,
+                               CapButt, JoinMiter);
         }
     }
 
@@ -3714,7 +3833,7 @@ void renderMain(App &app)
     const auto send = sendButton(app);
     const bool canSend = selected
         && (app.composer.text().find_first_not_of(" \t\n") != std::string::npos
-            || !app.attachments.empty());
+            || attachmentCount(app) != 0);
     fillCircle(app, send.x + send.width / 2, send.y + send.height / 2,
                send.width / 2, canSend ? kPrimary : kSurfaceContainerHigh);
     drawSendIcon(app, send.x + send.width / 2, send.y + send.height / 2,
@@ -3760,7 +3879,7 @@ void renderMain(App &app)
     }
     if (app.fileDragActive) {
         const std::string hint = app.fileDropPending
-            ? "正在读取图片…" : "松开以发送图片";
+            ? "正在读取文件…" : "松开以添加文件";
         const int hintWidth = textWidth(app, app.bodyFont, hint) + 40;
         const int hintX = kSidebarWidth + (width - kSidebarWidth - hintWidth) / 2;
         fillRoundedRect(app, hintX, kTopBarHeight + 18, hintWidth, 38, 19,
@@ -4806,6 +4925,7 @@ void selectChat(App &app, int index)
     }
     if (app.selectedChat != index) {
         app.attachments.clear();
+        app.fileAttachments.clear();
         app.attachmentHover = -1;
         if (app.selectedChat >= 0) app.chats[app.selectedChat].draft = app.composer.text();
         app.selectedChat = index;
@@ -4832,7 +4952,9 @@ void sendComposer(App &app)
     if (type != 82 && (type != 166 || uid.empty())) return;
     const bool hasText =
         text.find_first_not_of(" \t\n") != std::string::npos;
-    if (!hasText && app.attachments.empty()) return;
+    if (!hasText && app.attachments.empty() && app.fileAttachments.empty()) return;
+    const bool hasImages = !app.attachments.empty();
+    const bool hasOptimisticMessage = hasText || hasImages;
     std::vector<qq::MentionTarget> outgoingMentions;
     if (type == 82) {
         for (const auto &mention : app.draftMentions) {
@@ -4851,7 +4973,8 @@ void sendComposer(App &app)
     optimistic.uiId = ++app.nextUiMessageId;
     optimistic.outgoing = true;
     optimistic.fromUin = app.selfUin;
-    optimistic.text = hasText ? text : "[图片]";
+    optimistic.text = hasText ? text : hasImages ? "[图片]"
+        : "[文件] " + app.fileAttachments.front().file.name;
     optimistic.time = now;
     optimistic.pending = true;
     optimistic.statusVisible = true;
@@ -4884,13 +5007,20 @@ void sendComposer(App &app)
             optimistic.mediaAnimated = thumbnail->frames.size() > 1;
         }
     }
+    for (auto &file : app.fileAttachments) {
+        if (file.stage != 0) continue;
+        app.api.sendFile(uin, uid, file.file.path, type, file.id);
+        file.stage = 1;
+    }
     app.attachments.clear();
     app.attachmentHover = -1;
 
-    const std::size_t previousSize = chat->messages.size();
-    chat->history.inserted(previousSize, previousSize);
-    chat->messages.push_back(optimistic);
-    app.messageBytes += optimistic.storageSize();
+    if (hasOptimisticMessage) {
+        const std::size_t previousSize = chat->messages.size();
+        chat->history.inserted(previousSize, previousSize);
+        chat->messages.push_back(optimistic);
+        app.messageBytes += optimistic.storageSize();
+    }
     chat->preview = optimistic.text;
     chat->lastActivity = now;
     chat->history.scroll = 0;
@@ -4920,7 +5050,7 @@ void sendComposer(App &app)
 void stagePickedImages(App &app, std::vector<qq::ui::PickedImage> images)
 {
     for (auto &image : images) {
-        if (app.attachments.size() >= 8) break;
+        if (attachmentCount(app) >= 8) break;
         auto thumbnail = makeMediaImage(app, image.bytes);
         if (!thumbnail) continue;
         const std::uint64_t id = ++app.nextMediaId;
@@ -4930,6 +5060,35 @@ void stagePickedImages(App &app, std::vector<qq::ui::PickedImage> images)
     if (app.attachments.empty()) return;
     app.attachmentHover = -1;
     render(app);
+}
+
+void stagePickedFiles(App &app, std::vector<qq::ui::PickedFile> files)
+{
+    std::vector<qq::ui::PickedImage> images;
+    std::vector<qq::ui::PickedFile> ordinaryFiles;
+    for (auto &file : files) {
+        if (file.image) {
+            images.push_back(std::move(*file.image));
+        } else {
+            ordinaryFiles.push_back(std::move(file));
+        }
+    }
+    if (!images.empty()) stagePickedImages(app, std::move(images));
+    for (auto &file : ordinaryFiles) {
+        if (attachmentCount(app) >= 8) break;
+        const auto id = ++app.nextMediaId;
+        App::PendingFile pending;
+        pending.file = std::move(file);
+        pending.id = id;
+        if (app.selectedChat >= 0
+            && static_cast<std::size_t>(app.selectedChat) < app.chats.size()) {
+            pending.chatUin = app.chats[app.selectedChat].uin;
+            pending.chatType = app.chats[app.selectedChat].type;
+            pending.chatUid = app.chats[app.selectedChat].uid;
+        }
+        app.fileAttachments.push_back(std::move(pending));
+    }
+    if (!ordinaryFiles.empty()) render(app);
 }
 
 void resetFileDrag(App &app)
@@ -5037,6 +5196,7 @@ bool handleFileDropEvent(App &app, const XEvent &event)
         unsigned long remaining = 0;
         unsigned char *data = nullptr;
         std::vector<qq::ui::PickedImage> images;
+        std::vector<qq::ui::PickedFile> files;
         if (XGetWindowProperty(
                 app.display, app.window, property, 0, 16384, False,
                 AnyPropertyType, &type, &format, &count, &remaining, &data)
@@ -5049,8 +5209,12 @@ bool handleFileDropEvent(App &app, const XEvent &event)
                     uris.substr(start, end == std::string::npos
                                            ? std::string::npos : end - start);
                 if (!uri.empty() && uri.front() != '#') {
-                    if (auto image = qq::ui::imageFromUri(uri)) {
-                        images.push_back(std::move(*image));
+                    if (auto file = qq::ui::fileFromUri(uri)) {
+                        if (file->image) {
+                            images.push_back(std::move(*file->image));
+                        } else {
+                            files.push_back(std::move(*file));
+                        }
                     }
                 }
                 if (end == std::string::npos) break;
@@ -5061,9 +5225,11 @@ bool handleFileDropEvent(App &app, const XEvent &event)
         if (data) XFree(data);
         const Window source = app.fileDragSource;
         resetFileDrag(app);
-        sendXdndFinished(app, source, !images.empty());
-        if (images.empty()) render(app);
-        else stagePickedImages(app, std::move(images));
+        const bool accepted = !images.empty() || !files.empty();
+        sendXdndFinished(app, source, accepted);
+        if (!accepted) render(app);
+        if (!images.empty()) stagePickedImages(app, std::move(images));
+        if (!files.empty()) stagePickedFiles(app, std::move(files));
         return true;
     }
     return false;
@@ -5859,6 +6025,74 @@ int main()
         }
         app.mainDirty = true;
     };
+    app.api.onFileProgress = [&app](
+        std::uint64_t id, std::uint64_t bytes, std::uint64_t total,
+        double speed, int stage, const std::string &error) {
+        for (auto &file : app.fileAttachments) {
+            if (file.id != id) continue;
+            file.bytes = bytes;
+            file.total = total;
+            file.speed = speed;
+            file.stage = stage;
+            file.error = error;
+        }
+        app.mainDirty = true;
+    };
+    app.api.onFileSent = [&app](
+        std::uint64_t id, std::uint64_t chatUin, int chatType,
+        const std::string &fileName, std::uint64_t fileSize,
+        const std::string &fileId, const std::string &fileUuid,
+        const std::string &fileHash, const std::string &fileMd5,
+        std::uint64_t sequence) {
+        auto chat = findChat(app, chatUin, chatType);
+        if (chat == app.chats.end()) {
+            auto found = std::find_if(
+                app.fileAttachments.begin(), app.fileAttachments.end(),
+                [id](const auto &file) { return file.id == id; });
+            std::string uid;
+            if (found != app.fileAttachments.end()) {
+                uid = found->chatUid;
+            }
+            if (chat == app.chats.end() && chatUin != 0) {
+                auto contact = app.contacts.find(chatUin);
+                const std::string display = contact == app.contacts.end()
+                    ? (chatType == 82 ? "群聊 " : "QQ ")
+                        + std::to_string(chatUin)
+                    : contact->second.name;
+                app.chats.push_back(ChatItem{
+                    chatUin, uid, display, chatType, "", {}, 0});
+                chat = std::prev(app.chats.end());
+            }
+        }
+        if (chat != app.chats.end()) {
+            ChatItem::Message message;
+            message.outgoing = true;
+            message.fromUin = app.selfUin;
+            message.senderName = "我";
+            message.text = "[文件] " + fileName;
+            message.time = static_cast<std::int64_t>(std::time(nullptr));
+            message.mediaKind = MediaKind::File;
+            message.mediaId = id;
+            message.fileName = fileName;
+            message.fileSize = fileSize;
+            message.fileId = fileId;
+            message.fileUuid = fileUuid;
+            message.fileHash = fileHash;
+            message.fileMd5 = fileMd5;
+            message.mediaOnly = true;
+            message.sequence = sequence;
+            message.uiId = ++app.nextUiMessageId;
+            chat->messages.push_back(std::move(message));
+            chat->preview = "[文件] " + fileName;
+            chat->lastActivity = static_cast<std::int64_t>(std::time(nullptr));
+            reorderChats(app);
+        }
+        app.fileAttachments.erase(
+            std::remove_if(app.fileAttachments.begin(), app.fileAttachments.end(),
+                           [id](const auto &file) { return file.id == id; }),
+            app.fileAttachments.end());
+        app.mainDirty = true;
+    };
     app.assetLoader.start();
     app.fileDownloader.start();
     app.voiceAudio.start();
@@ -6032,6 +6266,8 @@ int main()
                         stagePickedImages(app, std::move(images));
                         continue;
                     }
+                    stagePickedFiles(app, qq::ui::clipboardFiles());
+                    continue;
                 }
             }
             // XIM also receives protocol events on its own window.
@@ -6099,18 +6335,46 @@ int main()
                 }
                 const int hoveredAttachment =
                     attachmentAt(app, mouse.x, mouse.y);
-                if (mouse.button == Button1 && hoveredAttachment >= 0
+                bool hoveredAttachmentRemovable =
+                    hoveredAttachment >= 0
+                    && hoveredAttachment
+                        < static_cast<int>(app.attachments.size());
+                if (hoveredAttachment >= static_cast<int>(app.attachments.size())
+                    && hoveredAttachment >= 0) {
+                    const int fileIndex = hoveredAttachment
+                        - static_cast<int>(app.attachments.size());
+                    hoveredAttachmentRemovable =
+                        fileIndex
+                            < static_cast<int>(app.fileAttachments.size())
+                        && (app.fileAttachments[fileIndex].stage == 0
+                            || app.fileAttachments[fileIndex].stage >= 5);
+                }
+                if (mouse.button == Button1 && hoveredAttachmentRemovable
                     && attachmentRemoveBox(app, hoveredAttachment)
                            .contains(mouse.x, mouse.y)) {
-                    app.attachments.erase(
-                        app.attachments.begin() + hoveredAttachment);
+                    removeAttachment(app, hoveredAttachment);
                     app.attachmentHover = -1;
                     render(app);
                     continue;
                 }
+                if (mouse.button == Button1 && hoveredAttachment
+                        >= static_cast<int>(app.attachments.size())) {
+                    const int fileIndex =
+                        hoveredAttachment
+                        - static_cast<int>(app.attachments.size());
+                    if (fileIndex >= 0
+                        && fileIndex
+                            < static_cast<int>(app.fileAttachments.size())
+                        && app.fileAttachments[fileIndex].stage >= 5) {
+                        app.fileAttachments[fileIndex].stage = 0;
+                        app.fileAttachments[fileIndex].error.clear();
+                        render(app);
+                        continue;
+                    }
+                }
                 if (mouse.button == Button1
                     && attachButton(app).contains(mouse.x, mouse.y)) {
-                    stagePickedImages(app, qq::ui::chooseImageFiles());
+                    stagePickedFiles(app, qq::ui::chooseFiles());
                     render(app);
                     continue;
                 }

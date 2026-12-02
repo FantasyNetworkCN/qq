@@ -163,6 +163,38 @@ struct BatchUploadData
     std::vector<std::vector<std::uint8_t>> compats;
 };
 
+struct FileUploadData
+{
+    std::string path;
+    std::string name;
+    std::uint64_t size = 0;
+    std::int64_t modified = 0;
+    std::uint64_t device = 0;
+    std::uint64_t inode = 0;
+    std::vector<std::uint8_t> md5;
+    std::vector<std::uint8_t> sha1;
+    std::vector<std::uint8_t> md5First10MiB;
+    std::string fileId;
+    std::string fileHash;
+    std::uint32_t busId = 0;
+    bool exists = false;
+    std::string host;
+    std::uint16_t port = 0;
+    std::vector<std::uint8_t> uploadKey;
+    std::vector<std::uint8_t> ticket;
+    std::vector<std::uint8_t> extension;
+    std::uint64_t selfUin = 0;
+    std::vector<std::uint8_t> a2;
+    std::uint32_t appId = 0;
+    bool group = false;
+};
+
+FileUploadData hashUploadFile(
+    const std::string &path, const std::function<bool()> &cancelled = {});
+void uploadFileData(const FileUploadData &file,
+                    const std::function<void(std::uint64_t)> &progress,
+                    const std::function<bool()> &cancelled);
+
 struct HistoryPage
 {
     std::vector<IncomingMessage> messages;
@@ -261,6 +293,12 @@ public:
         const std::string &text, const BatchUploadData &uploaded, int type,
         const std::optional<ReplyQuote> &reply = std::nullopt,
         const std::vector<MentionTarget> &mentions = {});
+    FileUploadData prepareFileUpload(
+        std::uint64_t peerUin, const std::string &peerUid,
+        FileUploadData file, int type);
+    IncomingMessage finishFileUpload(
+        std::uint64_t peerUin, const std::string &peerUid,
+        const FileUploadData &file);
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload, int wakeFd = -1);
     void pumpIncoming(int timeoutMs = 0);

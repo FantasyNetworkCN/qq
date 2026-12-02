@@ -113,6 +113,8 @@ public:
                    int type, std::uint64_t localId,
                    std::optional<qq::ReplyQuote> reply = std::nullopt,
                    std::vector<qq::MentionTarget> mentions = {});
+    void sendFile(std::uint64_t uin, const std::string &uid,
+                  const std::string &path, int type, std::uint64_t localId);
     void loadHistory(std::uint64_t uin, const std::string &uid, int type,
                      qq::HistoryCursor cursor);
     void recoverVoiceUrl(std::uint64_t id, std::uint64_t chatUin,
@@ -157,6 +159,15 @@ public:
     RecallCallback onRecall;
     GroupRoleCallback onGroupRole;
     GroupRolesDoneCallback onGroupRolesDone;
+    using FileProgressCallback = std::function<void(
+        std::uint64_t, std::uint64_t, std::uint64_t, double, int,
+        const std::string &)>;
+    using FileSentCallback = std::function<void(
+        std::uint64_t, std::uint64_t, int, const std::string &,
+        std::uint64_t, const std::string &, const std::string &,
+        const std::string &, const std::string &, std::uint64_t)>;
+    FileProgressCallback onFileProgress;
+    FileSentCallback onFileSent;
 
 private:
     void workerLoop();
@@ -197,6 +208,8 @@ private:
         bool imageMessage = false;
         std::vector<ImageSend> imageBatch;
         bool batchMessage = false;
+        bool fileMessage = false;
+        std::string filePath;
         std::optional<qq::ReplyQuote> reply;
         std::chrono::steady_clock::time_point queuedAt;
     };

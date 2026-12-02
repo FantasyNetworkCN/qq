@@ -13,6 +13,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -22,6 +24,7 @@
 #include <stdexcept>
 #include <utility>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <unicode/ucol.h>
 #include <unicode/uchar.h>
 #include <unicode/ustring.h>
@@ -4393,6 +4396,376 @@ std::string Session::refreshMediaUrl(const IncomingMessage &message)
                      static_cast<unsigned long long>(std::time(nullptr)));
     }
     return url;
+}
+
+FileUploadData hashUploadFile(
+    const std::string &path, const std::function<bool()> &cancelled)
+{
+    std::ifstream input(path, std::ios::binary);
+    struct stat info{};
+    if (!input || ::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) {
+        throw std::runtime_error("无法读取待发送文件");
+    }
+    FileUploadData file;
+    file.path = path;
+    file.name = std::filesystem::path(path).filename().string();
+    file.size = static_cast<std::uint64_t>(info.st_size);
+    file.modified = info.st_mtim.tv_sec * 1000000000LL + info.st_mtim.tv_nsec;
+    file.device = info.st_dev;
+    file.inode = info.st_ino;
+    using Digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+    Digest md5(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    Digest sha1(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    Digest first(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+    if (!md5 || !sha1 || !first
+        || EVP_DigestInit_ex(md5.get(), EVP_md5(), nullptr) != 1
+        || EVP_DigestInit_ex(sha1.get(), EVP_sha1(), nullptr) != 1
+        || EVP_DigestInit_ex(first.get(), EVP_md5(), nullptr) != 1) {
+        throw std::runtime_error("文件校验初始化失败");
+    }
+    std::array<char, 256 * 1024> buffer{};
+    std::uint64_t bytes = 0;
+    constexpr std::uint64_t prefixLimit = 10 * 1024 * 1024;
+    while (input) {
+        if (cancelled && cancelled()) throw std::runtime_error("已取消发送");
+        input.read(buffer.data(), buffer.size());
+        const auto count = static_cast<std::size_t>(input.gcount());
+        if (EVP_DigestUpdate(md5.get(), buffer.data(), count) != 1
+            || EVP_DigestUpdate(sha1.get(), buffer.data(), count) != 1) {
+            throw std::runtime_error("文件校验失败");
+        }
+        const auto prefix = bytes >= prefixLimit ? 0
+            : std::min<std::uint64_t>(count, prefixLimit - bytes);
+        if (EVP_DigestUpdate(first.get(), buffer.data(), prefix) != 1) {
+            throw std::runtime_error("文件校验失败");
+        }
+        bytes += count;
+    }
+    if (!input.eof() || bytes != file.size) {
+        throw std::runtime_error("文件读取失败或文件已变化");
+    }
+    const auto finish = [](EVP_MD_CTX *context) {
+        Bytes value(EVP_MAX_MD_SIZE);
+        unsigned length = 0;
+        if (EVP_DigestFinal_ex(context, value.data(), &length) != 1) {
+            throw std::runtime_error("文件校验失败");
+        }
+        value.resize(length);
+        return value;
+    };
+    file.md5 = finish(md5.get());
+    file.sha1 = finish(sha1.get());
+    file.md5First10MiB = finish(first.get());
+    return file;
+}
+
+FileUploadData Session::prepareFileUpload(
+    std::uint64_t peerUin, const std::string &peerUid,
+    FileUploadData file, int type)
+{
+    if (peerUin == 0 || (type != 82 && peerUid.empty())
+        || file.md5.size() != 16 || file.sha1.size() != 20) {
+        throw std::invalid_argument("invalid QQ file upload");
+    }
+    file.group = type == 82;
+    file.selfUin = state_.uin;
+    file.a2 = state_.a2;
+    file.appId = appInfo_.appId;
+    BinaryWriter apply;
+    BinaryWriter request;
+    if (file.group) {
+        writeProtoUInt(apply, 1, peerUin);
+        writeProtoUInt(apply, 2, 4);
+        writeProtoUInt(apply, 3, 102);
+        writeProtoUInt(apply, 4, 6);
+        writeProtoString(apply, 5, "/");
+        writeProtoString(apply, 6, file.name);
+        writeProtoString(apply, 7, file.name);
+        writeProtoUInt(apply, 8, file.size);
+        writeProtoMessage(apply, 9, file.sha1);
+        writeProtoMessage(apply, 10, file.md5);
+        writeProtoMessage(apply, 11, file.md5First10MiB);
+        writeProtoUInt(apply, 15, 1);
+        writeProtoMessage(request, 1, apply.data());
+    } else {
+        writeProtoString(apply, 10, state_.uid);
+        writeProtoString(apply, 20, peerUid);
+        writeProtoUInt(apply, 30, file.size);
+        writeProtoString(apply, 40, file.name);
+        writeProtoMessage(apply, 50, file.md5First10MiB);
+        writeProtoMessage(apply, 60, file.sha1);
+        writeProtoString(apply, 70, file.name);
+        writeProtoMessage(apply, 110, file.md5);
+        writeProtoMessage(apply, 120, file.md5First10MiB);
+        writeProtoUInt(apply, 140, 1);
+        writeProtoUInt(request, 1, 1700);
+        writeProtoUInt(request, 2, 1);
+        writeProtoMessage(request, 19, apply.data());
+        writeProtoUInt(request, 101, 3);
+        writeProtoUInt(request, 102, 1);
+        writeProtoUInt(request, 200, 1);
+    }
+    const auto response = requestService(
+        file.group ? "OidbSvcTrpcTcp.0x6d6_0" : "OidbSvcTrpcTcp.0xe37_1700",
+        buildOidbEnvelope(file.group ? 0x6d6 : 0xe37,
+                          file.group ? 0 : 1700, request.data()));
+    debugDump("file-upload-response", response);
+    const auto code = readProtoUIntAt(response, std::array{3}).value_or(0);
+    if (code != 0) {
+        throw std::runtime_error("申请文件上传失败，错误码 " + std::to_string(code));
+    }
+    const auto bodyString = readProtoStringAt(response, std::array{4});
+    const Bytes body(bodyString.begin(), bodyString.end());
+    const auto resultString = readProtoStringAt(
+        body, std::array{file.group ? 1 : 19});
+    const Bytes result(resultString.begin(), resultString.end());
+    if (result.empty()) throw std::runtime_error("文件上传申请缺少响应");
+    const auto innerCode = readProtoUIntAt(
+        result, std::array{file.group ? 1 : 10}).value_or(0);
+    if (innerCode != 0) {
+        throw std::runtime_error("文件上传被拒绝，错误码 " + std::to_string(innerCode));
+    }
+    file.fileId = readProtoStringAt(result, std::array{file.group ? 7 : 90});
+    file.fileHash = readProtoStringAt(result, std::array{200});
+    file.busId = static_cast<std::uint32_t>(
+        readProtoUIntAt(result, std::array{file.group ? 6 : 100}).value_or(102));
+    file.exists = readProtoUIntAt(
+        result, std::array{file.group ? 10 : 110}).value_or(0) != 0;
+    if (file.fileId.empty()) throw std::runtime_error("文件上传未返回文件标识");
+    const auto key = readProtoStringAt(
+        result, std::array{file.group ? 9 : 220});
+    file.uploadKey.assign(key.begin(), key.end());
+
+    if (!file.exists) {
+        const auto endpoint = fetchHighwayEndpoint(*this);
+        file.host = endpoint.host;
+        file.port = endpoint.port;
+        file.ticket = endpoint.ticket;
+        if (file.uploadKey.empty()) {
+            throw std::runtime_error("文件上传未返回上传凭证");
+        }
+        BinaryWriter client;
+        writeProtoUInt(client, 100, state_.uin);
+        writeProtoUInt(client, 200, peerUin);
+        writeProtoUInt(client, 400, peerUin);
+        BinaryWriter entry;
+        writeProtoUInt(entry, 100, file.size);
+        writeProtoMessage(entry, 200, file.md5);
+        writeProtoMessage(entry, 300, file.sha1);
+        writeProtoString(entry, 400, file.fileId);
+        writeProtoMessage(entry, 500, file.uploadKey);
+        writeProtoString(entry, 600, file.name);
+        writeProtoMessage(entry, 700, file.md5First10MiB);
+        BinaryWriter network;
+        writeProtoUInt(network, 100, 3);
+        writeProtoString(network, 200, "100");
+        writeProtoUInt(network, 300, 3);
+        writeProtoString(network, 400, std::to_string(state_.uin));
+        writeProtoUInt(network, 600, 4);
+        BinaryWriter data;
+        writeProtoMessage(data, 100, client.data());
+        writeProtoMessage(data, 200, entry.data());
+        writeProtoMessage(data, 300, network.data());
+        BinaryWriter extension;
+        writeProtoUInt(extension, 1, 100);
+        writeProtoUInt(extension, 2, 1);
+        writeProtoMessage(extension, 100, data.data());
+        writeProtoUInt(extension, 200, 1);
+        file.extension = extension.take();
+    }
+    return file;
+}
+
+void uploadFileData(
+    const FileUploadData &file,
+    const std::function<void(std::uint64_t)> &progress,
+    const std::function<bool()> &cancelled)
+{
+    struct stat info{};
+    if (::stat(file.path.c_str(), &info) != 0
+        || static_cast<std::uint64_t>(info.st_size) != file.size
+        || static_cast<std::uint64_t>(info.st_dev) != file.device
+        || static_cast<std::uint64_t>(info.st_ino) != file.inode
+        || info.st_mtim.tv_sec * 1000000000LL + info.st_mtim.tv_nsec
+            != file.modified) {
+        throw std::runtime_error("待发送文件已被修改，请重新选择");
+    }
+    if (cancelled && cancelled()) throw std::runtime_error("已取消发送");
+    if (file.exists) {
+        if (progress) progress(file.size);
+        return;
+    }
+    std::ifstream input(file.path, std::ios::binary);
+    if (!input) throw std::runtime_error("无法读取待发送文件");
+    constexpr std::size_t chunkSize = 1024 * 1024;
+    std::uint64_t offset = 0;
+    std::uint32_t sequence = 0;
+    do {
+        if (cancelled && cancelled()) throw std::runtime_error("已取消发送");
+        const auto length = static_cast<std::size_t>(
+            std::min<std::uint64_t>(chunkSize, file.size - offset));
+        Bytes chunk(length);
+        if (length && !input.read(reinterpret_cast<char *>(chunk.data()), length)) {
+            throw std::runtime_error("文件读取失败");
+        }
+        BinaryWriter base;
+        writeProtoUInt(base, 1, 1);
+        writeProtoString(base, 2, std::to_string(file.selfUin));
+        writeProtoString(base, 3, "PicUp.DataUp");
+        writeProtoUInt(base, 4, ++sequence);
+        writeProtoUInt(base, 6, file.appId);
+        writeProtoUInt(base, 7, 16);
+        writeProtoUInt(base, 8, file.group ? 71 : 69);
+        BinaryWriter segment;
+        writeProtoUInt(segment, 2, file.size);
+        writeProtoUInt(segment, 3, offset);
+        writeProtoUInt(segment, 4, length);
+        writeProtoMessage(segment, 6, file.ticket);
+        writeProtoMessage(segment, 8, digest(chunk, EVP_md5()));
+        writeProtoMessage(segment, 9, file.md5);
+        BinaryWriter signature;
+        writeProtoUInt(signature, 1, 8);
+        writeProtoMessage(signature, 2, file.a2);
+        writeProtoUInt(signature, 3, file.appId);
+        BinaryWriter head;
+        writeProtoMessage(head, 1, base.data());
+        writeProtoMessage(head, 2, segment.data());
+        writeProtoMessage(head, 3, file.extension);
+        writeProtoUInt(head, 4, 0);
+        writeProtoMessage(head, 5, signature.data());
+        BinaryWriter frame;
+        frame.writeU8(0x28);
+        frame.writeU32(static_cast<std::uint32_t>(head.data().size()));
+        frame.writeU32(static_cast<std::uint32_t>(length));
+        frame.writeBytes(head.data());
+        frame.writeBytes(chunk);
+        frame.writeU8(0x29);
+        const auto response = httpPostInsecure(
+            file.host, file.port,
+            "/cgi-bin/httpconn?htcmd=0x6FF0087&uin=" + std::to_string(file.selfUin),
+            frame.data(), nullptr);
+        if (response.size() < 10 || response.front() != 0x28
+            || response.back() != 0x29) {
+            throw std::runtime_error("文件上传响应无效");
+        }
+        BinaryReader reader(response);
+        reader.skip(1);
+        const auto headLength = reader.readU32();
+        reader.skip(4);
+        const auto responseHead = reader.readBytes(headLength);
+        const auto code = readProtoUIntAt(responseHead, std::array{3}).value_or(0);
+        if (code != 0) {
+            throw std::runtime_error("文件分块上传失败，错误码 " + std::to_string(code));
+        }
+        offset += length;
+        if (progress) progress(offset);
+    } while (offset < file.size);
+    if (::stat(file.path.c_str(), &info) != 0
+        || static_cast<std::uint64_t>(info.st_size) != file.size
+        || info.st_mtim.tv_sec * 1000000000LL + info.st_mtim.tv_nsec
+            != file.modified) {
+        throw std::runtime_error("上传期间文件已被修改，请重新选择");
+    }
+}
+
+IncomingMessage Session::finishFileUpload(
+    std::uint64_t peerUin, const std::string &peerUid,
+    const FileUploadData &file)
+{
+    IncomingMessage sent;
+    sent.chatUin = peerUin;
+    sent.type = file.group ? 82 : 166;
+    sent.fromUin = state_.uin;
+    sent.fromUid = state_.uid;
+    sent.toUid = peerUid;
+    sent.time = unixTime();
+    sent.outgoing = true;
+    sent.mediaKind = MediaKind::File;
+    sent.mediaOnly = true;
+    sent.fileName = file.name;
+    sent.fileSize = file.size;
+    sent.fileMd5 = hexDigest(file.md5);
+    sent.fileHash = file.fileHash;
+    sent.text = "[文件] " + file.name;
+    BinaryWriter request;
+    if (file.group) {
+        BinaryWriter entry;
+        writeProtoUInt(entry, 1, file.busId);
+        writeProtoString(entry, 2, file.fileId);
+        writeProtoUInt(entry, 5, 1);
+        BinaryWriter feed;
+        writeProtoUInt(feed, 1, peerUin);
+        writeProtoUInt(feed, 2, 4);
+        writeProtoMessage(feed, 3, entry.data());
+        writeProtoMessage(request, 5, feed.data());
+        const auto response = requestService(
+            "OidbSvcTrpcTcp.0x6d9_4",
+            buildOidbEnvelope(0x6d9, 4, request.data()));
+        debugDump("file-send-response", response);
+        const auto code = readProtoUIntAt(response, std::array{3}).value_or(0);
+        if (code != 0) throw std::runtime_error("发送群文件失败，错误码 " + std::to_string(code));
+        const auto result = readProtoStringAt(response, std::array{4, 5});
+        if (result.empty()) throw std::runtime_error("群文件发送响应不完整");
+        const Bytes body(result.begin(), result.end());
+        const auto feedCode = readProtoUIntAt(body, std::array{1}).value_or(0);
+        if (feedCode != 0) throw std::runtime_error("群文件发送被拒绝，错误码 " + std::to_string(feedCode));
+        sent.fileId = file.fileId;
+    } else {
+        BinaryWriter completed;
+        writeProtoString(completed, 10, state_.uid);
+        writeProtoString(completed, 20, peerUid);
+        writeProtoString(completed, 30, file.fileId);
+        writeProtoUInt(completed, 40, 0);
+        writeProtoUInt(request, 1, 800);
+        writeProtoUInt(request, 2, 1);
+        writeProtoMessage(request, 10, completed.data());
+        writeProtoUInt(request, 101, 3);
+        writeProtoUInt(request, 102, 1);
+        const auto response = requestService(
+            "OidbSvcTrpcTcp.0xe37_800",
+            buildOidbEnvelope(0xe37, 800, request.data()));
+        debugDump("file-completed-response", response);
+        const auto code = readProtoUIntAt(response, std::array{3}).value_or(0);
+        if (code != 0) throw std::runtime_error("确认文件上传失败，错误码 " + std::to_string(code));
+        BinaryWriter offline;
+        writeProtoUInt(offline, 1, 0);
+        writeProtoString(offline, 3, file.fileId);
+        writeProtoMessage(offline, 4, file.md5);
+        writeProtoString(offline, 5, file.name);
+        writeProtoUInt(offline, 6, file.size);
+        writeProtoUInt(offline, 9, 1);
+        writeProtoUInt(offline, 10, 0);
+        writeProtoString(offline, 57, file.fileHash);
+        BinaryWriter rich;
+        writeProtoMessage(rich, 3, offline.data());
+        BinaryWriter body;
+        writeProtoMessage(body, 1, rich.data());
+        BinaryWriter c2c;
+        writeProtoUInt(c2c, 1, peerUin);
+        writeProtoString(c2c, 2, peerUid);
+        BinaryWriter routing;
+        writeProtoMessage(routing, 1, c2c.data());
+        const auto random = crypto::randomBytes(4);
+        const auto value = (static_cast<std::uint32_t>(random[0]) << 24)
+            | (static_cast<std::uint32_t>(random[1]) << 16)
+            | (static_cast<std::uint32_t>(random[2]) << 8) | random[3];
+        BinaryWriter content;
+        writeProtoUInt(content, 1, 1);
+        writeProtoUInt(content, 2, 0);
+        writeProtoUInt(content, 3, 0);
+        BinaryWriter message;
+        writeProtoMessage(message, 1, routing.data());
+        writeProtoMessage(message, 2, content.data());
+        writeProtoMessage(message, 3, body.data());
+        writeProtoUInt(message, 4, (static_cast<std::uint64_t>(unixTime()) << 20) | (value & 0xfffff));
+        writeProtoUInt(message, 5, value);
+        const auto result = requestService("MessageSvc.PbSendMsg", message.data());
+        const auto resultCode = readProtoUIntAt(result, std::array{1}).value_or(0);
+        if (resultCode != 0) throw std::runtime_error("发送私聊文件失败，错误码 " + std::to_string(resultCode));
+        sent.sequence = readProtoUIntAt(result, std::array{14}).value_or(0);
+        sent.fileUuid = file.fileId;
+    }
+    return sent;
 }
 
 std::string Session::resolveFileUrl(const IncomingMessage &message,

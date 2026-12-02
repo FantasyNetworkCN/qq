@@ -441,6 +441,26 @@ void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
     wakeWorker();
 }
 
+void QqLoginApi::sendFile(std::uint64_t uin, const std::string &uid,
+                          const std::string &path, int type,
+                          std::uint64_t localId)
+{
+    if (uin == 0 || path.empty() || localId == 0
+        || (type == 166 && uid.empty())) {
+        return;
+    }
+    const std::lock_guard lock(outgoingMutex_);
+    OutgoingMessage message;
+    message.uin = uin;
+    message.uid = uid;
+    message.type = type;
+    message.localId = localId;
+    message.fileMessage = true;
+    message.filePath = path;
+    outgoing_.push_back(std::move(message));
+    wakeWorker();
+}
+
 void QqLoginApi::loadHistory(std::uint64_t uin, const std::string &uid,
                              int type, qq::HistoryCursor cursor)
 {
@@ -688,6 +708,36 @@ void QqLoginApi::readEvents()
                     callback(std::stoull(std::string(fields[1])),
                              decodeText(std::string(fields[2])),
                              std::string(fields[3]));
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "file_progress" && fields.size() >= 7) {
+            try {
+                if (onFileProgress) {
+                    onFileProgress(
+                        std::stoull(std::string(fields[1])),
+                        std::stoull(std::string(fields[2])),
+                        std::stoull(std::string(fields[3])),
+                        std::stod(std::string(fields[4])),
+                        std::stoi(std::string(fields[5])),
+                        decodeText(std::string(fields[6])));
+                }
+            } catch (const std::exception &) {
+            }
+        } else if (kind == "file_sent" && fields.size() >= 11) {
+            try {
+                if (onFileSent) {
+                    onFileSent(
+                        std::stoull(std::string(fields[1])),
+                        std::stoull(std::string(fields[2])),
+                        std::stoi(std::string(fields[3])),
+                        decodeText(std::string(fields[4])),
+                        std::stoull(std::string(fields[5])),
+                        decodeText(std::string(fields[6])),
+                        decodeText(std::string(fields[7])),
+                        decodeText(std::string(fields[8])),
+                        decodeText(std::string(fields[9])),
+                        std::stoull(std::string(fields[10])));
                 }
             } catch (const std::exception &) {
             }
@@ -986,9 +1036,90 @@ void QqLoginApi::messageLoop()
         Clock::time_point started;
     };
     std::optional<PendingBatch> pendingBatch;
+    struct PendingFile
+    {
+        OutgoingMessage message;
+        std::future<qq::wtlogin::FileUploadData> future;
+        std::optional<qq::wtlogin::FileUploadData> prepared;
+    };
+    std::optional<PendingFile> pendingFile;
     while (!stopRequested_ && !restartRequested_ && !cancelRequested_) {
         eventfd_t wakeCount{};
         while (::eventfd_read(workerWakeFd_, &wakeCount) < 0 && errno == EINTR) {}
+        if (pendingFile
+            && pendingFile->future.wait_for(std::chrono::milliseconds(0))
+                   == std::future_status::ready) {
+            try {
+                const auto localId = pendingFile->message.localId;
+                if (!pendingFile->prepared) {
+                    pendingFile->prepared = session_->prepareFileUpload(
+                        pendingFile->message.uin,
+                        pendingFile->message.uid,
+                        pendingFile->future.get(),
+                        pendingFile->message.type);
+                    const auto file = *pendingFile->prepared;
+                    emitEvent("file_progress\t" + std::to_string(localId)
+                              + "\t0\t" + std::to_string(file.size)
+                              + "\t0\t2\t");
+                    pendingFile->future = std::async(
+                        std::launch::async, [this, file, localId]() mutable {
+                            const auto started = Clock::now();
+                            auto lastReport = started;
+                            qq::wtlogin::uploadFileData(
+                                file, [this, localId, &file, &started,
+                                       &lastReport](std::uint64_t bytes) {
+                                    const auto now = Clock::now();
+                                    if (bytes != file.size
+                                        && now - lastReport
+                                            < std::chrono::milliseconds(200)) {
+                                        return;
+                                    }
+                                    lastReport = now;
+                                    const double elapsed =
+                                        std::chrono::duration<double>(
+                                            now - started).count();
+                                    const double speed = elapsed > 0
+                                        ? static_cast<double>(bytes) / elapsed
+                                        : 0;
+                                    emitEvent(
+                                        "file_progress\t"
+                                        + std::to_string(localId) + "\t"
+                                        + std::to_string(bytes) + "\t"
+                                        + std::to_string(file.size) + "\t"
+                                        + std::to_string(speed) + "\t3\t");
+                                },
+                                [this] {
+                                    return stopRequested_ || restartRequested_
+                                        || cancelRequested_;
+                                });
+                            wakeWorker();
+                            return file;
+                        });
+                    continue;
+                }
+                const auto file = pendingFile->future.get();
+                const auto sent = session_->finishFileUpload(
+                    pendingFile->message.uin, pendingFile->message.uid, file);
+                emitEvent("file_sent\t" + std::to_string(localId) + "\t"
+                          + std::to_string(pendingFile->message.uin) + "\t"
+                          + std::to_string(pendingFile->message.type) + "\t"
+                          + encodeText(file.name) + "\t"
+                          + std::to_string(file.size) + "\t"
+                          + encodeText(sent.fileId) + "\t"
+                          + encodeText(sent.fileUuid) + "\t"
+                          + encodeText(sent.fileHash) + "\t"
+                          + encodeText(sent.fileMd5) + "\t"
+                          + std::to_string(sent.sequence));
+                emitEvent("file_progress\t" + std::to_string(localId)
+                          + "\t" + std::to_string(file.size) + "\t"
+                          + std::to_string(file.size) + "\t0\t4\t");
+            } catch (const std::exception &error) {
+                emitEvent("file_progress\t"
+                          + std::to_string(pendingFile->message.localId)
+                          + "\t0\t0\t0\t5\t" + encodeText(error.what()));
+            }
+            pendingFile.reset();
+        }
         if (pendingBatch
             && pendingBatch->future.wait_for(std::chrono::milliseconds(0))
                 == std::future_status::ready) {
@@ -1030,11 +1161,11 @@ void QqLoginApi::messageLoop()
             const std::lock_guard lock(outgoingMutex_);
             if (!outgoing_.empty()) {
                 auto selected = outgoing_.begin();
-                if (pendingBatch) {
+                if (pendingBatch || pendingFile) {
                     selected = std::find_if(
                         outgoing_.begin(), outgoing_.end(),
                         [](const OutgoingMessage &message) {
-                            return !message.batchMessage;
+                            return !message.batchMessage && !message.fileMessage;
                         });
                 }
                 if (selected != outgoing_.end()) {
@@ -1047,7 +1178,21 @@ void QqLoginApi::messageLoop()
         if (hasOutgoing) {
             try {
                 std::uint64_t sentSequence = 0;
-                if (outgoing.batchMessage) {
+                if (outgoing.fileMessage) {
+                    const auto localId = outgoing.localId;
+                    emitEvent("file_progress\t" + std::to_string(localId)
+                              + "\t0\t0\t0\t1\t");
+                    pendingFile.emplace();
+                    pendingFile->message = std::move(outgoing);
+                    pendingFile->future = std::async(
+                        std::launch::async,
+                        [this, path = pendingFile->message.filePath] {
+                            return qq::wtlogin::hashUploadFile(path, [this] {
+                                return stopRequested_ || restartRequested_
+                                    || cancelRequested_;
+                            });
+                        });
+                } else if (outgoing.batchMessage) {
                     const auto started = Clock::now();
                     if (std::getenv("QQ_IMAGE_SEND_DEBUG")) {
                         std::fprintf(stderr, "image send count=%zu queue_ms=%lld\n",
@@ -1091,7 +1236,8 @@ void QqLoginApi::messageLoop()
                         outgoing.uin, outgoing.uid, outgoing.text,
                         outgoing.reply, outgoing.mentions);
                 }
-                if (!outgoing.imageMessage && !outgoing.batchMessage) {
+                if (!outgoing.fileMessage && !outgoing.imageMessage
+                    && !outgoing.batchMessage) {
                     qq::wtlogin::IncomingMessage sent;
                     sent.chatUin = outgoing.uin;
                     sent.type = outgoing.type;

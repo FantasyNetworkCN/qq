@@ -2,7 +2,10 @@
 #include "../src/protocol/qqwtlogin.cpp"
 
 #include <iostream>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
+#include <unistd.h>
 
 namespace {
 using namespace qq::wtlogin;
@@ -104,6 +107,40 @@ void testBatchMentions()
                 "batch mentions must preserve both image elements");
     }
 }
+
+void testFileHashing()
+{
+    std::string pattern =
+        (std::filesystem::temp_directory_path() / "qq-file-upload-XXXXXX")
+            .string();
+    std::vector<char> mutablePath(pattern.begin(), pattern.end());
+    mutablePath.push_back('\0');
+    const int descriptor = ::mkstemp(mutablePath.data());
+    require(descriptor >= 0, "could not create temporary file upload fixture");
+    const std::string path(mutablePath.data());
+    const Bytes contents{'f', 'i', 'l', 'e', '-', 'd', 'a', 't', 'a'};
+    const auto written = ::write(descriptor, contents.data(), contents.size());
+    ::close(descriptor);
+    require(written == static_cast<ssize_t>(contents.size()),
+            "could not write temporary file upload fixture");
+
+    const auto file = hashUploadFile(path);
+    std::filesystem::remove(path);
+    require(file.name.starts_with("qq-file-upload-")
+                && file.size == contents.size()
+                && file.md5 == digest(contents, EVP_md5())
+                && file.sha1 == digest(contents, EVP_sha1())
+                && file.md5First10MiB == digest(contents, EVP_md5()),
+            "streamed file metadata or digests are incorrect");
+    bool missingFileRejected = false;
+    try {
+        hashUploadFile(path);
+    } catch (const std::exception &) {
+        missingFileRejected = true;
+    }
+    require(missingFileRejected,
+            "missing file must fail before starting an upload");
+}
 }
 
 int main()
@@ -112,6 +149,7 @@ int main()
         testUploadSignature();
         testImageElements();
         testBatchMentions();
+        testFileHashing();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

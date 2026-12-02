@@ -326,7 +326,20 @@ std::optional<PickedImage> imageFromUri(const std::string &uri)
     return path.empty() ? std::nullopt : readPickedFile(path);
 }
 
-std::vector<PickedImage> chooseImageFiles()
+std::optional<PickedFile> fileFromUri(const std::string &uri)
+{
+    const std::string path = fileUriToPath(uri);
+    if (path.empty() || path.find('\0') != std::string::npos) return {};
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error)) return {};
+    const auto size = std::filesystem::file_size(path, error);
+    if (error) return {};
+    PickedFile result{path, std::filesystem::path(path).filename().string(), size};
+    result.image = readPickedFile(path);
+    return result;
+}
+
+std::vector<PickedFile> chooseFiles()
 {
     DBusError error;
     dbus_error_init(&error);
@@ -351,7 +364,7 @@ std::vector<PickedImage> chooseImageFiles()
     DBusMessageIter arguments;
     DBusMessageIter options;
     const char *parent = "";
-    const char *title = "发送图片";
+    const char *title = "发送文件或图片";
     dbus_message_iter_init_append(request, &arguments);
     dbus_message_iter_append_basic(&arguments, DBUS_TYPE_STRING, &parent);
     dbus_message_iter_append_basic(&arguments, DBUS_TYPE_STRING, &title);
@@ -409,13 +422,59 @@ response_received:
     dbus_connection_flush(connection);
     dbus_connection_close(connection);
     dbus_connection_unref(connection);
-    std::vector<PickedImage> images;
+    std::vector<PickedFile> files;
     for (const auto &uri : uris) {
-        if (auto image = imageFromUri(uri)) {
-            images.push_back(std::move(*image));
+        if (auto file = fileFromUri(uri)) {
+            files.push_back(std::move(*file));
         }
     }
+    return files;
+}
+
+std::vector<PickedImage> chooseImageFiles()
+{
+    std::vector<PickedImage> images;
+    for (auto &file : chooseFiles()) {
+        if (file.image) images.push_back(std::move(*file.image));
+    }
     return images;
+}
+
+std::vector<PickedFile> clipboardFiles()
+{
+    Display *display = XOpenDisplay(nullptr);
+    if (!display) return {};
+    const Window requestor = XCreateSimpleWindow(
+        display, DefaultRootWindow(display), 0, 0, 1, 1, 0, 0, 0);
+    XSelectInput(display, requestor, PropertyChangeMask);
+    const Atom selection = XInternAtom(display, "CLIPBOARD", False);
+    const Atom property = XInternAtom(display, "QQ_CLIPBOARD_FILES", False);
+    const Atom target = XInternAtom(display, "text/uri-list", False);
+    XConvertSelection(display, selection, target, property, requestor, CurrentTime);
+    XFlush(display);
+    Atom received = None;
+    std::vector<PickedFile> files;
+    if (waitSelection(display, requestor, selection, target, received)) {
+        if (const auto bytes = readSelectionProperty(display, requestor, received)) {
+            std::string uris(bytes->begin(), bytes->end());
+            std::size_t offset = 0;
+            while (offset < uris.size()) {
+                const auto end = uris.find_first_of("\r\n", offset);
+                const auto uri = uris.substr(offset, end - offset);
+                if (!uri.empty() && uri.front() != '#') {
+                    if (auto file = fileFromUri(uri)) {
+                        files.push_back(std::move(*file));
+                    }
+                }
+                if (end == std::string::npos) break;
+                offset = uris.find_first_not_of("\r\n", end);
+                if (offset == std::string::npos) break;
+            }
+        }
+    }
+    XDestroyWindow(display, requestor);
+    XCloseDisplay(display);
+    return files;
 }
 
 std::optional<PickedImage> clipboardImage()
