@@ -4,7 +4,7 @@
 
 ```bash
 DEB=/tmp/qq-3.2.36/opt/QQ/resources/app
-g++ -std=c++20 -O1 -rdynamic -I src/protocol reverse/tools/reverse/tools/sign_call.cpp reverse/tools/native_loader.cpp -o sign_call -lssl -lcrypto -ldl
+g++ -std=c++20 -O1 -rdynamic -I src/protocol reverse/tools/sign_call.cpp reverse/tools/native_loader.cpp -o sign_call -lssl -lcrypto -ldl
 QQ_SIGNING_MODULE=$DEB/wrapper.node ./sign_call
 ```
 
