@@ -109,3 +109,28 @@ ELF 动态信息：
 4. 黄金向量逐字节比对。
 
 尚未完成：blob 生成器落盘、运行期 loader、TLS 两个符号处理。
+
+## 嵌入执行原型（第一版）
+
+已完成：
+
+- 工作集 blob：289 页 / 1,183,744 B（gzip ≈ 386 KB）
+- 重定位表：3,730 条（过滤到工作集页内），137,045 B
+- 运行期 loader：mmap 保留原虚拟跨度、按偏移复制页、应用
+  RELATIVE / R_X86_64_64 / GLOB_DAT / JUMP_SLOT / TLS、`mprotect` 还原权限
+- 已能执行 `0x691d00b`（init），并在 `configure` 阶段推进到创建线程
+
+当前阻塞点：
+
+- 静态快照保存的是"已跑过构造函数"的数据，里面有大量**运行期计算的绝对指针**
+  （std::string/容器堆指针、std::function 目标等），它们不在 RELA 表里，换进程后失效。
+- 症状：`configure` 创建的线程入口变成 `base+0`。
+- 结论：不能快照 post-constructor 数据，必须像 ELF loader 一样：
+  1. 用**文件原始字节**（RW 段 + bss 0）作为初始镜像；
+  2. 先应用重定位；
+  3. 执行 `DT_INIT (0x8efa400)` 和 `DT_INIT_ARRAY (0x8efea50, 265 项)`；
+  4. 再调用 `init` / `configure` / `0x690e739`。
+
+下一步：懒分页分析器（SIGSEGV 时从原文件映射缺页并记录），跑完
+构造函数 + init + configure + sign，得到最终页集合；产品 loader 只带这份页集合，
+在运行期自己跑 INIT_ARRAY，不需要 wrapper 文件。
