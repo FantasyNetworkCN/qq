@@ -162,3 +162,17 @@ BDH 侧（群文件也可能走的新路径）：
 1. 对 `0x690e739` 做输入/输出定位，确认它是否产生前 16 B；
 2. 逐层把 VM 状态机翻译成 C++（状态常量 → switch），保留确定的时间输入；
 3. 用冻结时钟的官方输出做黄金测试，逐字节对齐。
+
+## 签名器分层（继续）
+
+- `0x690e739(out, ctx, seq_string, payload_string)` 返回一个 **48 B 中间值**
+  （libstdc++ std::string 布局：[ptr,len,cap]，len=0x30）。
+- 该 48 B 中间值与最终 `sign` **不相同**，说明后面还有一层混合。
+- 最终三个输出槽位在 VM 入口 `0x69225ac` 的 `rbp/0x100/0x200`，
+  由 `0x690e739`、`0x690c820`、`0x68fda72` 分别填充后再经过尾部状态机转换。
+- 已捕获样例（payload=32×0x00，seq="1"，machineId=32×'a'，uin=123456）：
+  - `0x690e739` 输出：`0f1c05864a53903de727f7fac4fad7c3ff7f70088f422371b88daae8ebfdeb68798421721eba99a441f8c7cfe1eed4c0`
+  - 同次最终 sign：`8828b1bb468e1c075d0c8a4bd3d8790f6fba54435ac7c5127dd2fbcb85e9cf06deabe2ab3cfd387e0eb7b7eece3256ee`
+
+下一步：分别捕获 `0x690c820` / `0x68fda72` 的输出和最终槽位内容，建立
+`(payload, seq, machineId, uin, time) -> sign` 的逐层黄金测试，再开始 C++ port。
