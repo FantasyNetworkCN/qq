@@ -176,3 +176,39 @@ BDH 侧（群文件也可能走的新路径）：
 
 下一步：分别捕获 `0x690c820` / `0x68fda72` 的输出和最终槽位内容，建立
 `(payload, seq, machineId, uin, time) -> sign` 的逐层黄金测试，再开始 C++ port。
+
+## 关键突破：0x690e739 就是最终签名
+
+用 gdb 在 `0x69225ac` 中三个阶段调用后分别取输出，确认：
+
+- `0x690e739(out, ctx, seq, payload)` 返回的 48 B **与最终 sign 完全一致**（同一 payload/seq/config 下逐字节相同）。
+- `0x690c820`、`0x68fda72` 只填充辅助槽，不改变最终 48 B。
+- 因此只需要移植/复用 `0x690e739` 这一个函数树。
+
+已可独立调用（分析用，不进入产品）：
+
+```cpp
+// 加载 wrapper.node，dlinfo 取 base
+init(base+0x691d00b, log, get, set);
+const char* cfg[] = {"", "linux", "", "123456", "machineId..."};
+configure(base+0x691d691, cfg);
+
+unsigned char ctx[160] = {};
+ctx[8] = 1;
+std::string seq = "1";
+std::string payload(32, '\0');
+std::string out;
+((void(*)(std::string*, void*, std::string*, std::string*))(base+0x690e739))(
+    &out, ctx, &seq, &payload);
+// out.size() == 48，内容即 sign
+```
+
+样例（payload=32×0x00, seq="1", uin=123456, machineId=32×'a'）：
+
+```
+150a9656348aa8d2231db65f4993e029d4e8589a526980944eed162a54d8799d33a6be0e3d37b68a6c3ad99e0203d28a
+```
+
+下一步选择：
+1. 直接移植 `0x690e739` 的函数树（VM 状态机，工作量大）；
+2. 用页面触碰测量 `0x690e739` 真正执行的代码/数据页，把这段实现以嵌入镜像方式编进程序（不含 .so 文件）。
