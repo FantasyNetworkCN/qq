@@ -4459,6 +4459,69 @@ FileUploadData hashUploadFile(
     return file;
 }
 
+namespace {
+
+void requireFileResponseSuccess(const Bytes &body, int codeField,
+                                int detailField, std::string_view stage)
+{
+    const auto status = readProtoUIntAt(body, std::array{codeField});
+    if (!status || *status == 0) return;
+    const auto code = static_cast<std::int32_t>(*status);
+    std::string message = std::string(stage) + "失败（" + std::to_string(code) + "）";
+    if (detailField != 0) {
+        auto detail = readProtoStringAt(body, std::array{detailField});
+        if (!detail.empty()) {
+            message += "：" + detail.substr(0, 256);
+        }
+    }
+    throw std::runtime_error(message);
+}
+
+Bytes readFileResponseBody(const Bytes &response, std::string_view stage)
+{
+    requireFileResponseSuccess(response, 3, 5, stage);
+    const auto body = readProtoStringAt(response, std::array{4});
+    if (body.empty()) throw std::runtime_error(std::string(stage) + "未返回结果");
+    return {body.begin(), body.end()};
+}
+
+void checkGroupFileFeedResponse(const Bytes &response)
+{
+    const auto body = readFileResponseBody(response, "发布群文件");
+    const auto feed = readProtoStringAt(body, std::array{5});
+    const Bytes result(feed.begin(), feed.end());
+    requireFileResponseSuccess(result, 1, 2, "发布群文件");
+    const auto entries = readProtoMessages(result, 4);
+    if (entries.empty()) throw std::runtime_error("发布群文件未返回文件结果");
+    requireFileResponseSuccess(entries.front(), 1, 2, "发布群文件");
+}
+
+void checkFileChunkResponse(const Bytes &response)
+{
+    if (response.size() < 10 || response.front() != 0x28
+        || response.back() != 0x29) {
+        throw std::runtime_error("上传文件数据未收到有效回执");
+    }
+    BinaryReader reader(response);
+    reader.skip(1);
+    const auto headerLength = reader.readU32();
+    const auto bodyLength = reader.readU32();
+    if (headerLength == 0
+        || std::uint64_t{headerLength} + bodyLength + 1 != reader.remaining()) {
+        throw std::runtime_error("文件上传回执长度无效");
+    }
+    const auto header = reader.readBytes(headerLength);
+    requireFileResponseSuccess(header, 3, 0, "上传文件数据");
+    const auto segment = readProtoStringAt(header, std::array{2});
+    if (segment.empty() && !readProtoUIntAt(header, std::array{3})) {
+        throw std::runtime_error("文件上传回执缺少分块结果");
+    }
+    requireFileResponseSuccess(Bytes(segment.begin(), segment.end()),
+                               5, 0, "上传文件分块");
+}
+
+} // namespace
+
 FileUploadData Session::prepareFileUpload(
     std::uint64_t peerUin, const std::string &peerUid,
     FileUploadData file, int type)
@@ -4510,21 +4573,13 @@ FileUploadData Session::prepareFileUpload(
         buildOidbEnvelope(file.group ? 0x6d6 : 0xe37,
                           file.group ? 0 : 1700, request.data()));
     debugDump("file-upload-response", response);
-    const auto code = readProtoUIntAt(response, std::array{3}).value_or(0);
-    if (code != 0) {
-        throw std::runtime_error("申请文件上传失败，错误码 " + std::to_string(code));
-    }
-    const auto bodyString = readProtoStringAt(response, std::array{4});
-    const Bytes body(bodyString.begin(), bodyString.end());
+    const auto body = readFileResponseBody(response, "申请上传");
     const auto resultString = readProtoStringAt(
         body, std::array{file.group ? 1 : 19});
     const Bytes result(resultString.begin(), resultString.end());
     if (result.empty()) throw std::runtime_error("文件上传申请缺少响应");
-    const auto innerCode = readProtoUIntAt(
-        result, std::array{file.group ? 1 : 10}).value_or(0);
-    if (innerCode != 0) {
-        throw std::runtime_error("文件上传被拒绝，错误码 " + std::to_string(innerCode));
-    }
+    requireFileResponseSuccess(result, file.group ? 1 : 10,
+                               file.group ? 2 : 20, "申请上传");
     file.fileId = readProtoStringAt(result, std::array{file.group ? 7 : 90});
     file.fileHash = readProtoStringAt(result, std::array{200});
     file.busId = static_cast<std::uint32_t>(
@@ -4644,19 +4699,7 @@ void uploadFileData(
             file.host, file.port,
             "/cgi-bin/httpconn?htcmd=0x6FF0087&uin=" + std::to_string(file.selfUin),
             frame.data(), nullptr);
-        if (response.size() < 10 || response.front() != 0x28
-            || response.back() != 0x29) {
-            throw std::runtime_error("文件上传响应无效");
-        }
-        BinaryReader reader(response);
-        reader.skip(1);
-        const auto headLength = reader.readU32();
-        reader.skip(4);
-        const auto responseHead = reader.readBytes(headLength);
-        const auto code = readProtoUIntAt(responseHead, std::array{3}).value_or(0);
-        if (code != 0) {
-            throw std::runtime_error("文件分块上传失败，错误码 " + std::to_string(code));
-        }
+        checkFileChunkResponse(response);
         offset += length;
         if (progress) progress(offset);
     } while (offset < file.size);
@@ -4702,13 +4745,7 @@ IncomingMessage Session::finishFileUpload(
             "OidbSvcTrpcTcp.0x6d9_4",
             buildOidbEnvelope(0x6d9, 4, request.data()));
         debugDump("file-send-response", response);
-        const auto code = readProtoUIntAt(response, std::array{3}).value_or(0);
-        if (code != 0) throw std::runtime_error("发送群文件失败，错误码 " + std::to_string(code));
-        const auto result = readProtoStringAt(response, std::array{4, 5});
-        if (result.empty()) throw std::runtime_error("群文件发送响应不完整");
-        const Bytes body(result.begin(), result.end());
-        const auto feedCode = readProtoUIntAt(body, std::array{1}).value_or(0);
-        if (feedCode != 0) throw std::runtime_error("群文件发送被拒绝，错误码 " + std::to_string(feedCode));
+        checkGroupFileFeedResponse(response);
         sent.fileId = file.fileId;
     } else {
         BinaryWriter completed;

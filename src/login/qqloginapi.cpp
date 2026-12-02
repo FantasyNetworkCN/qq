@@ -1041,6 +1041,7 @@ void QqLoginApi::messageLoop()
         OutgoingMessage message;
         std::future<qq::wtlogin::FileUploadData> future;
         std::optional<qq::wtlogin::FileUploadData> prepared;
+        std::string_view stage = "校验文件";
     };
     std::optional<PendingFile> pendingFile;
     while (!stopRequested_ && !restartRequested_ && !cancelRequested_) {
@@ -1052,10 +1053,12 @@ void QqLoginApi::messageLoop()
             try {
                 const auto localId = pendingFile->message.localId;
                 if (!pendingFile->prepared) {
+                    auto hashed = pendingFile->future.get();
+                    pendingFile->stage = "申请上传";
                     pendingFile->prepared = session_->prepareFileUpload(
                         pendingFile->message.uin,
                         pendingFile->message.uid,
-                        pendingFile->future.get(),
+                        std::move(hashed),
                         pendingFile->message.type);
                     const auto file = *pendingFile->prepared;
                     emitEvent("file_progress\t" + std::to_string(localId)
@@ -1095,9 +1098,11 @@ void QqLoginApi::messageLoop()
                             wakeWorker();
                             return file;
                         });
+                    pendingFile->stage = "上传文件";
                     continue;
                 }
                 const auto file = pendingFile->future.get();
+                pendingFile->stage = "提交文件消息";
                 const auto sent = session_->finishFileUpload(
                     pendingFile->message.uin, pendingFile->message.uid, file);
                 emitEvent("file_sent\t" + std::to_string(localId) + "\t"
@@ -1114,9 +1119,14 @@ void QqLoginApi::messageLoop()
                           + "\t" + std::to_string(file.size) + "\t"
                           + std::to_string(file.size) + "\t0\t4\t");
             } catch (const std::exception &error) {
+                const auto reason =
+                    std::string(pendingFile->stage) + "：" + error.what();
+                if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+                    std::fprintf(stderr, "file send failed: %s\n", reason.c_str());
+                }
                 emitEvent("file_progress\t"
                           + std::to_string(pendingFile->message.localId)
-                          + "\t0\t0\t0\t5\t" + encodeText(error.what()));
+                          + "\t0\t0\t0\t5\t" + encodeText(reason));
             }
             pendingFile.reset();
         }

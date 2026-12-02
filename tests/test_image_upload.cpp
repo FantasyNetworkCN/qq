@@ -141,6 +141,55 @@ void testFileHashing()
     require(missingFileRejected,
             "missing file must fail before starting an upload");
 }
+
+void testFileUploadAcknowledgements()
+{
+    const auto expectError = [](const auto &action, std::string_view expected) {
+        try {
+            action();
+        } catch (const std::exception &error) {
+            require(std::string_view(error.what()).find(expected)
+                        != std::string_view::npos,
+                    "file upload failed without retaining the error reason");
+            return;
+        }
+        throw std::runtime_error("file upload accepted an invalid acknowledgement");
+    };
+    const auto chunkResponse = [](unsigned segmentCode, unsigned bodyLength = 0) {
+        qq::BinaryWriter segment;
+        writeProtoUInt(segment, 5, segmentCode);
+        qq::BinaryWriter head;
+        writeProtoMessage(head, 2, segment.data());
+        writeProtoUInt(head, 3, 0);
+        qq::BinaryWriter response;
+        response.writeU8(0x28);
+        response.writeU32(head.data().size());
+        response.writeU32(bodyLength);
+        response.writeBytes(head.data());
+        response.writeU8(0x29);
+        return response.take();
+    };
+    checkFileChunkResponse(chunkResponse(0));
+    expectError([&] { checkFileChunkResponse(chunkResponse(103)); }, "103");
+    expectError([&] { checkFileChunkResponse(chunkResponse(0, 16)); }, "长度");
+
+    const auto feedResponse = [](bool includeEntry, unsigned entryCode) {
+        qq::BinaryWriter entry;
+        writeProtoUInt(entry, 1, entryCode);
+        if (entryCode != 0) writeProtoString(entry, 2, "server detail");
+        qq::BinaryWriter feed;
+        writeProtoUInt(feed, 1, 0);
+        if (includeEntry) writeProtoMessage(feed, 4, entry.data());
+        qq::BinaryWriter body;
+        writeProtoMessage(body, 5, feed.data());
+        return buildOidbEnvelope(0x6d9, 4, body.data());
+    };
+    checkGroupFileFeedResponse(feedResponse(true, 0));
+    expectError([&] { checkGroupFileFeedResponse(feedResponse(true, 123)); },
+                "server detail");
+    expectError([&] { checkGroupFileFeedResponse(feedResponse(false, 0)); },
+                "未返回文件结果");
+}
 }
 
 int main()
@@ -150,6 +199,7 @@ int main()
         testImageElements();
         testBatchMentions();
         testFileHashing();
+        testFileUploadAcknowledgements();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;

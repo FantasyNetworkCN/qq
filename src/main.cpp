@@ -625,9 +625,22 @@ int composerInputHeight(App &app)
     return app.composer.preferredHeight(composerWidth(app));
 }
 
+bool hasReadyFiles(const App &app)
+{
+    return std::any_of(app.fileAttachments.begin(), app.fileAttachments.end(),
+        [](const auto &file) { return file.stage == 0; });
+}
+
+auto failedAttachment(const App &app)
+{
+    return std::find_if(app.fileAttachments.begin(), app.fileAttachments.end(),
+        [](const auto &file) { return file.stage >= 5 && !file.error.empty(); });
+}
+
 int attachmentRowHeight(const App &app)
 {
-    return app.attachments.empty() && app.fileAttachments.empty() ? 0 : 64;
+    if (app.attachments.empty() && app.fileAttachments.empty()) return 0;
+    return failedAttachment(app) == app.fileAttachments.end() ? 64 : 96;
 }
 
 int replyRowHeight(const App &app)
@@ -3766,6 +3779,20 @@ void renderMain(App &app)
                                CapButt, JoinMiter);
         }
     }
+    const auto failedFile = failedAttachment(app);
+    if (failedFile != app.fileAttachments.end()) {
+        const int left = composerLeft(app);
+        const int width = std::min(composerWidth(app), 520);
+        const int y = std::max(kTopBarHeight + 6,
+            composerBottom(app) - composerInputHeight(app)
+                - replyRowHeight(app) - 92);
+        fillRoundedRect(app, left, y, width, 28, 10, 0x4b2528);
+        drawText(
+            app, app.bodyFont, app.errorColor, left + 10, y + 19,
+            ellipsizeText(app, app.bodyFont,
+                          "文件发送失败 · " + failedFile->error,
+                          width - 20));
+    }
 
     if (app.mentionOpen) {
         const auto popup = mentionPopupBox(
@@ -3833,7 +3860,7 @@ void renderMain(App &app)
     const auto send = sendButton(app);
     const bool canSend = selected
         && (app.composer.text().find_first_not_of(" \t\n") != std::string::npos
-            || attachmentCount(app) != 0);
+            || !app.attachments.empty() || hasReadyFiles(app));
     fillCircle(app, send.x + send.width / 2, send.y + send.height / 2,
                send.width / 2, canSend ? kPrimary : kSurfaceContainerHigh);
     drawSendIcon(app, send.x + send.width / 2, send.y + send.height / 2,
@@ -4952,7 +4979,7 @@ void sendComposer(App &app)
     if (type != 82 && (type != 166 || uid.empty())) return;
     const bool hasText =
         text.find_first_not_of(" \t\n") != std::string::npos;
-    if (!hasText && app.attachments.empty() && app.fileAttachments.empty()) return;
+    if (!hasText && app.attachments.empty() && !hasReadyFiles(app)) return;
     const bool hasImages = !app.attachments.empty();
     const bool hasOptimisticMessage = hasText || hasImages;
     std::vector<qq::MentionTarget> outgoingMentions;
@@ -4973,8 +5000,7 @@ void sendComposer(App &app)
     optimistic.uiId = ++app.nextUiMessageId;
     optimistic.outgoing = true;
     optimistic.fromUin = app.selfUin;
-    optimistic.text = hasText ? text : hasImages ? "[图片]"
-        : "[文件] " + app.fileAttachments.front().file.name;
+    optimistic.text = hasText ? text : "[图片]";
     optimistic.time = now;
     optimistic.pending = true;
     optimistic.statusVisible = true;
@@ -5021,8 +5047,10 @@ void sendComposer(App &app)
         chat->messages.push_back(optimistic);
         app.messageBytes += optimistic.storageSize();
     }
-    chat->preview = optimistic.text;
-    chat->lastActivity = now;
+    if (hasOptimisticMessage) {
+        chat->preview = optimistic.text;
+        chat->lastActivity = now;
+    }
     chat->history.scroll = 0;
     chat->history.firstVisible = 0;
     reorderChats(app);
@@ -5599,7 +5627,19 @@ int main()
             }
         }
         ChatItem::Message *optimistic = nullptr;
-        if (outgoing && !history) {
+        if (outgoing && mediaKind == MediaKind::File) {
+            const auto matching = std::find_if(
+                near, until, [&](const ChatItem::Message &message) {
+                    return message.outgoing && message.fromUin == fromUin
+                        && message.mediaKind == MediaKind::File
+                        && message.localId != 0
+                        && (!message.sequence || !sequence || message.sequence == sequence)
+                        && ((!fileId.empty() && message.fileId == fileId)
+                            || (!fileUuid.empty() && message.fileUuid == fileUuid));
+                });
+            if (matching != until) optimistic = &*matching;
+        }
+        if (!optimistic && outgoing && !history) {
             if (sequence) {
                 const auto matching = std::find_if(
                     near, until, [&](const ChatItem::Message &message) {
@@ -5645,6 +5685,12 @@ int main()
             optimistic->random = random;
             optimistic->clientSequence = clientSequence;
             optimistic->fromUid = fromUid;
+            if (optimistic->mediaKind == MediaKind::File && mediaKind == MediaKind::File) {
+                if (!mediaDownloadUrl.empty()) {
+                    optimistic->mediaDownloadUrl = mediaDownloadUrl;
+                }
+                optimistic->localId = 0;
+            }
             if (optimistic->mediaKind == MediaKind::Image
                 && optimistic->extraMediaIds.empty()
                 && mediaKind == MediaKind::Image && !mediaUrl.empty()) {
@@ -6065,27 +6111,53 @@ int main()
             }
         }
         if (chat != app.chats.end()) {
-            ChatItem::Message message;
-            message.outgoing = true;
-            message.fromUin = app.selfUin;
-            message.senderName = "我";
-            message.text = "[文件] " + fileName;
-            message.time = static_cast<std::int64_t>(std::time(nullptr));
-            message.mediaKind = MediaKind::File;
-            message.mediaId = id;
-            message.fileName = fileName;
-            message.fileSize = fileSize;
-            message.fileId = fileId;
-            message.fileUuid = fileUuid;
-            message.fileHash = fileHash;
-            message.fileMd5 = fileMd5;
-            message.mediaOnly = true;
-            message.sequence = sequence;
-            message.uiId = ++app.nextUiMessageId;
-            chat->messages.push_back(std::move(message));
-            chat->preview = "[文件] " + fileName;
-            chat->lastActivity = static_cast<std::int64_t>(std::time(nullptr));
-            reorderChats(app);
+            const auto now = static_cast<std::int64_t>(std::time(nullptr));
+            const bool alreadyPresent = std::any_of(
+                chat->messages.rbegin(), chat->messages.rend(),
+                [&](const auto &message) {
+                    return message.outgoing && message.mediaKind == MediaKind::File
+                        && message.localId == 0
+                        && (sequence && message.sequence
+                            ? message.sequence == sequence
+                            : message.time >= now - 5 && message.time <= now + 5)
+                        && ((!fileId.empty() && message.fileId == fileId)
+                            || (!fileUuid.empty() && message.fileUuid == fileUuid));
+                });
+            if (!alreadyPresent) {
+                ChatItem::Message message;
+                message.outgoing = true;
+                message.fromUin = app.selfUin;
+                message.senderName = "我";
+                message.text = "[文件] " + fileName;
+                message.time = now;
+                message.mediaKind = MediaKind::File;
+                message.mediaId = id;
+                message.fileName = fileName;
+                message.fileSize = fileSize;
+                message.fileId = fileId;
+                message.fileUuid = fileUuid;
+                message.fileHash = fileHash;
+                message.fileMd5 = fileMd5;
+                message.mediaOnly = true;
+                message.sequence = sequence;
+                message.localId = id;
+                message.uiId = ++app.nextUiMessageId;
+                const auto size = message.storageSize();
+                if (app.messageBytes + size <= kMessageCacheBytes) {
+                    const auto position = std::upper_bound(
+                        chat->messages.begin(), chat->messages.end(), now,
+                        [](auto timestamp, const auto &entry) { return timestamp < entry.time; });
+                    chat->history.inserted(chat->messages.size(),
+                                           position - chat->messages.begin());
+                    chat->messages.insert(position, std::move(message));
+                    app.messageBytes += size;
+                }
+            }
+            if (chat->lastActivity <= now) {
+                chat->preview = "[文件] " + fileName;
+                chat->lastActivity = now;
+                reorderChats(app);
+            }
         }
         app.fileAttachments.erase(
             std::remove_if(app.fileAttachments.begin(), app.fileAttachments.end(),
@@ -6366,8 +6438,18 @@ int main()
                         && fileIndex
                             < static_cast<int>(app.fileAttachments.size())
                         && app.fileAttachments[fileIndex].stage >= 5) {
-                        app.fileAttachments[fileIndex].stage = 0;
-                        app.fileAttachments[fileIndex].error.clear();
+                        auto &file = app.fileAttachments[fileIndex];
+                        const auto chat = findChat(app, file.chatUin, file.chatType);
+                        if (chat != app.chats.end()
+                            && (chat->type == 82 || !chat->uid.empty())) {
+                            file.stage = 1;
+                            file.bytes = 0;
+                            file.total = 0;
+                            file.speed = 0;
+                            file.error.clear();
+                            app.api.sendFile(chat->uin, chat->uid, file.file.path,
+                                             chat->type, file.id);
+                        }
                         render(app);
                         continue;
                     }
