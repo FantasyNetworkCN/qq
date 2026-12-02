@@ -134,3 +134,23 @@ ELF 动态信息：
 下一步：懒分页分析器（SIGSEGV 时从原文件映射缺页并记录），跑完
 构造函数 + init + configure + sign，得到最终页集合；产品 loader 只带这份页集合，
 在运行期自己跑 INIT_ARRAY，不需要 wrapper 文件。
+
+## 全内存 ELF 加载原型
+
+已实现 `reverse/tools/memload_probe.cpp`：
+
+- 从原始文件读取 4 个 PT_LOAD 段（R / RX / RELRO / RW+bss）
+- 应用全部 360,391 条重定位（RELATIVE / R_X86_64_64 / GLOB_DAT / JUMP_SLOT / TLS）
+- 按页对齐 mprotect（修正了 mprotect 未对齐导致的 EINVAL）
+- 依次执行 `DT_INIT`、`DT_INIT_ARRAY`（265 项）、`init`、`configure`、`0x690e739`
+
+进度：构造函数可以开始执行，但会在 NAPI 相关构造函数处调用
+`napi_get_uv_event_loop` 等符号。dlopen 原始模块时这些构造函数未触发，
+说明手工执行 INIT_ARRAY 与真实加载器的上下文仍有差异（NAPI host 标志）。
+
+已补齐的分析用符号：`OPENSSL_memory_*`、`sdallocx/mallocx/nallocx`、`gcov`。
+
+下一步选择：
+1. 继续补 NAPI 桩，确认构造函数顺序/上下文差异；
+2. 只执行安全相关构造函数子集（先定位签名初始化对应的 constructor）；
+3. 放弃全模块加载，改为逐函数移植 `0x690e739` 树。
