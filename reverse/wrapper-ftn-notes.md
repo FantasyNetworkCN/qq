@@ -1,0 +1,129 @@
+# QQ 3.2.36-55123 wrapper.node — 文件上传逆向笔记
+
+目标：`/opt/QQ/resources/app/wrapper.node`（153,411,400 B，ELF x86-64，stripped）。
+目的：解释并修复本项目的群文件 `100362`、私聊文件 `200013`。
+
+## 结论
+
+服务端拒绝的不是参数、UA、版本或权限，而是**上传通道**。
+
+- 申请上传 `OidbSvcTrpcTcp.0x6d6_0` 返回的是 **FTN 上传会话**：
+  - `host = njc-upload.ftn.qq.com`（结果字段 5）
+  - `port = 80`（字段 14）
+  - `upload_key`（字段 9，101 B = 32 B + 32 B + 37 B ASCII fileId）
+- 当前实现丢弃了该 host/port，改发到图片用的 `HttpConn.0x6ff_501` 通用节点，并按 `PicUp.DataUp` 组包。
+- 通用节点能收字节，但不会把群文件条目置为“上传完成”；FTN 节点才认识这个会话。
+
+## 原始响应证据
+
+### 0x6d6_0 申请（群 1082045433，524288 B 测试文件）
+
+```
+envelope:
+  1: 0x6d6
+  2: 0
+  3: 0
+  4: body
+
+body.1 (result):
+  1: 0
+  2: "ok"
+  4: "153.3.47.19"
+  5: "njc-upload.ftn.qq.com"
+  6: 102            # bus_id
+  7: "/<uuid>"
+  8: 20 B sha1
+  9: 101 B key
+ 10: 0              # exists
+ 12: "11.152.43.245"
+ 14: 80             # port
+```
+
+`upload_key` 尾部 37 B 就是 `fileId` 的 ASCII（含前导 `/`），前 64 B 是两组 32 B 二进制。
+
+### DataUp 分片（base.field8 = 71，群文件业务猜测值）
+
+请求：
+```
+head.1 base {1:1, 2:uin, 3:"PicUp.DataUp", 4:seq, 6:appId, 7:16, 8:71}
+head.2 segment {2:total, 3:offset, 4:len, 6:ticket, 8:chunk_md5, 9:file_md5}
+head.3 extend (空 / key / 多种 proto 组合均试过)
+head.4 0
+head.5 signature {1:8, 2:a2, 3:appId}
+frame: 0x28 | u32 headLen | u32 bodyLen | head | chunk | 0x29
+```
+
+响应 head：
+```
+1: base 回显（8:71）
+2: segment 回显
+3: 100362
+4: 0
+5: 0/1
+6: 25..52        # 随请求变化的子码
+7: 空或 6 B
+8: 服务器毫秒时间
+9: 0
+10: 0
+body length: 0
+```
+
+结论：`100362` 是数据面返回码，发生在第一个分片，和文件大小、MD5/SHA1、extend 内容无关。
+
+### 其他 base.field8 的对照
+
+- `61/66/67/68/90/3/5/6/21/22/23/24/34/39/45/47/48/49/52/53`：分片返回 0，`upload ok`。
+- 随后 `OidbSvcTrpcTcp.0x6d9_4` 固定返回：
+  - `-1002 send feed not all success. failed_count=1`
+  - 单项 `-1002 file not upload complete`
+- `71/72/102/103`：第一个分片 `100362`。
+- `69`：`100302`。
+
+说明：这些命令能把数据传到某个通道，但群文件条目状态始终未完成。
+
+## FTN 直连实验
+
+```
+POST http://njc-upload.ftn.qq.com:80/ftn_handler?bmd5=<file_md5>
+Cookie: FTN5K=<upload_key hex>
+
+HTTP/1.1 400 Bad Request
+Server: Ftn-Up-Cos/1.0
+Err-Msg: parse header fail
+User-Returncode: -89023
+```
+
+已排除：
+- 裸 body、`Content-Range`、`Range`、chunked、PUT/PATCH；
+- `bmd5` 大小写、加 `uin`/`ftn5k`/`fname` 参数；
+- key 用 hex/base64、`Cookie`/普通 header/query；
+- `/ftn_handler/<fileId>?...`、`/ftn_handler/?...`；
+- 4/8 字节 BE/LE 的 offset/size/total 头；
+- 把完整 HTTP 请求塞进 body。
+
+全部返回同一 `-89023 parse header fail`，说明 `/ftn_handler` 的**请求体块头**格式未对上，服务端在解析块头阶段就拒绝了。
+
+## wrapper.node 中的锚点
+
+- `http://{}:{}/ftn_handler?bmd5=` @ 0x00b67dc2
+- ` FTN5K={}` @ 0x00b67e30
+- `SessionId[{}] UploadNextBlock uNewBlockSize:{} range:{} total size:{}`
+- `SessionId[{}] OnDownloadComplete upload failed, request_result:{}, sUserReturnCode:{}`
+- `../../common/litetransfer/src/transfer/FTNUploadTask.cpp`
+- URL 组包函数：`0x89c26c0`（`[obj+0x109]` 选择 http/https；host/port 在 `obj+0x68/0xe8`）
+- 日志包装：`0x89c4eb0`、`0x89c63e0`
+
+BDH 侧（群文件也可能走的新路径）：
+- `first slice return, next_slice_index={} slice_size={} resume_start_pos={}`
+- `UpdateRequestBody init info, upload_id={}, slice_index={}`
+- `prepare to upload file ... with_init_info={} slice_sha1={}`
+- `cmd_id:{}, file size:{}, file_cumulate_sha1s size:{}, final cumulate_sha1s size:{} , bdh_ext_buf_with_sha1s_: {}`
+- `bdh_cmd_id_ is unkonw!!! biz_type = {}, store_region = {}, is_original = {}`
+
+## 下一步
+
+1. 定位 `litetx` 的 `UploadNextBlock` 写请求头的代码（当前只找到日志与 URL 组包）。
+2. 或抓一次官方客户端的小文件上传（`njc-upload.ftn.qq.com:80` 是明文 HTTP），直接得到块头字节。
+3. 按 FTN 协议实现后，再验证 `0x6d9_4` 发布；私聊 `200013` 同源。
+
+未验证的代码没有提交到 `main`。
