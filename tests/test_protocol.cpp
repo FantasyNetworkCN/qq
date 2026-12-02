@@ -630,18 +630,24 @@ void testSendMessagePayload()
     }
     require(mentionElements.size() == 2,
             "mention message did not split into At and text elements");
-    const auto at = parseProto(mentionElements.front());
+    const auto atElement = parseProto(mentionElements.front());
+    require(atElement.size() == 1 && atElement.front().number == 1,
+            "mention must be wrapped in Elem.Text");
+    const auto at = parseProto(protoField(atElement, 1, 2).data);
     require(protoField(at, 1, 2).data
                 == Bytes({'@', 0xe5, 0xb0, 0x8f, 0xe6, 0x98, 0x8e}),
             "mention display text mismatch");
     const auto attributes = protoField(at, 3, 2).data;
     require(attributes.size() == 13
+                && attributes[1] == 1 && attributes[5] == 3
                 && attributes[7] == 0 && attributes[8] == 0x01
                 && attributes[9] == 0xe2 && attributes[10] == 0x40,
             "legacy mention target UIN mismatch");
     const auto atInfo = parseProto(protoField(at, 12, 2).data);
     require(protoField(atInfo, 3, 0).value == 2
-                && protoField(atInfo, 4, 0).value == 123456,
+                && protoField(atInfo, 4, 0).value == 0
+                && protoField(atInfo, 9, 2).data
+                    == Bytes({'u', '_', 'x', 'i', 'a', 'o', 'm', 'i', 'n', 'g'}),
             "NT mention target mismatch");
     const auto everyone = qq::wtlogin::buildSendTextRequest(
         987654321, "", "@全体成员 集合", 113, 224, true, std::nullopt,
@@ -650,29 +656,69 @@ void testSendMessagePayload()
         parseProto(protoField(parseProto(everyone), 3, 2).data);
     const auto everyoneRich =
         parseProto(protoField(everyoneBody, 1, 2).data);
+    const auto everyoneElement = parseProto(
+        protoField(everyoneRich, 2, 2).data);
+    require(everyoneElement.size() == 1 && everyoneElement.front().number == 1,
+            "@all must be wrapped in Elem.Text");
+    const auto everyoneText =
+        parseProto(protoField(everyoneElement, 1, 2).data);
     const auto everyoneAt =
-        parseProto(protoField(parseProto(protoField(everyoneRich, 2, 2).data),
-                              12, 2).data);
+        parseProto(protoField(everyoneText, 12, 2).data);
     require(protoField(everyoneAt, 3, 0).value == 1
-                && std::none_of(
-                    everyoneAt.begin(), everyoneAt.end(),
-                    [](const TestProtoField &field) {
-                        return field.number == 4;
-                    }),
+                && protoField(everyoneAt, 4, 0).value == 0
+                && protoField(everyoneText, 3, 2).data[6] == 1,
             "@all mention type mismatch");
     std::string assembled;
     for (const auto &element : mentionElements) {
         const auto fields = parseProto(element);
-        auto text = protoField(fields, 1, 2).data;
-        const bool atElement = std::any_of(
-            fields.begin(), fields.end(),
-            [](const TestProtoField &field) { return field.number == 12; });
-        if (!atElement) {
-            text = protoField(parseProto(text), 1, 2).data;
-        }
+        require(fields.size() == 1 && fields.front().number == 1,
+                "text and mentions must use the same Elem.Text wrapper");
+        const auto textMessage = parseProto(protoField(fields, 1, 2).data);
+        const auto &text = protoField(textMessage, 1, 2).data;
         assembled.append(text.begin(), text.end());
     }
     require(assembled == "@小明 你好", "text around mention mismatch");
+
+    const std::vector<qq::MentionTarget> targets{
+        {123456, "u_xiaoming", "小明"},
+        {654321, "u_emoji", "猫🍨"},
+        {0, "", "全体成员"},
+    };
+    for (const auto &text : {
+             std::string("@小明"),
+             std::string("你好 @小明，\n@猫🍨 你好 @小明"),
+             std::string("@全体成员 集合"),
+             std::string("hello @someone@example.test"),
+         }) {
+        for (const auto &reply : {
+                 std::optional<qq::ReplyQuote>{},
+                 std::optional<qq::ReplyQuote>{quote},
+             }) {
+            const auto request = qq::wtlogin::buildSendTextRequest(
+                987654321, "", text, 114, 225, true, reply, targets);
+            const auto requestBody =
+                parseProto(protoField(parseProto(request), 3, 2).data);
+            const auto &rich = protoField(requestBody, 1, 2).data;
+            const auto decoded = qq::wtlogin::Session::parseMessagePush(
+                messagePush(richGroupMessage(100, 987654321, 114, rich)),
+                200);
+            require(decoded.text == text,
+                    "sent mentions must round trip through the message parser");
+            require(decoded.reply.has_value() == reply.has_value(),
+                    "mention encoding must preserve reply elements");
+            for (const auto &field : parseProto(rich)) {
+                if (field.number != 2 || field.wire != 2) continue;
+                const auto outer = parseProto(field.data);
+                if (outer.front().number != 1) continue;
+                const auto inner = parseProto(outer.front().data);
+                const auto &label = protoField(inner, 1, 2).data;
+                if (std::string(label.begin(), label.end()) != "@猫🍨") continue;
+                const auto &attr = protoField(inner, 3, 2).data;
+                require(attr[4] == 0 && attr[5] == 4,
+                        "mention length must count UTF-16 units for emoji");
+            }
+        }
+    }
     requireThrows(
         [] {
             qq::wtlogin::buildSendTextRequest(0, "u_peer", "x", 1, 2);

@@ -141,7 +141,9 @@ std::string encodeReply(const std::optional<qq::ReplyQuote> &reply)
     writer.writeU64(reply->sequence);
     writer.writeU64(reply->sender);
     writer.writeU64(reply->messageId);
+    writer.writeU32(static_cast<std::uint32_t>(reply->text.size()));
     writer.writeString(reply->text);
+    writer.writeU32(static_cast<std::uint32_t>(reply->senderUid.size()));
     writer.writeString(reply->senderUid);
     return encodeBase64(writer.data());
 }
@@ -1044,6 +1046,7 @@ void QqLoginApi::messageLoop()
         }
         if (hasOutgoing) {
             try {
+                std::uint64_t sentSequence = 0;
                 if (outgoing.batchMessage) {
                     const auto started = Clock::now();
                     if (std::getenv("QQ_IMAGE_SEND_DEBUG")) {
@@ -1080,22 +1083,34 @@ void QqLoginApi::messageLoop()
                               + std::to_string(outgoing.localId) + "\t"
                               + std::to_string(sequence));
                 } else if (outgoing.type == 82) {
-                    session_->sendGroupTextMessage(
+                    sentSequence = session_->sendGroupTextMessage(
                         outgoing.uin, outgoing.text, outgoing.reply,
                         outgoing.mentions);
                 } else {
-                    session_->sendTextMessage(outgoing.uin, outgoing.uid,
-                                              outgoing.text, outgoing.reply,
-                                              outgoing.mentions);
+                    sentSequence = session_->sendTextMessage(
+                        outgoing.uin, outgoing.uid, outgoing.text,
+                        outgoing.reply, outgoing.mentions);
                 }
-                if (!outgoing.imageMessage && !outgoing.batchMessage) emitEvent(
-                          "message\t" + std::to_string(outgoing.uin)
-                          + "\t" + std::to_string(outgoing.type) + "\t"
-                          + std::to_string(session_->state().uin) + "\t"
-                          + std::to_string(std::time(nullptr))
-                          + "\t1\t\t\t" + encodeText(outgoing.text)
-                          + "\t0\t\t\t0\t0\t0\t\t\t\t0\t\t\t\t\t\t\t0");
+                if (!outgoing.imageMessage && !outgoing.batchMessage) {
+                    qq::wtlogin::IncomingMessage sent;
+                    sent.chatUin = outgoing.uin;
+                    sent.type = outgoing.type;
+                    sent.fromUin = session_->state().uin;
+                    sent.fromUid = session_->state().uid;
+                    sent.toUid = outgoing.uid;
+                    sent.time = static_cast<std::int64_t>(std::time(nullptr));
+                    sent.outgoing = true;
+                    sent.text = outgoing.text;
+                    sent.sequence = sentSequence;
+                    sent.reply = outgoing.reply;
+                    emitIncomingMessage(sent, false);
+                }
             } catch (const std::exception &error) {
+                if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+                    std::fprintf(stderr, "message send failed uin=%llu type=%d: %s\n",
+                                 static_cast<unsigned long long>(outgoing.uin),
+                                 outgoing.type, error.what());
+                }
                 if (outgoing.imageMessage || outgoing.batchMessage) {
                     emitEvent("image_send_error\t"
                               + std::to_string(outgoing.uin) + "\t"

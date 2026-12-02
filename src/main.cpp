@@ -3042,9 +3042,21 @@ void renderMain(App &app)
                                bubbleY + 24, 18,
                                bubble.sender.empty() ? "Q" : bubble.sender);
                     if (selected->type == 82 && message.fromUin != 0) {
+                        std::string senderUid = message.fromUid;
+                        if (senderUid.empty()) {
+                            if (const auto group =
+                                    app.groupMembers.find(selected->uin);
+                                group != app.groupMembers.end()) {
+                                if (const auto member =
+                                        group->second.find(message.fromUin);
+                                    member != group->second.end()) {
+                                    senderUid = member->second.uid;
+                                }
+                            }
+                        }
                         app.avatarHits.push_back({
                             {kSidebarWidth + 10, bubbleY + 6, 36, 36},
-                            message.fromUin, message.fromUid,
+                            message.fromUin, senderUid,
                             bubble.sender.empty()
                                 ? std::to_string(message.fromUin)
                                 : bubble.sender});
@@ -3058,19 +3070,22 @@ void renderMain(App &app)
                                bubbleY + 24, 18, "我");
                     if (selected->type == 82 && app.selfUin != 0) {
                         std::string selfName = "我";
+                        std::string selfUid;
                         if (const auto group =
                                 app.groupMembers.find(selected->uin);
                             group != app.groupMembers.end()) {
-                            if (const auto self =
-                                    group->second.find(app.selfUin);
-                                self != group->second.end()
-                                && !self->second.name.empty()) {
-                                selfName = self->second.name;
+                            const auto self =
+                                group->second.find(app.selfUin);
+                            if (self != group->second.end()) {
+                                selfUid = self->second.uid;
+                                if (!self->second.name.empty()) {
+                                    selfName = self->second.name;
+                                }
                             }
                         }
                         app.avatarHits.push_back({
                             {width - 46, bubbleY + 6, 36, 36},
-                            app.selfUin, {}, selfName});
+                            app.selfUin, selfUid, selfName});
                     }
                 }
                 const auto bubbleColor =

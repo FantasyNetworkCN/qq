@@ -2246,20 +2246,37 @@ void appendTextWithMentions(BinaryWriter &richText,
         appendTextElement(std::string_view(text).substr(
             offset, span.start - offset));
         Bytes attribute(13);
+        attribute[1] = 1;
+        std::size_t characters = 0;
+        for (std::size_t index = span.start; index < span.end; ++index) {
+            const auto byte = static_cast<std::uint8_t>(text[index]);
+            if ((byte & 0xc0) == 0x80) continue;
+            characters += byte >= 0xf0 ? 2 : 1;
+        }
+        const auto length = static_cast<std::uint16_t>(
+            std::min<std::size_t>(65535, characters));
+        attribute[4] = static_cast<std::uint8_t>(length >> 8);
+        attribute[5] = static_cast<std::uint8_t>(length & 0xff);
+        attribute[6] = span.target.uin == 0 ? 1 : 0;
         for (int index = 0; index != 4; ++index) {
             attribute[7 + index] = static_cast<std::uint8_t>(
                 (span.target.uin >> (24 - 8 * index)) & 0xff);
         }
         BinaryWriter mentionInfo;
         writeProtoUInt(mentionInfo, 3, span.target.uin == 0 ? 1 : 2);
-        if (span.target.uin != 0) {
-            writeProtoUInt(mentionInfo, 4, span.target.uin);
+        writeProtoUInt(mentionInfo, 4, 0);
+        writeProtoUInt(mentionInfo, 5, 0);
+        if (!span.target.uid.empty()) {
+            writeProtoString(mentionInfo, 9, span.target.uid);
         }
-        BinaryWriter element;
+        writeProtoUInt(mentionInfo, 11, 0);
+        BinaryWriter textMessage;
         writeProtoString(
-            element, 1, text.substr(span.start, span.end - span.start));
-        writeProtoMessage(element, 3, attribute);
-        writeProtoMessage(element, 12, mentionInfo.data());
+            textMessage, 1, text.substr(span.start, span.end - span.start));
+        writeProtoMessage(textMessage, 3, attribute);
+        writeProtoMessage(textMessage, 12, mentionInfo.data());
+        BinaryWriter element;
+        writeProtoMessage(element, 1, textMessage.data());
         writeProtoMessage(richText, 2, element.data());
         offset = span.end;
     }

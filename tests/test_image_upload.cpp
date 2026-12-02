@@ -72,6 +72,38 @@ void testImageElements()
         }
     }
 }
+
+void testBatchMentions()
+{
+    const UploadedImage image{{8, 1}, {16, 1}};
+    const std::vector<qq::MentionTarget> mentions{
+        {123456, "u_member", "小明"}, {0, "", "全体成员"}};
+    for (const auto &caption : {
+             std::string("@小明 看图片"),
+             std::string("@全体成员 看图片"),
+         }) {
+        const auto request = buildSendBatchPayload(
+            1, "", caption, {image, image}, 1, 2, true,
+            std::nullopt, mentions);
+        const auto richText = readProtoStringAt(request, std::array{3, 1});
+        const auto elements = readProtoMessages(
+            Bytes(richText.begin(), richText.end()), 2);
+        require(elements.size() == 6,
+                "mentions and multiple images must share one message body");
+        const auto at = parseProtoFields(elements.front());
+        require(at.size() == 1 && at.front().number == 1,
+                "batch mention must be nested inside Elem.Text");
+        require(readProtoStringAt(elements.front(), std::array{1, 1})
+                    == (caption.starts_with("@小明") ? "@小明" : "@全体成员"),
+                "batch mention text missing");
+        require(readProtoUIntAt(elements.front(), std::array{1, 12, 3})
+                    == (caption.starts_with("@小明") ? 2 : 1),
+                "batch mention type missing");
+        require(readProtoUIntAt(elements[3], std::array{53, 1}) == 48
+                    && readProtoUIntAt(elements[5], std::array{53, 1}) == 48,
+                "batch mentions must preserve both image elements");
+    }
+}
 }
 
 int main()
@@ -79,6 +111,7 @@ int main()
     try {
         testUploadSignature();
         testImageElements();
+        testBatchMentions();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
         return 1;
