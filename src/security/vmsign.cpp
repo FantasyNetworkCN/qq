@@ -10,13 +10,19 @@
 #include <malloc.h>
 #include <pthread.h>
 static void *nullThread(void *) { return nullptr; }
+static unsigned char *g_threadBase = nullptr;
+static constexpr std::uint64_t kImageSpanForThreads = 0x92a0000;
 extern "C" int pthread_create(pthread_t *t, const pthread_attr_t *a,
                               void *(*fn)(void *), void *x)
 {
     using F = int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
     static F real = nullptr;
     if (!real) real = reinterpret_cast<F>(dlsym(RTLD_NEXT, "pthread_create"));
-    if (!fn) fn = nullThread;
+    const auto caller = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
+    if (!fn || (g_threadBase && caller >= reinterpret_cast<std::uintptr_t>(g_threadBase)
+                && caller < reinterpret_cast<std::uintptr_t>(g_threadBase) + kImageSpanForThreads)) {
+        fn = nullThread;
+    }
     return real(t, a, fn, x);
 }
 
@@ -155,6 +161,7 @@ bool initialise()
             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
         if (base == MAP_FAILED) throw std::runtime_error("signer mmap failed");
         g_base = base;
+        g_threadBase = base;
         std::uint32_t pageCount = 0;
         std::memcpy(&pageCount, image.data(), 4);
         std::size_t pos = 4;
