@@ -177,8 +177,8 @@ struct RecentChat
     std::string lastText;
     std::int64_t lastActivity = 0;
     std::uint64_t lastSequence = 0;
-    IncomingMessage lastMessage;
-    bool hasLastMessage = false;
+    // Voice records in this sync batch, independent of the latest preview.
+    std::vector<IncomingMessage> syncedVoices;
     int unreadCount = 0;
     bool muted = false;
     bool muteKnown = false;
@@ -264,7 +264,8 @@ public:
         std::function<bool(const std::string &,
                            const std::vector<std::uint8_t> &)> handler);
     HistoryPage fetchDirectMessages(
-        const std::string &peerUid, HistoryCursor cursor, std::uint32_t count = 30);
+        const std::string &peerUid, HistoryCursor cursor, std::uint32_t count = 30,
+        std::uint64_t peerUin = 0);
     std::string recoverDirectVoiceUrl(std::uint64_t chatUin, const std::string &peerUid,
                                        const VoiceMessageKey &key);
     HistoryPage fetchGroupMessages(
@@ -320,7 +321,8 @@ HistoryPage parseGroupHistoryResponse(const std::vector<std::uint8_t> &response,
 std::vector<std::uint8_t> buildDirectHistoryRequest(
     const std::string &peerUid, HistoryCursor cursor, std::uint32_t count);
 HistoryPage parseDirectHistoryResponse(const std::vector<std::uint8_t> &response,
-                                       std::uint64_t selfUin, HistoryCursor cursor);
+                                       std::uint64_t selfUin, HistoryCursor cursor,
+                                       std::uint64_t peerUin = 0);
 std::vector<std::uint8_t> buildPollRequest(const AppInfo &appInfo,
                                            const SessionState &state);
 std::vector<std::uint8_t> buildLoginRequest(const AppInfo &appInfo,

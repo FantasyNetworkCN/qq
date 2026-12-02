@@ -1316,6 +1316,12 @@ void testDirectHistory()
             "repeated direct history cursor must stop pagination");
     require(parseDirectHistoryResponse({}, self, first).next.position == 0,
             "empty direct history must stop pagination");
+    qq::BinaryWriter missingRecipient;
+    writeProtoMessage(missingRecipient, 7, messageCommon(self, 0, 0, 166, "sent", 900));
+    const auto ownHistory = parseDirectHistoryResponse(missingRecipient.data(), self, first, peer);
+    require(ownHistory.messages.size() == 1 && ownHistory.messages.front().outgoing
+                && ownHistory.messages.front().chatUin == peer,
+            "outgoing history without a recipient was discarded");
 }
 
 void testInfoSyncParsing()
@@ -1377,7 +1383,8 @@ void testVoiceSyncDirection()
 {
     constexpr std::uint64_t self = 100, peer = 200;
     const auto makeSync = [&](std::uint64_t sender, std::uint64_t recipient,
-                              int compactSubtype) {
+                              int compactSubtype, bool newerMessage = false,
+                              bool newerInSameNotification = false) {
         const auto base = parseProto(messageCommon(sender, recipient, 0, 208, "", 500, 42));
         qq::BinaryWriter ptt;
         writeProtoUInt(ptt, 19, 4);
@@ -1404,32 +1411,51 @@ void testVoiceSyncDirection()
         writeProtoMessage(syncEvent, 2, syncContent.data());
         writeProtoMessage(syncEvent, 3, {0x0a, 0x00});
         writeProtoMessage(notification, 8, syncEvent.data());
+        if (newerInSameNotification) {
+            writeProtoMessage(notification, 8, messageCommon(peer, self, 0, 166, "newer", 601, 44));
+        }
         qq::BinaryWriter notifications;
         writeProtoMessage(notifications, 4, notification.data());
         qq::BinaryWriter sync;
         writeProtoMessage(sync, 8, notifications.data());
+        if (newerMessage && !newerInSameNotification) {
+            qq::BinaryWriter later;
+            writeProtoUInt(later, 1, peer);
+            writeProtoUInt(later, 5, 601);
+            writeProtoMessage(later, 8, messageCommon(peer, self, 0, 166, "newer", 601, 44));
+            qq::BinaryWriter anotherBatch;
+            writeProtoMessage(anotherBatch, 4, later.data());
+            writeProtoMessage(sync, 8, anotherBatch.data());
+        }
         return qq::wtlogin::Session::parseInfoSyncPush(sync.take(), self);
     };
     for (bool outgoing : {false, true}) {
         const auto chats = makeSync(outgoing ? self : peer, outgoing ? peer : self, 290);
-        require(chats.size() == 1 && chats.front().hasLastMessage,
+        require(chats.size() == 1 && chats.front().syncedVoices.size() == 1,
                 "empty sync event replaced the actual voice message");
-        const auto &message = chats.front().lastMessage;
+        const auto &message = chats.front().syncedVoices.front();
         require(message.outgoing == outgoing && message.chatUin == peer
                     && message.mediaKind == qq::MediaKind::Voice
                     && message.mediaUrl == "https://example.test/voice.silk",
                 "synced voice has the wrong direction, conversation, or audio metadata");
     }
-    const auto compact = makeSync(self, peer, 199);
-    require(compact.size() == 1 && compact.front().hasLastMessage,
-            "compact voice disappeared from the timeline");
-    const auto &placeholder = compact.front().lastMessage;
-    require(placeholder.mediaKind == qq::MediaKind::Voice && placeholder.outgoing
-                && placeholder.chatUin == peer && placeholder.sequence == 43
-                && placeholder.mediaUrl.empty() && placeholder.mediaNode.empty(),
-            "compact voice was not retained in its conversation and on the sender's side");
+    for (const bool sameNotification : {false, true}) {
+        const auto compact = makeSync(self, peer, 199, true, sameNotification);
+        require(compact.size() == 1 && compact.front().syncedVoices.size() == 2,
+                "a newer synced message hid earlier voice records");
+        require(compact.front().lastText == "newer" && compact.front().lastSequence == 44
+                    && compact.front().lastActivity == 601,
+                "retained voices overrode a more recent chat preview");
+        const auto &placeholder = compact.front().syncedVoices.back();
+        require(placeholder.mediaKind == qq::MediaKind::Voice && placeholder.outgoing
+                    && placeholder.chatUin == peer && placeholder.sequence == 43
+                    && placeholder.mediaUrl.empty() && placeholder.mediaNode.empty(),
+                "compact voice was not retained in its conversation and on the sender's side");
+    }
     const qq::VoiceMessageKey key{self, 501, 43, 1001, 77};
     require(qq::sameVoiceMessage(key, {self, 501, 999, 1002, 77})
+                && qq::sameVoiceMessage({self, 501, 42, 0, 0, 201},
+                                        {self, 502, 77, 0, 0, 201})
                 && !qq::sameVoiceMessage(key, {self, 501, 43, 1002, 78})
                 && !qq::sameVoiceMessage(key, {peer, 501, 43, 1001, 77})
                 && !qq::sameVoiceMessage(key, {self, 502, 43, 1002, 77}),

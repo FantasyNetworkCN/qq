@@ -1380,7 +1380,7 @@ void QqLoginApi::messageLoop()
                     history.type == 82
                         ? session_->fetchGroupMessages(
                               history.uin, history.cursor.position, 30)
-                        : session_->fetchDirectMessages(history.uid, history.cursor, 30);
+                        : session_->fetchDirectMessages(history.uid, history.cursor, 30, history.uin);
                 const auto received = Clock::now();
                 std::size_t delivered = 0;
                 for (const auto &message : page.messages) {
@@ -1457,10 +1457,8 @@ void QqLoginApi::messageLoop()
                     const auto recent =
                         qq::wtlogin::Session::parseInfoSyncPush(payload, session_->state().uin);
                     for (const auto &chat : recent) {
-                        if (chat.hasLastMessage
-                            && chat.lastMessage.mediaKind
-                                == qq::MediaKind::Voice) {
-                            emitIncomingMessage(chat.lastMessage, true);
+                        for (const auto &voice : chat.syncedVoices) {
+                            emitIncomingMessage(voice, true);
                         }
                         emitEvent(
                             "recent\t" + std::to_string(chat.uin) + "\t"
@@ -1531,7 +1529,18 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
     } else if (outgoing.mediaKind != qq::MediaKind::NoMedia
                && !outgoing.mediaNode.empty()) {
         try {
-            const auto refreshed = session_->refreshMediaUrl(message);
+            if (outgoing.type == 166 && outgoing.mediaKind == qq::MediaKind::Voice) {
+                auto &target = outgoing.outgoing ? outgoing.toUid : outgoing.fromUid;
+                if (target.empty()) {
+                    if (outgoing.chatUin == session_->state().uin) target = session_->state().uid;
+                    else {
+                        const auto peer = std::find_if(uinByUid_.begin(), uinByUid_.end(),
+                            [&](const auto &entry) { return entry.second == outgoing.chatUin; });
+                        if (peer != uinByUid_.end()) target = peer->first;
+                    }
+                }
+            }
+            const auto refreshed = session_->refreshMediaUrl(outgoing);
             if (!refreshed.empty()) outgoing.mediaUrl = refreshed;
         } catch (const std::exception &) {
             // Keep the signed URL from the message as a fallback.

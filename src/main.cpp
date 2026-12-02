@@ -313,6 +313,7 @@ struct App
     std::unique_ptr<qq::ui::VideoPlayer> voicePlayer;
     std::uint64_t activeVoiceId = 0;
     std::uint64_t unavailableVoiceId = 0;
+    std::string voiceRetryUrl;
     struct ForwardViewer
     {
         bool open = false;
@@ -3021,25 +3022,6 @@ void renderMain(App &app)
                                      play, 3, Convex, CoordModeOrigin);
                     }
 
-                    static constexpr std::array<int, 12> wave{
-                        6, 12, 18, 10, 16, 8, 14, 20, 9, 15, 7, 12};
-                    const int waveLeft = cardX + 48;
-                    const int waveWidth =
-                        std::max(24, cardWidth - 118);
-                    const int spacing = std::max(4, waveWidth / 12);
-                    XSetForeground(
-                        app.display, app.gc,
-                        incoming ? kOnSurfaceVariant : kOnPrimaryContainer);
-                    for (int index = 0; index < 12; ++index) {
-                        const int height = wave[index];
-                        const int x = waveLeft + index * spacing;
-                        fillRoundedRect(
-                            app, x, controlY - height / 2, 2,
-                            height, 1,
-                            incoming ? kOnSurfaceVariant
-                                     : kOnPrimaryContainer);
-                    }
-
                     std::uint32_t duration = message.voiceDuration;
                     if (snapshot && snapshot->duration != 0) {
                         duration = snapshot->duration;
@@ -3059,13 +3041,27 @@ void renderMain(App &app)
                     } else if (active) {
                         detail = "加载中…";
                     }
+                    const int detailX = cardX + cardWidth - 12
+                        - textWidth(app, app.bodyFont, detail);
+                    static constexpr std::array<int, 12> wave{
+                        6, 12, 18, 10, 16, 8, 14, 20, 9, 15, 7, 12};
+                    const int waveLeft = cardX + 48;
+                    const int waveRight = detailX - 10;
+                    const int spacing = std::max(4, (waveRight - waveLeft) / 12);
+                    if (app.unavailableVoiceId != messageVoiceId(message)) {
+                        for (int index = 0; index < 12; ++index) {
+                            const int x = waveLeft + index * spacing;
+                            if (x + 2 > waveRight) break;
+                            const int height = wave[index];
+                            fillRoundedRect(app, x, controlY - height / 2, 2, height, 1,
+                                incoming ? kOnSurfaceVariant : kOnPrimaryContainer);
+                        }
+                    }
                     drawText(
                         app, app.bodyFont,
                         incoming ? app.mutedColor
                                  : app.onPrimaryContainerColor,
-                        cardX + cardWidth - 12
-                            - textWidth(app, app.bodyFont, detail),
-                        cardY + 27, detail);
+                        detailX, cardY + 27, detail);
                     app.voiceCards.push_back({
                         {cardX, cardY, cardWidth,
                          std::min(cardHeight, messageBottom - cardY)},
@@ -3073,7 +3069,7 @@ void renderMain(App &app)
                         message.mediaUrl, message.voiceDuration,
                         selected->type == 166 ? selected->uin : 0,
                         {message.fromUin, message.time, message.sequence,
-                         message.messageId, message.random}});
+                         message.messageId, message.random, message.clientSequence}});
                 }
                 if (bubble.photo) {
                     if (bubble.mediaCount > 1) {
@@ -4317,6 +4313,7 @@ void stopVoicePlayback(App &app)
 {
     app.voicePlayer.reset();
     app.activeVoiceId = 0;
+    app.voiceRetryUrl.clear();
 }
 
 void toggleVoice(App &app, const App::VoiceCard &card)
@@ -4331,17 +4328,22 @@ void toggleVoice(App &app, const App::VoiceCard &card)
     }
     stopVoicePlayback(app);
     if (app.unavailableVoiceId == card.id) app.unavailableVoiceId = 0;
-    if (const auto snapshot = app.voiceAudio.snapshot(card.id);
-        snapshot && snapshot->state == qq::ui::VoiceAudio::State::Ready) {
+    const auto snapshot = app.voiceAudio.snapshot(card.id);
+    if (snapshot && snapshot->state == qq::ui::VoiceAudio::State::Ready) {
         auto player = std::make_unique<qq::ui::VideoPlayer>();
         if (player->openAudio(snapshot->path)) {
             app.voicePlayer = std::move(player);
             app.activeVoiceId = card.id;
             return;
         }
+        app.unavailableVoiceId = card.id;
+        return;
     }
     app.activeVoiceId = card.id;
-    if (card.url.empty() && card.chatUin != 0) {
+    const bool downloadFailed = snapshot && snapshot->state == qq::ui::VoiceAudio::State::Failed
+        && snapshot->error == "语音下载失败";
+    if ((card.url.empty() || downloadFailed) && card.chatUin != 0) {
+        app.voiceRetryUrl = card.url;
         const auto chat = findChat(app, card.chatUin, 166);
         app.api.recoverVoiceUrl(card.id, card.chatUin,
                                chat == app.chats.end() ? "" : chat->uid, card.message);
@@ -4999,8 +5001,9 @@ int main()
         if (mediaKind == MediaKind::Voice) {
             const auto existing = std::find_if(near, until, [&](const ChatItem::Message &m) {
                 return m.mediaKind == MediaKind::Voice
-                    && qq::sameVoiceMessage({m.fromUin, m.time, m.sequence, m.messageId, m.random},
-                                            {fromUin, time, sequence, messageId, random});
+                    && qq::sameVoiceMessage(
+                        {m.fromUin, m.time, m.sequence, m.messageId, m.random, m.clientSequence},
+                        {fromUin, time, sequence, messageId, random, clientSequence});
             });
             if (existing != until) {
                 if (!mediaUrl.empty()
@@ -5146,12 +5149,12 @@ int main()
             app.selectedChat =
                 static_cast<int>(std::distance(app.chats.begin(), iterator));
         }
+        app.mainDirty = true;
         if (!history) {
             reorderChats(app);
             if (app.selectedChat >= 0) {
                 ensureHistoryLoaded(app, static_cast<std::size_t>(app.selectedChat));
             }
-            app.mainDirty = true;
         }
     };
     app.api.onSendError = [&app](std::uint64_t uin, int type,
@@ -5325,12 +5328,13 @@ int main()
     };
     app.api.onVoiceUrl = [&app](std::uint64_t id, const std::string &url, const std::string &) {
         if (app.activeVoiceId != id || app.voicePlayer) return;
-        if (url.empty()) {
+        const auto retryUrl = std::exchange(app.voiceRetryUrl, {});
+        if (url.empty() && retryUrl.empty()) {
             app.unavailableVoiceId = id;
             app.activeVoiceId = 0;
         } else {
             app.unavailableVoiceId = 0;
-            app.voiceAudio.request(id, url);
+            app.voiceAudio.request(id, url.empty() ? retryUrl : url);
         }
         app.mainDirty = true;
     };

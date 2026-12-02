@@ -12,9 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
-#include <limits>
 #include <memory>
+#include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -55,16 +55,35 @@ void writeU32(std::ostream &output, std::uint32_t value)
     output.write(bytes.data(), bytes.size());
 }
 
-bool writeWave(const std::filesystem::path &path,
-               const std::vector<std::int16_t> &samples)
+// Use a unique, owner-only file: recordings can contain private speech.
+std::string writeTemporaryAudio(std::span<const std::uint8_t> bytes,
+                                std::span<const std::uint8_t> payload = {})
 {
-    const std::uint64_t dataBytes =
-        static_cast<std::uint64_t>(samples.size()) * sizeof(std::int16_t);
-    if (dataBytes > std::numeric_limits<std::uint32_t>::max() - 36) {
-        return false;
+    auto path = (std::filesystem::temp_directory_path() / "qq-voice-XXXXXX").string();
+    const int fd = ::mkstemp(path.data());
+    if (fd < 0) throw std::runtime_error("QQ 语音缓存写入失败");
+    const auto write = [fd](std::span<const std::uint8_t> data) {
+        while (!data.empty()) {
+            const auto written = ::write(fd, data.data(), data.size());
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return false;
+            data = data.subspan(static_cast<std::size_t>(written));
+        }
+        return true;
+    };
+    const bool written = write(bytes) && write(payload);
+    const int closed = ::close(fd);
+    if (!written || closed != 0) {
+        ::unlink(path.c_str());
+        throw std::runtime_error("QQ 语音缓存写入失败");
     }
-    std::ofstream output(path, std::ios::binary | std::ios::trunc);
-    if (!output) return false;
+    return path;
+}
+
+std::string writeWave(const std::vector<std::int16_t> &samples)
+{
+    const auto dataBytes = static_cast<std::uint32_t>(samples.size() * sizeof(std::int16_t));
+    std::ostringstream output(std::ios::binary | std::ios::out);
     output.write("RIFF", 4);
     writeU32(output, static_cast<std::uint32_t>(36 + dataBytes));
     output.write("WAVEfmt ", 8);
@@ -77,9 +96,10 @@ bool writeWave(const std::filesystem::path &path,
     writeU16(output, 16);
     output.write("data", 4);
     writeU32(output, static_cast<std::uint32_t>(dataBytes));
-    output.write(reinterpret_cast<const char *>(samples.data()),
-                 static_cast<std::streamsize>(dataBytes));
-    return output.good();
+    const auto header = output.str();
+    return writeTemporaryAudio(
+        {reinterpret_cast<const std::uint8_t *>(header.data()), header.size()},
+        {reinterpret_cast<const std::uint8_t *>(samples.data()), dataBytes});
 }
 } // namespace
 
@@ -219,7 +239,13 @@ std::string VoiceAudio::prepare(const std::string &url,
 {
     const auto bytes = qq::avatar::fetchMediaBytes(url, kMaximumSilkBytes);
     if (bytes.empty()) throw std::runtime_error("语音下载失败");
-    return decodeSilk(bytes, 0, duration);
+    const std::string_view audio(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    // Older voice attachments can contain native AMR rather than SILK
+    // despite using the same filename extension. Let libmpv decode AMR.
+    if (audio.starts_with("#!AMR\n") || audio.starts_with("#!AMR-WB\n")) {
+        return writeTemporaryAudio(bytes);
+    }
+    return decodeSilk(bytes, duration);
 }
 
 VoiceAudio::Decoder VoiceAudio::loadDecoder()
@@ -266,8 +292,7 @@ VoiceAudio::Decoder VoiceAudio::loadDecoder()
 }
 
 std::string VoiceAudio::decodeSilk(
-    const std::vector<std::uint8_t> &data, std::uint64_t id,
-    std::uint32_t &duration)
+    const std::vector<std::uint8_t> &data, std::uint32_t &duration)
 {
     constexpr std::string_view header = "#!SILK_V3";
     const auto found = std::search(data.begin(), data.end(),
@@ -321,16 +346,7 @@ std::string VoiceAudio::decodeSilk(
     duration = static_cast<std::uint32_t>(
         (pcm.size() + kSampleRate - 1) / kSampleRate);
 
-    auto path = std::filesystem::temp_directory_path()
-        / ("qq-voice-" + std::to_string(::getpid()) + "-"
-           + std::to_string(id) + "-"
-           + std::to_string(
-               std::chrono::steady_clock::now().time_since_epoch().count())
-           + ".wav");
-    if (!writeWave(path, pcm)) {
-        throw std::runtime_error("QQ 语音缓存写入失败");
-    }
-    return path.string();
+    return writeWave(pcm);
 }
 
 void VoiceAudio::removeTemporaryFiles()

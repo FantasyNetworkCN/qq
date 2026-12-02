@@ -69,7 +69,6 @@ private:
                                std::uint32_t &duration);
     static Decoder loadDecoder();
     static std::string decodeSilk(const std::vector<std::uint8_t> &data,
-                                  std::uint64_t id,
                                   std::uint32_t &duration);
     void removeTemporaryFiles();
 
