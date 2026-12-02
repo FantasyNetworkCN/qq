@@ -100,6 +100,7 @@ User-Returncode: -89023
 - `/ftn_handler/<fileId>?...`、`/ftn_handler/?...`；
 - 4/8 字节 BE/LE 的 offset/size/total 头；
 - 把完整 HTTP 请求塞进 body。
+- `multipart/form-data`（file/data/upload 字段，以及 bmd5/FTN5K/uin + file 组合）。
 
 全部返回同一 `-89023 parse header fail`，说明 `/ftn_handler` 的**请求体块头**格式未对上，服务端在解析块头阶段就拒绝了。
 
