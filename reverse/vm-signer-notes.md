@@ -1,0 +1,111 @@
+# QQ 3.2.36-55123 安全签名 VM 逆向
+
+目标：`/tmp/qq-3.2.36/opt/QQ/resources/app/wrapper.node`（153,411,400 B，BuildID
+`202d5ab3366f98fa`，stripped ELF x86-64）。
+
+结论先行：签名是一个 48 B 的自定义摘要，**不是** MD5/SHA/AES/TEA，随机性全部来自
+`time`/`clock_gettime`/`gettimeofday`。冻结这三个时钟后输出完全确定，可做黄金测试。
+
+## 调用链
+
+- 导出包装：`0x35916e0`
+  - 参数：`(callback160, NativeString* command, const uint8_t** body, NativeString* out3, uint32 seq)`
+  - 初始化 `0x691d00b(log, get, set)`，配置 `0x691d691(config[5])`
+- VM 入口：`0x69225ac`
+  - `dladdr` + 魔数状态机（`0xb4919fe8 / 0xc7500cbd / 0xcd1136a8 ...`）
+- **最终签名函数：`0x690e739`**
+  - 参数：`(std::string* out, void* ctx160, std::string* seq, std::string* payload)`
+  - `ctx[8] = 1`
+  - 返回 48 B，与最终 `sign` 逐字节相同
+  - `0x690c820` / `0x68fda72` 只填辅助槽
+
+已确认 `0x690e739` 的输出就是最终 sign：同一输入的阶段输出与最终签名完全一致。
+
+## 结构
+
+固定时钟、固定 payload，改变 machineId / uin / command / sequence：
+
+- 前 16 B 不变
+- 后 32 B 变化
+
+改变 payload 内容或长度：48 B 全部变化。
+
+即 `sign = f16(payload) || f32(payload, machineId, uin, command, sequence, time)`。
+
+## 已排除
+
+签名期间断点 0 次命中：
+
+- MD5 压缩 `0x89166a7`
+- SHA-256 轮 `0x696421e`
+- 模块内 AES `0x68d9de0` / `0x6f50431`
+- TEA `0x4f5b390` / `0x50e66ce` / `0x65bc940` / `0x675e93c` / `0x68a905d`
+
+不是 OpenSSL/libcrypto，也没有 `/dev/urandom`（无 openat）。
+
+时钟命中：`time` 15 次、`clock_gettime` 26 次；另有 `gettimeofday`。
+
+## 确定性黄金向量
+
+条件：`time=1700000000`、`clock_gettime/gmtimeofday` 全冻结，machineId=`"a"*32`，
+uin=123456，command=`wtlogin.trans_emp`，seq=1，payload=`N×0x00`。
+
+```
+N=1   a56443cc07795221d597d4118f68e256b0e3a7e9240681701424d64e6dba7fdc986842a8e960fb49b3f2a48bdddfcae5
+N=2   59bb2e53190187d1c206e5593d37d9df0e45ad2aa8509e420a80aba9a6f1fec24e51da5649faa9536101c3f587f1aaf2
+N=16  7d9898375608a46898beea59e9def6efbe0a94a7a140519c5e17e005cc47004f8795c9c27ccb1b97c227b1d175a3a98c
+N=32  593a8eb581a85a9a04580e65b72b521e8e92798ac686794ee247240fba20c2838776d4ac8341c5f3305e7b57d4e72023
+N=33  31e62d4e1a37e61c5dd9e6e2011e3ef57281232f4a188269b2a58db9254c71a281ef2ca7704794148206004e0fcb17c4
+N=64  4bb4d122d6cc910f417cffbc12e5ffe27c8e512a793baa2e2c5481ec01d87857ce46feb753ce4e61b23463e3adc25cb1c
+```
+
+变体（N=32）：
+
+```
+seq=2           593a8eb581a85a9a04580e65b72b521e601669655c84b2edc517cb86b522845477728d8fc8ecf8506a237651d4f5fcd6
+uin=654321      593a8eb581a85a9a04580e65b72b521e243df873555864ff2841c9df340742d84db31d98db720b9be25c1d0953250054
+command=login   593a8eb581a85a9a04580e65b72b521ea94ade808d089e17620653f7d0dbd2554c05bea10c2aa846bbfdbb7adb33b310
+payload[0]=1    66a7be13334dca79f06fa527423f48ea6538c84af8b3e6796e36c9b216ceb0262590d64f2cde2a6fa04f05cfe072c092
+```
+
+## 直接调用 ABI（分析用）
+
+```cpp
+init(base+0x691d00b, log, get, set);
+const char* cfg[] = {"", "linux", "", "123456", "machineId..."};
+configure(base+0x691d691, cfg);
+unsigned char ctx[160] = {};
+ctx[8] = 1;
+std::string seq = "1", payload(32, '\0'), out;
+((void(*)(std::string*, void*, std::string*, std::string*))(base+0x690e739))(
+    &out, ctx, &seq, &payload);
+// out.size() == 48
+```
+
+可用工具：`tools/sign_call.cpp`、`tools/sign_probe.cpp`。
+
+## 执行工作集测量
+
+用 SIGSEGV + `mprotect(PROT_NONE)` 页面陷阱测量 `configure` + 多次 `0x690e739` 的实际工作集：
+
+- 模块总映射 37,457 页
+- 实际触碰 **287 页，1,175,552 B**
+- 原始 blob 1,180,148 B，gzip -9 后 **386,002 B**
+- 其中可写映射只有 0x9240000 起的约 56 KB（其余为 RELRO 只读）
+
+ELF 动态信息：
+
+- LOAD: R / RX / RW / RW(bss)
+- 重定位：`R_X86_64_RELATIVE` 352930、`R_X86_64_64` 6546、`JUMP_SLOT` 835、
+  `GLOB_DAT` 75、`DTPMOD64` 3、`DTPOFF64` 2
+
+## 嵌入执行方案（进行中）
+
+1. 快照 post-`init` 的全部工作集页（RO + RW），不保存 `wrapper.node` 文件。
+2. 运行时 `mmap` 保留原模块虚拟跨度，按原偏移复制页，应用重定位：
+   - RELATIVE/64：`*(u64*)(base+off) += base` / 写入符号地址
+   - GLOB_DAT/JUMP_SLOT：`dlsym` 后写 GOT
+3. 页面按原权限 `mprotect`（RX/RW），调用 `configure` + `0x690e739`。
+4. 黄金向量逐字节比对。
+
+尚未完成：blob 生成器落盘、运行期 loader、TLS 两个符号处理。
