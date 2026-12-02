@@ -29,4 +29,11 @@ struct ReplyQuote
     bool operator==(const ReplyQuote &) const = default;
 };
 
+struct MentionTarget
+{
+    std::uint64_t uin = 0;
+    std::string uid;
+    std::string name;
+};
+
 } // namespace qq

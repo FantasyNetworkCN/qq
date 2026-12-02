@@ -89,7 +89,8 @@ public:
     using RecallCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, const std::string &)>;
     using GroupRoleCallback = std::function<void(
-        std::uint64_t, std::uint64_t, const std::string &, int)>;
+        std::uint64_t, std::uint64_t, const std::string &,
+        const std::string &, int)>;
     using GroupRolesDoneCallback = std::function<void(
         std::uint64_t, const std::string &)>;
 
@@ -101,7 +102,8 @@ public:
     void cancel();
     void sendMessage(std::uint64_t uin, const std::string &uid,
                      const std::string &text, int type = 166,
-                     std::optional<qq::ReplyQuote> reply = std::nullopt);
+                     std::optional<qq::ReplyQuote> reply = std::nullopt,
+                     std::vector<qq::MentionTarget> mentions = {});
     void sendImage(std::uint64_t uin, const std::string &uid,
                    std::vector<std::uint8_t> image, int type,
                    std::uint32_t width, std::uint32_t height,
@@ -109,7 +111,8 @@ public:
     void sendBatch(std::uint64_t uin, const std::string &uid,
                    const std::string &text, std::vector<ImageSend> images,
                    int type, std::uint64_t localId,
-                   std::optional<qq::ReplyQuote> reply = std::nullopt);
+                   std::optional<qq::ReplyQuote> reply = std::nullopt,
+                   std::vector<qq::MentionTarget> mentions = {});
     void loadHistory(std::uint64_t uin, const std::string &uid, int type,
                      qq::HistoryCursor cursor);
     void recoverVoiceUrl(std::uint64_t id, std::uint64_t chatUin,
@@ -185,6 +188,7 @@ private:
         std::string uid;
         std::string text;
         int type = 166;
+        std::vector<qq::MentionTarget> mentions;
         std::vector<std::uint8_t> image;
         std::uint32_t width = 0;
         std::uint32_t height = 0;

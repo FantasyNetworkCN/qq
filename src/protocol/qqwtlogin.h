@@ -194,6 +194,7 @@ struct GroupMemberRole
 {
     std::uint64_t uin = 0;
     std::string uid;
+    std::string name;
     int permission = 0; // 0 member, 1 owner, 2 administrator
 };
 
@@ -228,10 +229,12 @@ public:
     std::uint64_t sendTextMessage(std::uint64_t peerUin,
                                   const std::string &peerUid,
                                   const std::string &text,
-                                  const std::optional<ReplyQuote> &reply = std::nullopt);
+                                  const std::optional<ReplyQuote> &reply = std::nullopt,
+                                  const std::vector<MentionTarget> &mentions = {});
     std::uint64_t sendGroupTextMessage(std::uint64_t groupUin,
                                        const std::string &text,
-                                       const std::optional<ReplyQuote> &reply = std::nullopt);
+                                       const std::optional<ReplyQuote> &reply = std::nullopt,
+                                       const std::vector<MentionTarget> &mentions = {});
     void recallMessage(std::uint64_t chatUin, const std::string &peerUid,
                        int type, std::uint64_t sequence,
                        std::uint32_t random, std::int64_t time,
@@ -248,7 +251,7 @@ public:
     std::uint64_t sendBatchMessage(
         std::uint64_t peerUin, const std::string &peerUid,
         const std::string &text, const std::vector<ImageAttachment> &images,
-        int type);
+        int type, const std::vector<MentionTarget> &mentions = {});
     std::future<BatchUploadData> beginBatchImageUpload(
         std::uint64_t peerUin, const std::string &peerUid,
         std::vector<ImageAttachment> images, int type,
@@ -256,7 +259,8 @@ public:
     std::uint64_t sendPreparedBatchMessage(
         std::uint64_t peerUin, const std::string &peerUid,
         const std::string &text, const BatchUploadData &uploaded, int type,
-        const std::optional<ReplyQuote> &reply = std::nullopt);
+        const std::optional<ReplyQuote> &reply = std::nullopt,
+        const std::vector<MentionTarget> &mentions = {});
     bool pollService(int timeoutMs, std::string &command,
                      std::vector<std::uint8_t> &payload, int wakeFd = -1);
     void pumpIncoming(int timeoutMs = 0);
@@ -312,7 +316,8 @@ std::vector<std::uint8_t> buildSendTextRequest(
     std::uint64_t peerUin, const std::string &peerUid,
     const std::string &text, std::uint64_t clientSequence,
     std::uint32_t random, bool group = false,
-    const std::optional<ReplyQuote> &reply = std::nullopt);
+    const std::optional<ReplyQuote> &reply = std::nullopt,
+    const std::vector<MentionTarget> &mentions = {});
 std::vector<std::uint8_t> buildGroupHistoryRequest(
     std::uint64_t groupUin, std::uint64_t endSequence, std::uint32_t count);
 HistoryPage parseGroupHistoryResponse(const std::vector<std::uint8_t> &response,

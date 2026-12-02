@@ -207,6 +207,17 @@ void X11Composer::setText(std::string_view text)
     revealCaret_ = true;
 }
 
+void X11Composer::replaceRange(std::size_t start, std::size_t end,
+                               std::string_view text)
+{
+    start = std::min(start, editor_.text().size());
+    end = std::clamp(end, start, editor_.text().size());
+    editor_.select({start, end});
+    editor_.replace(text, Composer::Edit::Typing);
+    desiredX_ = -1;
+    revealCaret_ = true;
+}
+
 void X11Composer::updateLayout()
 {
     if (layoutText_ == editor_.text()) return;

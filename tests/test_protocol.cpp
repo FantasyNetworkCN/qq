@@ -615,6 +615,64 @@ void testSendMessagePayload()
     const auto groupRouteFields = parseProto(groupRoute.data);
     require(protoField(groupRouteFields, 1, 0).value == 987654321,
             "group message UIN mismatch");
+    const auto mentioned = qq::wtlogin::buildSendTextRequest(
+        987654321, "", "@小明 你好", 112, 223, true, std::nullopt,
+        {qq::MentionTarget{123456, "u_xiaoming", "小明"}});
+    const auto mentionBody =
+        parseProto(protoField(parseProto(mentioned), 3, 2).data);
+    const auto mentionRich =
+        parseProto(protoField(mentionBody, 1, 2).data);
+    std::vector<Bytes> mentionElements;
+    for (const auto &field : mentionRich) {
+        if (field.number == 2 && field.wire == 2) {
+            mentionElements.push_back(field.data);
+        }
+    }
+    require(mentionElements.size() == 2,
+            "mention message did not split into At and text elements");
+    const auto at = parseProto(mentionElements.front());
+    require(protoField(at, 1, 2).data
+                == Bytes({'@', 0xe5, 0xb0, 0x8f, 0xe6, 0x98, 0x8e}),
+            "mention display text mismatch");
+    const auto attributes = protoField(at, 3, 2).data;
+    require(attributes.size() == 13
+                && attributes[7] == 0 && attributes[8] == 0x01
+                && attributes[9] == 0xe2 && attributes[10] == 0x40,
+            "legacy mention target UIN mismatch");
+    const auto atInfo = parseProto(protoField(at, 12, 2).data);
+    require(protoField(atInfo, 3, 0).value == 2
+                && protoField(atInfo, 4, 0).value == 123456,
+            "NT mention target mismatch");
+    const auto everyone = qq::wtlogin::buildSendTextRequest(
+        987654321, "", "@全体成员 集合", 113, 224, true, std::nullopt,
+        {qq::MentionTarget{0, "", "全体成员"}});
+    const auto everyoneBody =
+        parseProto(protoField(parseProto(everyone), 3, 2).data);
+    const auto everyoneRich =
+        parseProto(protoField(everyoneBody, 1, 2).data);
+    const auto everyoneAt =
+        parseProto(protoField(parseProto(protoField(everyoneRich, 2, 2).data),
+                              12, 2).data);
+    require(protoField(everyoneAt, 3, 0).value == 1
+                && std::none_of(
+                    everyoneAt.begin(), everyoneAt.end(),
+                    [](const TestProtoField &field) {
+                        return field.number == 4;
+                    }),
+            "@all mention type mismatch");
+    std::string assembled;
+    for (const auto &element : mentionElements) {
+        const auto fields = parseProto(element);
+        auto text = protoField(fields, 1, 2).data;
+        const bool atElement = std::any_of(
+            fields.begin(), fields.end(),
+            [](const TestProtoField &field) { return field.number == 12; });
+        if (!atElement) {
+            text = protoField(parseProto(text), 1, 2).data;
+        }
+        assembled.append(text.begin(), text.end());
+    }
+    require(assembled == "@小明 你好", "text around mention mismatch");
     requireThrows(
         [] {
             qq::wtlogin::buildSendTextRequest(0, "u_peer", "x", 1, 2);

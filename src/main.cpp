@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <chrono>
 #include <clocale>
 #include <cmath>
@@ -421,6 +422,16 @@ struct App
     std::unordered_map<
         std::uint64_t, std::unordered_map<std::uint64_t, int>>
         groupPermissions;
+    struct GroupMemberInfo
+    {
+        std::string uid;
+        std::string name;
+        int permission = 0;
+    };
+    std::unordered_map<
+        std::uint64_t,
+        std::unordered_map<std::uint64_t, GroupMemberInfo>>
+        groupMembers;
     std::unordered_set<std::uint64_t> groupRolesLoaded;
     std::unordered_set<std::uint64_t> groupRolesLoading;
     std::vector<ChatItem> chats;
@@ -501,6 +512,45 @@ struct App
     };
     PendingReply pendingReply;
     std::optional<qq::ReplyQuote> pendingJump;
+    struct MentionPick
+    {
+        std::uint64_t uin = 0;
+        std::string uid;
+        std::string name;
+    };
+    std::vector<MentionPick> draftMentions;
+    struct MentionRow
+    {
+        qq::ui::ComposerBox bounds;
+        std::uint64_t uin = 0;
+        std::string uid;
+        std::string name;
+    };
+    std::vector<MentionRow> mentionRows;
+    bool mentionOpen = false;
+    bool mentionDismissed = false;
+    std::string mentionTextSnapshot;
+    std::string mentionQuery;
+    std::size_t mentionStart = 0;
+    std::size_t mentionEnd = 0;
+    int mentionSelected = 0;
+    struct AvatarHit
+    {
+        qq::ui::ComposerBox bounds;
+        std::uint64_t uin = 0;
+        std::string uid;
+        std::string name;
+    };
+    std::vector<AvatarHit> avatarHits;
+    struct AvatarMenu
+    {
+        bool open = false;
+        qq::ui::ComposerBox bounds;
+        std::uint64_t uin = 0;
+        std::string uid;
+        std::string name;
+    };
+    AvatarMenu avatarMenu;
     std::uint64_t lastClickedMessage = 0;
     Time lastMessageClickTime = CurrentTime;
     int windowWidth = kLoginWidth;
@@ -667,6 +717,231 @@ void ensureGroupRoles(App &app, std::size_t index)
     }
     app.groupRolesLoading.insert(groupUin);
     app.api.loadGroupRoles(groupUin);
+}
+
+std::string lowerAscii(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char character) {
+                       return static_cast<char>(std::tolower(character));
+                   });
+    return value;
+}
+
+std::vector<App::MentionRow> mentionCandidates(App &app)
+{
+    std::vector<App::MentionRow> rows;
+    if (app.selectedChat < 0
+        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()) {
+        return rows;
+    }
+    const auto &chat = app.chats[app.selectedChat];
+    if (chat.type != 82) return rows;
+    ensureGroupRoles(app, static_cast<std::size_t>(app.selectedChat));
+    const std::string query = lowerAscii(app.mentionQuery);
+    const auto roles = app.groupPermissions.find(chat.uin);
+    if (roles != app.groupPermissions.end()) {
+        const auto self = roles->second.find(app.selfUin);
+        const int selfRole = self == roles->second.end() ? 0 : self->second;
+        const std::string all = "全体成员";
+        const bool matches = query.empty()
+            || lowerAscii(all).find(query) != std::string::npos
+            || std::string("all").find(query) != std::string::npos
+            || std::string("所有人").find(app.mentionQuery) != std::string::npos;
+        if (selfRole == 1 || selfRole == 2) {
+            if (matches) rows.push_back({{}, 0, {}, all});
+        }
+    }
+    const auto members = app.groupMembers.find(chat.uin);
+    if (members == app.groupMembers.end()) return rows;
+    for (const auto &[uin, member] : members->second) {
+        if (member.name.empty()) continue;
+        if (!query.empty()) {
+            const std::string name = lowerAscii(member.name);
+            const std::string uinText = std::to_string(uin);
+            if (name.find(query) == std::string::npos
+                && uinText.find(query) == std::string::npos) {
+                continue;
+            }
+        }
+        rows.push_back({{}, uin, member.uid, member.name});
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const App::MentionRow &left,
+                 const App::MentionRow &right) {
+                  if ((left.uin == 0) != (right.uin == 0)) {
+                      return left.uin == 0;
+                  }
+                  if (left.name != right.name) return left.name < right.name;
+                  return left.uin < right.uin;
+              });
+    if (rows.size() > 8) rows.resize(8);
+    return rows;
+}
+
+qq::ui::ComposerBox mentionPopupBox(App &app, int rows)
+{
+    const int visibleRows = std::clamp(rows, 1, 8);
+    const int width = std::min(320, composerWidth(app));
+    const int height = visibleRows * 46 + 8;
+    const int bottom = composerBottom(app) - composerInputHeight(app)
+        - attachmentRowHeight(app) - replyRowHeight(app) - 10;
+    return {composerLeft(app), std::max(kTopBarHeight + 8, bottom - height),
+            width, height};
+}
+
+void refreshMentionPicker(App &app)
+{
+    if (app.selectedChat < 0
+        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
+        || app.chats[app.selectedChat].type != 82
+        || !app.composer.focused()) {
+        app.mentionOpen = false;
+        app.mentionRows.clear();
+        return;
+    }
+    const std::string &text = app.composer.text();
+    if (text != app.mentionTextSnapshot) {
+        app.mentionTextSnapshot = text;
+        app.mentionDismissed = false;
+    }
+    app.mentionRows.clear();
+    if (app.mentionDismissed) {
+        app.mentionOpen = false;
+        return;
+    }
+    const std::size_t caret =
+        std::min(app.composer.cursorIndex(), text.size());
+    if (caret == 0) {
+        app.mentionOpen = false;
+        return;
+    }
+    const std::size_t at = text.rfind('@', caret - 1);
+    if (at == std::string::npos || at >= caret) {
+        app.mentionOpen = false;
+        return;
+    }
+    if (at > 0
+        && !std::isspace(static_cast<unsigned char>(text[at - 1]))) {
+        app.mentionOpen = false;
+        return;
+    }
+    const std::string_view query(text.data() + at + 1, caret - at - 1);
+    if (query.size() > 40
+        || std::any_of(query.begin(), query.end(), [](unsigned char value) {
+               return std::isspace(value);
+           })) {
+        app.mentionOpen = false;
+        return;
+    }
+    app.mentionStart = at;
+    app.mentionEnd = caret;
+    if (app.mentionQuery != query) app.mentionSelected = 0;
+    app.mentionQuery.assign(query);
+    app.mentionRows = mentionCandidates(app);
+    app.mentionOpen = !app.mentionRows.empty()
+        || app.groupRolesLoading.contains(app.chats[app.selectedChat].uin);
+    app.mentionSelected = app.mentionRows.empty()
+        ? 0 : std::clamp(
+            app.mentionSelected, 0,
+            static_cast<int>(app.mentionRows.size()) - 1);
+}
+
+void chooseMention(App &app, const App::MentionRow &row)
+{
+    const std::string insertion = "@" + row.name + " ";
+    app.composer.replaceRange(
+        app.mentionStart, app.mentionEnd, insertion);
+    const auto existing = std::find_if(
+        app.draftMentions.begin(), app.draftMentions.end(),
+        [&row](const App::MentionPick &mention) {
+            return mention.uin == row.uin;
+        });
+    if (existing == app.draftMentions.end()) {
+        app.draftMentions.push_back({row.uin, row.uid, row.name});
+    } else {
+        existing->uid = row.uid;
+        existing->name = row.name;
+    }
+    app.mentionOpen = false;
+    app.mentionDismissed = true;
+    app.mentionTextSnapshot = app.composer.text();
+    app.mentionRows.clear();
+    app.composer.setFocused(true);
+}
+
+void startMentionUser(App &app, const App::AvatarHit &hit)
+{
+    if (app.selectedChat < 0
+        || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
+        || app.chats[app.selectedChat].type != 82
+        || hit.uin == 0 || hit.name.empty()) {
+        return;
+    }
+    if (!app.mentionOpen) {
+        const std::size_t caret =
+            std::min(app.composer.cursorIndex(), app.composer.text().size());
+        app.mentionStart = caret;
+        app.mentionEnd = caret;
+    }
+    chooseMention(app, {{}, hit.uin, hit.uid, hit.name});
+    app.avatarMenu.open = false;
+}
+
+bool handleMentionClick(App &app, const XButtonEvent &mouse)
+{
+    if (!app.mentionOpen || mouse.button != Button1) return false;
+    for (const auto &row : app.mentionRows) {
+        if (!row.bounds.contains(mouse.x, mouse.y)) continue;
+        chooseMention(app, row);
+        return true;
+    }
+    const auto popup = mentionPopupBox(
+        app, static_cast<int>(app.mentionRows.size()));
+    if (popup.contains(mouse.x, mouse.y)) return true;
+    app.mentionOpen = false;
+    return false;
+}
+
+bool handleAvatarMenuClick(App &app, const XButtonEvent &mouse)
+{
+    if (app.avatarMenu.open) {
+        if (mouse.button == Button1
+            && app.avatarMenu.bounds.contains(mouse.x, mouse.y)) {
+            startMentionUser(
+                app, {{}, app.avatarMenu.uin, app.avatarMenu.uid,
+                      app.avatarMenu.name});
+            return true;
+        }
+        app.avatarMenu.open = false;
+        if (mouse.button == Button1) return true;
+    }
+    if (mouse.button != Button3) return false;
+    for (const auto &hit : app.avatarHits) {
+        if (!hit.bounds.contains(mouse.x, mouse.y)) continue;
+        const int width = 200;
+        const int height = 48;
+        app.avatarMenu.open = true;
+        app.avatarMenu.uin = hit.uin;
+        app.avatarMenu.uid = hit.uid;
+        app.avatarMenu.name = hit.name;
+        app.avatarMenu.bounds = {
+            std::clamp(mouse.x, kSidebarWidth + 8,
+                       std::max(kSidebarWidth + 8,
+                                app.windowWidth - width - 8)),
+            std::clamp(mouse.y, kTopBarHeight + 8,
+                       std::max(kTopBarHeight + 8,
+                                app.windowHeight - height - 8)),
+            width, height};
+        return true;
+    }
+    return false;
+}
+
+qq::ui::ComposerBox mentionAvatarMenuRow(const App &app)
+{
+    return {app.avatarMenu.bounds.x + 6, app.avatarMenu.bounds.y + 6,
+            app.avatarMenu.bounds.width - 12, 36};
 }
 
 ChatItem::Message *messageByUiId(App &app, std::uint64_t uiId)
@@ -2402,6 +2677,8 @@ void renderMain(App &app)
     app.replyHits.clear();
     app.messageTextLayouts.clear();
     app.animatedMedia.clear();
+    app.avatarHits.clear();
+    refreshMentionPicker(app);
     app.nextAvatarRetry = Clock::time_point::max();
     const int width = app.windowWidth;
     const int height = app.windowHeight;
@@ -2764,6 +3041,14 @@ void renderMain(App &app)
                     drawAvatar(app, avatar, kSidebarWidth + 28,
                                bubbleY + 24, 18,
                                bubble.sender.empty() ? "Q" : bubble.sender);
+                    if (selected->type == 82 && message.fromUin != 0) {
+                        app.avatarHits.push_back({
+                            {kSidebarWidth + 10, bubbleY + 6, 36, 36},
+                            message.fromUin, message.fromUid,
+                            bubble.sender.empty()
+                                ? std::to_string(message.fromUin)
+                                : bubble.sender});
+                    }
                     if (!bubble.sender.empty()) {
                         drawText(app, app.bodyFont, app.mutedColor,
                                  bubbleX, y + 14, bubble.sender);
@@ -2771,6 +3056,22 @@ void renderMain(App &app)
                 } else {
                     drawAvatar(app, selfAvatar, width - 28,
                                bubbleY + 24, 18, "我");
+                    if (selected->type == 82 && app.selfUin != 0) {
+                        std::string selfName = "我";
+                        if (const auto group =
+                                app.groupMembers.find(selected->uin);
+                            group != app.groupMembers.end()) {
+                            if (const auto self =
+                                    group->second.find(app.selfUin);
+                                self != group->second.end()
+                                && !self->second.name.empty()) {
+                                selfName = self->second.name;
+                            }
+                        }
+                        app.avatarHits.push_back({
+                            {width - 46, bubbleY + 6, 36, 36},
+                            app.selfUin, {}, selfName});
+                    }
                 }
                 const auto bubbleColor =
                     bubble.recalled ? kSurfaceContainer
@@ -3332,6 +3633,54 @@ void renderMain(App &app)
         }
     }
 
+    if (app.mentionOpen) {
+        const auto popup = mentionPopupBox(
+            app, static_cast<int>(app.mentionRows.size()));
+        fillRoundedRect(app, popup.x, popup.y, popup.width, popup.height,
+                        16, kSurfaceContainerHighest);
+        strokeRoundedRect(app, popup.x, popup.y, popup.width, popup.height,
+                          16, kOutlineVariant);
+        if (app.mentionRows.empty()) {
+            drawText(app, app.bodyFont, app.mutedColor, popup.x + 18,
+                     popup.y + 29, "正在加载群成员…");
+        } else {
+            for (int index = 0;
+                 index < static_cast<int>(app.mentionRows.size()); ++index) {
+                auto &row = app.mentionRows[index];
+                row.bounds = {
+                    popup.x + 4, popup.y + 4 + index * 46,
+                    popup.width - 8, 42};
+                if (index == app.mentionSelected) {
+                    fillRoundedRect(app, row.bounds.x, row.bounds.y,
+                                    row.bounds.width, row.bounds.height,
+                                    12, kSecondaryContainer);
+                }
+                AvatarImage *avatar = avatarFor(app, row.uin, 166, true);
+                drawAvatar(app, avatar, row.bounds.x + 23,
+                           row.bounds.y + 21, 14, row.name);
+                drawText(app, app.bodyFont, app.textColor,
+                         row.bounds.x + 46, row.bounds.y + 19,
+                         ellipsizeText(app, app.bodyFont, row.name,
+                                       row.bounds.width - 120));
+                const auto member = app.groupMembers.find(
+                    app.chats[app.selectedChat].uin);
+                int permission = 0;
+                if (member != app.groupMembers.end()) {
+                    const auto found = member->second.find(row.uin);
+                    if (found != member->second.end()) {
+                        permission = found->second.permission;
+                    }
+                }
+                const std::string detail = permission == 1 ? "群主"
+                    : permission == 2 ? "管理员" : std::to_string(row.uin);
+                drawText(app, app.bodyFont, app.mutedColor,
+                         row.bounds.x + row.bounds.width
+                             - textWidth(app, app.bodyFont, detail) - 12,
+                         row.bounds.y + 26, detail);
+            }
+        }
+    }
+
     const int conversationWidth = composerWidth(app);
     const int composerHeight = app.composer.preferredHeight(conversationWidth);
     const qq::ui::ComposerBox box{composerLeft(app),
@@ -3405,6 +3754,19 @@ void renderMain(App &app)
                  hintX + 20, kTopBarHeight + 43, hint);
     }
     drawMessageContextMenu(app);
+    if (app.avatarMenu.open) {
+        const auto &menu = app.avatarMenu;
+        fillRoundedRect(app, menu.bounds.x, menu.bounds.y,
+                        menu.bounds.width, menu.bounds.height,
+                        12, kSurfaceContainerHighest);
+        strokeRoundedRect(app, menu.bounds.x, menu.bounds.y,
+                          menu.bounds.width, menu.bounds.height,
+                          12, kOutlineVariant);
+        const auto row = mentionAvatarMenuRow(app);
+        drawText(app, app.bodyFont, app.textColor,
+                 row.x + 12, row.y + 23,
+                 "＠ " + menu.name);
+    }
     XCopyArea(app.display, app.canvas, app.window, app.gc,
               0, 0, width, height, 0, 0);
     XFlush(app.display);
@@ -4414,6 +4776,11 @@ void selectChat(App &app, int index)
 {
     if (app.selectedChat != index) {
         stopVoicePlayback(app);
+        app.draftMentions.clear();
+        app.mentionOpen = false;
+        app.mentionRows.clear();
+        app.mentionQuery.clear();
+        app.avatarMenu.open = false;
         app.pendingReply = {};
         app.pendingJump.reset();
         app.selectedMessageId = 0;
@@ -4451,6 +4818,16 @@ void sendComposer(App &app)
     const bool hasText =
         text.find_first_not_of(" \t\n") != std::string::npos;
     if (!hasText && app.attachments.empty()) return;
+    std::vector<qq::MentionTarget> outgoingMentions;
+    if (type == 82) {
+        for (const auto &mention : app.draftMentions) {
+            if (!mention.name.empty()
+                && text.find("@" + mention.name) != std::string::npos) {
+                outgoingMentions.push_back(
+                    {mention.uin, mention.uid, mention.name});
+            }
+        }
+    }
 
     const auto chat = findChat(app, uin, type);
     if (chat == app.chats.end()) return;
@@ -4507,11 +4884,18 @@ void sendComposer(App &app)
 
     if (!outgoingImages.empty()) {
         app.api.sendBatch(uin, uid, hasText ? text : "", std::move(outgoingImages),
-                          type, optimistic.localId, outgoingReply);
+                          type, optimistic.localId, outgoingReply,
+                          std::move(outgoingMentions));
     } else if (hasText) {
-        app.api.sendMessage(uin, uid, text, type, outgoingReply);
+        app.api.sendMessage(uin, uid, text, type, outgoingReply,
+                            std::move(outgoingMentions));
     }
     app.pendingReply = {};
+    app.draftMentions.clear();
+    app.mentionOpen = false;
+    app.mentionDismissed = true;
+    app.mentionRows.clear();
+    app.mentionTextSnapshot.clear();
     app.composer.setText();
     app.composer.setFocused(true);
     app.mainDirty = false;
@@ -4715,6 +5099,13 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.messageMenu.open = false;
     app.pendingReply = {};
     app.pendingJump.reset();
+    app.draftMentions.clear();
+    app.mentionOpen = false;
+    app.mentionDismissed = false;
+    app.mentionRows.clear();
+    app.mentionQuery.clear();
+    app.mentionTextSnapshot.clear();
+    app.avatarMenu.open = false;
     app.photoClick = {};
     stopVoicePlayback(app);
     closePhotoViewer(app);
@@ -4726,6 +5117,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.contacts.clear();
     app.uidToUin.clear();
     app.groupPermissions.clear();
+    app.groupMembers.clear();
     app.groupRolesLoaded.clear();
     app.groupRolesLoading.clear();
     app.selectedChat = -1;
@@ -4981,6 +5373,11 @@ int main()
         }
         if (!chatName.empty()) iterator->name = chatName;
         iterator->type = type;
+        if (type == 82 && fromUin != 0) {
+            auto &member = app.groupMembers[chatUin][fromUin];
+            if (!fromUid.empty()) member.uid = fromUid;
+            if (!senderName.empty()) member.name = senderName;
+        }
         if (!history && type == 82) {
             iterator->lastSequence = std::max(iterator->lastSequence, sequence);
         }
@@ -5430,9 +5827,13 @@ int main()
     };
     app.api.onGroupRole = [&app](
         std::uint64_t groupUin, std::uint64_t uin,
-        const std::string &uid, int permission) {
+        const std::string &uid, const std::string &name, int permission) {
         app.groupPermissions[groupUin][uin] = permission;
         if (!uid.empty()) app.uidToUin[uid] = uin;
+        auto &member = app.groupMembers[groupUin][uin];
+        member.uid = uid;
+        if (!name.empty()) member.name = name;
+        member.permission = permission;
         app.mainDirty = true;
     };
     app.api.onGroupRolesDone = [&app](
@@ -5654,11 +6055,19 @@ int main()
                     render(app);
                     continue;
                 }
+                if (handleAvatarMenuClick(app, mouse)) {
+                    render(app);
+                    continue;
+                }
                 if (handleMessageMenuClick(app, mouse)) {
                     render(app);
                     continue;
                 }
                 if (handleReplyClick(app, mouse)) {
+                    render(app);
+                    continue;
+                }
+                if (handleMentionClick(app, mouse)) {
                     render(app);
                     continue;
                 }
@@ -5786,6 +6195,38 @@ int main()
                 if (app.page == Page::Login) {
                     if (XLookupKeysym(&event.xkey, 0) == XK_Escape) running = false;
                     continue;
+                }
+                if (app.mentionOpen) {
+                    const KeySym key = XLookupKeysym(&event.xkey, 0);
+                    if (key == XK_Escape) {
+                        app.mentionOpen = false;
+                        app.mentionDismissed = true;
+                        render(app);
+                        continue;
+                    }
+                    if (key == XK_Up || key == XK_Down) {
+                        if (!app.mentionRows.empty()) {
+                            const int count =
+                                static_cast<int>(app.mentionRows.size());
+                            app.mentionSelected =
+                                (app.mentionSelected
+                                 + (key == XK_Down ? 1 : count - 1))
+                                % count;
+                        }
+                        render(app);
+                        continue;
+                    }
+                    if ((key == XK_Return || key == XK_KP_Enter
+                         || key == XK_Tab)
+                        && !(event.xkey.state & ShiftMask)
+                        && !app.mentionRows.empty()) {
+                        chooseMention(
+                            app, app.mentionRows[std::clamp(
+                                app.mentionSelected, 0,
+                                static_cast<int>(app.mentionRows.size()) - 1)]);
+                        render(app);
+                        continue;
+                    }
                 }
                 using KeyResult = qq::ui::X11Composer::KeyResult;
                 const auto result = app.composer.keyPress(event.xkey);

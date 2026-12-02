@@ -376,7 +376,8 @@ void QqLoginApi::cancel()
 
 void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
                              const std::string &text, int type,
-                             std::optional<qq::ReplyQuote> reply)
+                             std::optional<qq::ReplyQuote> reply,
+                             std::vector<qq::MentionTarget> mentions)
 {
     if (uin == 0 || text.empty() || (type == 166 && uid.empty())) return;
     const std::lock_guard lock(outgoingMutex_);
@@ -386,6 +387,7 @@ void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
     message.text = text;
     message.type = type;
     message.reply = std::move(reply);
+    message.mentions = std::move(mentions);
     outgoing_.push_back(std::move(message));
     wakeWorker();
 }
@@ -417,7 +419,8 @@ void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
                            const std::string &text,
                            std::vector<ImageSend> images, int type,
                            std::uint64_t localId,
-                           std::optional<qq::ReplyQuote> reply)
+                           std::optional<qq::ReplyQuote> reply,
+                           std::vector<qq::MentionTarget> mentions)
 {
     if (uin == 0 || images.empty() || (type == 166 && uid.empty())) return;
     const std::lock_guard lock(outgoingMutex_);
@@ -430,6 +433,7 @@ void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
     message.localId = localId;
     message.batchMessage = true;
     message.reply = std::move(reply);
+    message.mentions = std::move(mentions);
     message.queuedAt = std::chrono::steady_clock::now();
     outgoing_.push_back(std::move(message));
     wakeWorker();
@@ -735,14 +739,15 @@ void QqLoginApi::readEvents()
                 }
             } catch (const std::exception &) {
             }
-        } else if (kind == "group_role" && fields.size() >= 5) {
+        } else if (kind == "group_role" && fields.size() >= 6) {
             try {
                 if (onGroupRole) {
                     onGroupRole(
                         std::stoull(std::string(fields[1])),
                         std::stoull(std::string(fields[2])),
                         decodeText(std::string(fields[3])),
-                        std::stoi(std::string(fields[4])));
+                        decodeText(std::string(fields[4])),
+                        std::stoi(std::string(fields[5])));
                 }
             } catch (const std::exception &) {
             }
@@ -993,7 +998,8 @@ void QqLoginApi::messageLoop()
                         pendingBatch->message.uin, pendingBatch->message.uid,
                         pendingBatch->message.text, upload,
                         pendingBatch->message.type,
-                        pendingBatch->message.reply);
+                        pendingBatch->message.reply,
+                        pendingBatch->message.mentions);
                 if (std::getenv("QQ_IMAGE_SEND_DEBUG")) {
                     std::fprintf(stderr, "image send upload_ms=%lld message_ms=%lld\n",
                         static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1075,10 +1081,12 @@ void QqLoginApi::messageLoop()
                               + std::to_string(sequence));
                 } else if (outgoing.type == 82) {
                     session_->sendGroupTextMessage(
-                        outgoing.uin, outgoing.text, outgoing.reply);
+                        outgoing.uin, outgoing.text, outgoing.reply,
+                        outgoing.mentions);
                 } else {
                     session_->sendTextMessage(outgoing.uin, outgoing.uid,
-                                              outgoing.text, outgoing.reply);
+                                              outgoing.text, outgoing.reply,
+                                              outgoing.mentions);
                 }
                 if (!outgoing.imageMessage && !outgoing.batchMessage) emitEvent(
                           "message\t" + std::to_string(outgoing.uin)
@@ -1311,6 +1319,7 @@ void QqLoginApi::messageLoop()
                         + std::to_string(groupRolesUin) + "\t"
                         + std::to_string(role.uin) + "\t"
                         + encodeText(role.uid) + "\t"
+                        + encodeText(role.name) + "\t"
                         + std::to_string(role.permission));
                 }
                 emitEvent("group_roles_done\t"

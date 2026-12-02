@@ -2202,22 +2202,82 @@ void appendReplyElement(BinaryWriter &richText,
     writeProtoMessage(richText, 2, replyElement.data());
 }
 
+void appendTextWithMentions(BinaryWriter &richText,
+                            const std::string &text,
+                            const std::vector<MentionTarget> &mentions)
+{
+    struct MentionSpan
+    {
+        std::size_t start = 0;
+        std::size_t end = 0;
+        MentionTarget target;
+    };
+    std::vector<MentionSpan> spans;
+    for (const auto &mention : mentions) {
+        if (mention.name.empty()) continue;
+        if (mention.uin == 0 && mention.name != "全体成员") continue;
+        const std::string marker = "@" + mention.name;
+        std::size_t offset = 0;
+        while ((offset = text.find(marker, offset)) != std::string::npos) {
+            spans.push_back({offset, offset + marker.size(), mention});
+            offset += marker.size();
+        }
+    }
+    std::sort(spans.begin(), spans.end(),
+              [](const MentionSpan &left, const MentionSpan &right) {
+                  if (left.start != right.start) return left.start < right.start;
+                  return left.end > right.end;
+              });
+    std::vector<MentionSpan> ordered;
+    for (const auto &span : spans) {
+        if (!ordered.empty() && span.start < ordered.back().end) continue;
+        ordered.push_back(span);
+    }
+    const auto appendTextElement = [&](std::string_view value) {
+        if (value.empty()) return;
+        BinaryWriter textMessage;
+        writeProtoString(textMessage, 1, std::string(value));
+        BinaryWriter element;
+        writeProtoMessage(element, 1, textMessage.data());
+        writeProtoMessage(richText, 2, element.data());
+    };
+    std::size_t offset = 0;
+    for (const auto &span : ordered) {
+        appendTextElement(std::string_view(text).substr(
+            offset, span.start - offset));
+        Bytes attribute(13);
+        for (int index = 0; index != 4; ++index) {
+            attribute[7 + index] = static_cast<std::uint8_t>(
+                (span.target.uin >> (24 - 8 * index)) & 0xff);
+        }
+        BinaryWriter mentionInfo;
+        writeProtoUInt(mentionInfo, 3, span.target.uin == 0 ? 1 : 2);
+        if (span.target.uin != 0) {
+            writeProtoUInt(mentionInfo, 4, span.target.uin);
+        }
+        BinaryWriter element;
+        writeProtoString(
+            element, 1, text.substr(span.start, span.end - span.start));
+        writeProtoMessage(element, 3, attribute);
+        writeProtoMessage(element, 12, mentionInfo.data());
+        writeProtoMessage(richText, 2, element.data());
+        offset = span.end;
+    }
+    appendTextElement(std::string_view(text).substr(offset));
+}
+
 Bytes buildSendTextPayload(std::uint64_t peerUin, const std::string &peerUid,
                            const std::string &text, std::uint64_t clientSequence,
                            std::uint32_t random, bool group,
-                           const std::optional<ReplyQuote> &reply = std::nullopt)
+                           const std::optional<ReplyQuote> &reply = std::nullopt,
+                           const std::vector<MentionTarget> &mentions = {})
 {
     if (peerUin == 0 || text.empty() || (!group && peerUid.empty())) {
         throw std::invalid_argument("invalid QQ text message payload");
     }
     BinaryWriter richText;
     appendReplyElement(richText, reply);
-
-    BinaryWriter textMessage;
-    writeProtoString(textMessage, 1, text);
-    BinaryWriter element;
-    writeProtoMessage(element, 1, textMessage.data());
-    writeProtoMessage(richText, 2, element.data());
+    appendTextWithMentions(richText, text, mentions);
 
     BinaryWriter body;
     writeProtoMessage(body, 1, richText.data());
@@ -2979,17 +3039,12 @@ Bytes buildSendBatchPayload(std::uint64_t peerUin, const std::string &peerUid,
                             const std::vector<UploadedImage> &images,
                             std::uint64_t clientSequence,
                             std::uint32_t random, bool group,
-                            const std::optional<ReplyQuote> &reply = std::nullopt)
+                            const std::optional<ReplyQuote> &reply = std::nullopt,
+                            const std::vector<MentionTarget> &mentions = {})
 {
     BinaryWriter richText;
     appendReplyElement(richText, reply);
-    if (!text.empty()) {
-        BinaryWriter textMessage;
-        writeProtoString(textMessage, 1, text);
-        BinaryWriter element;
-        writeProtoMessage(element, 1, textMessage.data());
-        writeProtoMessage(richText, 2, element.data());
-    }
+    appendTextWithMentions(richText, text, mentions);
     for (const auto &image : images) {
         if (!image.compat.empty()) {
             BinaryWriter compat;
@@ -3200,10 +3255,11 @@ void applyTickets(SessionState &state,
 Bytes buildSendTextRequest(std::uint64_t peerUin, const std::string &peerUid,
                            const std::string &text, std::uint64_t clientSequence,
                            std::uint32_t random, bool group,
-                           const std::optional<ReplyQuote> &reply)
+                           const std::optional<ReplyQuote> &reply,
+                           const std::vector<MentionTarget> &mentions)
 {
     return buildSendTextPayload(peerUin, peerUid, text, clientSequence, random,
-                                group, reply);
+                                group, reply, mentions);
 }
 
 Session::Session(AppInfo appInfo)
@@ -3599,6 +3655,13 @@ std::vector<GroupMemberRole> Session::fetchGroupMemberRoles(
                                 member.uin = id.value;
                             }
                         }
+                    } else if (entry.number == 10 && entry.wire == 2) {
+                        member.name.assign(
+                            entry.data.begin(), entry.data.end());
+                    } else if (entry.number == 11 && entry.wire == 2
+                               && member.name.empty()) {
+                        member.name.assign(
+                            entry.data.begin(), entry.data.end());
                     } else if (entry.number == 107 && entry.wire == 0) {
                         member.permission = static_cast<int>(entry.value);
                     }
@@ -3641,7 +3704,8 @@ Bytes Session::requestService(const std::string &command,
 std::uint64_t Session::sendTextMessage(std::uint64_t peerUin,
                                        const std::string &peerUid,
                                        const std::string &text,
-                                       const std::optional<ReplyQuote> &reply)
+                                       const std::optional<ReplyQuote> &reply,
+                                       const std::vector<MentionTarget> &mentions)
 {
     if (peerUin == 0 || peerUid.empty() || text.empty()) {
         throw std::invalid_argument("invalid QQ text message");
@@ -3655,7 +3719,7 @@ std::uint64_t Session::sendTextMessage(std::uint64_t peerUin,
         (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
     const Bytes payload =
         buildSendTextPayload(peerUin, peerUid, text, clientSequence, random,
-                             false, reply);
+                             false, reply, mentions);
     const Bytes response =
         requestService("MessageSvc.PbSendMsg", payload);
     const auto fields = parseProtoFields(response);
@@ -3684,7 +3748,8 @@ std::uint64_t Session::sendTextMessage(std::uint64_t peerUin,
 
 std::uint64_t Session::sendGroupTextMessage(std::uint64_t groupUin,
                                             const std::string &text,
-                                            const std::optional<ReplyQuote> &reply)
+                                            const std::optional<ReplyQuote> &reply,
+                                            const std::vector<MentionTarget> &mentions)
 {
     if (groupUin == 0 || text.empty()) {
         throw std::invalid_argument("invalid QQ group text message");
@@ -3698,7 +3763,7 @@ std::uint64_t Session::sendGroupTextMessage(std::uint64_t groupUin,
         (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
     const Bytes payload =
         buildSendTextPayload(groupUin, "", text, clientSequence, random, true,
-                             reply);
+                             reply, mentions);
     const Bytes response = requestService("MessageSvc.PbSendMsg", payload);
     const auto fields = parseProtoFields(response);
     std::int32_t result = 0;
@@ -3792,7 +3857,7 @@ std::uint64_t Session::sendGroupImageMessage(
 std::uint64_t Session::sendBatchMessage(
     std::uint64_t peerUin, const std::string &peerUid,
     const std::string &text, const std::vector<ImageAttachment> &images,
-    int type)
+    int type, const std::vector<MentionTarget> &mentions)
 {
     const bool group = type == 82;
     if (peerUin == 0 || images.empty() || (!group && peerUid.empty())) {
@@ -3813,7 +3878,8 @@ std::uint64_t Session::sendBatchMessage(
     const std::uint64_t clientSequence =
         (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
     const Bytes payload = buildSendBatchPayload(
-        peerUin, peerUid, text, uploaded, clientSequence, random, group);
+        peerUin, peerUid, text, uploaded, clientSequence, random, group,
+        std::nullopt, mentions);
     const Bytes response =
         requestService("MessageSvc.PbSendMsg", payload);
     std::int32_t result = 0;
@@ -3874,7 +3940,8 @@ std::future<BatchUploadData> Session::beginBatchImageUpload(
 std::uint64_t Session::sendPreparedBatchMessage(
     std::uint64_t peerUin, const std::string &peerUid,
     const std::string &text, const BatchUploadData &uploaded, int type,
-    const std::optional<ReplyQuote> &reply)
+    const std::optional<ReplyQuote> &reply,
+    const std::vector<MentionTarget> &mentions)
 {
     const bool group = type == 82;
     if (peerUin == 0 || uploaded.messageInfos.empty()
@@ -3898,7 +3965,8 @@ std::uint64_t Session::sendPreparedBatchMessage(
     const std::uint64_t clientSequence =
         (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
     const Bytes payload = buildSendBatchPayload(
-        peerUin, peerUid, text, images, clientSequence, random, group, reply);
+        peerUin, peerUid, text, images, clientSequence, random, group, reply,
+        mentions);
     const Bytes response =
         requestService("MessageSvc.PbSendMsg", payload);
     std::int32_t result = 0;

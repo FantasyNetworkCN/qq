@@ -28,6 +28,9 @@ public:
     void setFocused(bool focused);
     const std::string &text() const { return editor_.text(); }
     void setText(std::string_view text = {});
+    std::size_t cursorIndex() const { return editor_.caret(); }
+    void replaceRange(std::size_t start, std::size_t end,
+                      std::string_view text);
 
     int preferredHeight(int width);
     void draw(ComposerBox bounds, Drawable surface, XftDraw *draw, GC gc,
