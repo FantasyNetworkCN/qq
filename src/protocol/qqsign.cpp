@@ -1,5 +1,7 @@
 #include "qqsign.h"
 
+#include "../security/vmsign.h"
+
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 
@@ -50,6 +52,13 @@ Signature signRequest(const std::string &machineId, std::uint64_t uin,
     }
     message.insert(message.end(), payload.begin(), payload.end());
 
+    if (auto vm = vmSign(machineId, uin, command, sequence, payload)) {
+        Signature result;
+        result.sign = std::move(vm->sign);
+        result.token = std::move(vm->token);
+        result.extra = std::move(vm->extra);
+        return result;
+    }
     const auto primary = hmacSha256("qqnt.sign.v1", message);
     const auto tail = hmacSha256("qqnt.sign.tail", message);
     Signature signature;
@@ -62,6 +71,11 @@ Signature signRequest(const std::string &machineId, std::uint64_t uin,
 bool signingAvailable()
 {
     return true;
+}
+
+bool usingVmSigner()
+{
+    return vmSignerAvailable();
 }
 
 std::optional<Signature> trySignRequest(const std::string &machineId, std::uint64_t uin,

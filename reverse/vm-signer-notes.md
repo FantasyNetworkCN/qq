@@ -199,3 +199,15 @@ BLOB len=48 <48 bytes>
 BLOB a393f13a2ae03bd65d5787e58160d9e0938f40d5e86523f2cd9ba3d755be8ee45f440aa0711c594c1aff39b1e675189f
 NATV a393f13a2ae03bd65d5787e58160d9e0e49778a5e4f05003f2ec027592363a1f94ea1a9d08f599c11a836f9036d3f444
 ```
+
+## 嵌入集成（WIP）
+
+- 生成 `src/security/vm_image.inc` / `vm_reloc.inc`（zlib 压缩，~1.9 MB + ~1.6 MB）
+- `src/security/vmsign.cpp`：进程内加载、重定位、构造函数、init/configure/f739
+- `qqsign.cpp` 优先使用 VM 签名，失败回退 HMAC
+- 构建通过；`qq_image_upload_tests` 通过；`qq_protocol_tests` 在构造函数阶段 SIGSEGV
+
+现象：嵌入页集合（2209 页）来自“全量文件镜像”录制，但实际运行时构造函数会执行
+未录制的代码页（如 `0x8d23000`），说明录制路径与嵌入路径存在分支差异。
+
+下一步：找出分支差异（符号解析/线程/自保护 mprotect），或把录制集扩大到稳定覆盖。

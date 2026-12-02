@@ -32,6 +32,10 @@ foreach(face_icon IN LISTS face_icons)
     configure_file("${face_icon}" "${CMAKE_CURRENT_BINARY_DIR}/resources/qq-faces/${face_name}" COPYONLY)
 endforeach()
 
+add_library(qq_vmsign STATIC src/security/vmsign.cpp)
+target_include_directories(qq_vmsign PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(qq_vmsign PUBLIC ZLIB::ZLIB ${CMAKE_DL_LIBS})
+
 add_library(qq_composer STATIC src/ui/composer.cpp)
 target_include_directories(qq_composer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(qq_composer PUBLIC PkgConfig::PANGO)
@@ -100,6 +104,7 @@ target_include_directories(qq PRIVATE
 )
 target_link_directories(qq PRIVATE ${X11_LIBRARY_DIRS})
 target_link_libraries(qq PRIVATE
+        qq_vmsign
         qq_composer
         qq_image_loader
         qq_gif
@@ -169,7 +174,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol
     )
     target_link_libraries(qq_protocol_tests PRIVATE
-            OpenSSL::Crypto
+            qq_vmsign
+        OpenSSL::Crypto
             OpenSSL::SSL
             ZLIB::ZLIB
             JPEG::JPEG
@@ -195,7 +201,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/src/protocol
     )
     target_link_libraries(qq_image_upload_tests PRIVATE
-            OpenSSL::Crypto OpenSSL::SSL ZLIB::ZLIB JPEG::JPEG
+            qq_vmsign
+        OpenSSL::Crypto OpenSSL::SSL ZLIB::ZLIB JPEG::JPEG
             ${QRENCODE_LIBRARY} ${ICU_LIBRARIES} ${PNG_LIBRARIES}
             PkgConfig::AVFORMAT PkgConfig::JSONC ${CMAKE_DL_LIBS} Threads::Threads
     )

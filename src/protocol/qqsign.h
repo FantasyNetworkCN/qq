@@ -26,4 +26,6 @@ std::optional<Signature> trySignRequest(const std::string &machineId, std::uint6
 
 bool signingAvailable();
 
+bool usingVmSigner();
+
 } // namespace qq::security
