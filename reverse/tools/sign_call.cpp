@@ -5,7 +5,6 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
-extern "C" void qq_magic_napi_register(void *) {}
 static void nlog(int,const char*,...){}
 static char* nget(const char*){return nullptr;}
 static void nset(const char*,const char*){}
