@@ -1197,6 +1197,14 @@ void QqLoginApi::messageLoop()
                     pendingFile->future = std::async(
                         std::launch::async,
                         [this, path = pendingFile->message.filePath] {
+                            // Always wake the worker: the message loop sleeps on
+                            // the eventfd and would otherwise stay stuck at
+                            // "校验中" until unrelated traffic arrives.
+                            struct Wake
+                            {
+                                QqLoginApi *api;
+                                ~Wake() { api->wakeWorker(); }
+                            } wake{this};
                             return qq::wtlogin::hashUploadFile(path, [this] {
                                 return stopRequested_ || restartRequested_
                                     || cancelRequested_;

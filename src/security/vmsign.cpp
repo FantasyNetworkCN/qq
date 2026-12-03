@@ -79,6 +79,7 @@ extern "C" void __gcov_dump() {}
 extern "C" void __gcov_reset() {}
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -294,6 +295,14 @@ std::optional<VmSignature> vmSign(const std::string &machineId, std::uint64_t ui
     try {
         if (machineId.empty() || command.empty() || payload.empty()) return std::nullopt;
         std::lock_guard<std::mutex> lock(g_mutex);
+        // Temporary diagnostic: the debug log shows the last command that was
+        // being signed if the signer ever stalls.
+        if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+            std::fprintf(stderr, "[vmsign] enter cmd=%s uin=%llu seq=%u\n",
+                         command.c_str(), static_cast<unsigned long long>(uin),
+                         sequence);
+            std::fflush(stderr);
+        }
         Image *image = imageFor(machineId, uin);
         std::string seq = std::to_string(sequence);
         std::string body(reinterpret_cast<const char *>(payload.data()), payload.size());
@@ -304,6 +313,11 @@ std::optional<VmSignature> vmSign(const std::string &machineId, std::uint64_t ui
             ImageCallGuard guard;
             reinterpret_cast<void (*)(std::string *, void *, std::string *, std::string *)>(
                 image->base + kSignEntry)(&out, context, &seq, &body);
+        }
+        if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+            std::fprintf(stderr, "[vmsign] done cmd=%s len=%zu\n",
+                         command.c_str(), out.size());
+            std::fflush(stderr);
         }
         if (out.size() != 48) return std::nullopt;
         VmSignature signature;

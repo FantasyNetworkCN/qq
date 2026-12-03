@@ -4518,7 +4518,25 @@ void checkFileChunkResponse(const Bytes &response)
         throw std::runtime_error("文件上传回执长度无效");
     }
     const auto header = reader.readBytes(headerLength);
-    requireFileResponseSuccess(header, 3, 0, "上传文件数据");
+    if (const auto status = readProtoUIntAt(header, std::array{3});
+        status && *status != 0) {
+        std::string message = "上传文件数据失败（" + std::to_string(*status) + "）";
+        const auto detail = readProtoStringAt(header, std::array{5});
+        if (!detail.empty()) message += "：" + detail.substr(0, 128);
+        if (const auto sub = readProtoUIntAt(header, std::array{6})) {
+            message += " 子码 " + std::to_string(*sub);
+        }
+        const auto extra = readProtoStringAt(header, std::array{7});
+        if (!extra.empty()) {
+            message += " 附加 ";
+            for (const auto byte : extra) {
+                char buffer[3];
+                std::snprintf(buffer, sizeof buffer, "%02x", byte);
+                message += buffer;
+            }
+        }
+        throw std::runtime_error(message);
+    }
     const auto segment = readProtoStringAt(header, std::array{2});
     if (segment.empty() && !readProtoUIntAt(header, std::array{3})) {
         throw std::runtime_error("文件上传回执缺少分块结果");
@@ -4605,12 +4623,26 @@ FileUploadData Session::prepareFileUpload(
             readProtoUIntAt(result, std::array{14}).value_or(80));
         file.peerUin = peerUin;
     } else {
-        for (const int candidate : {240, 230, 250, 8}) {
-            const auto hash = readProtoStringAt(result, std::array{candidate});
-            if (hash.size() == 20) {
-                file.serverSha1.assign(hash.begin(), hash.end());
-                break;
+        const auto serverHash = readProtoStringAt(result, std::array{220, 102, 2});
+        if (serverHash.size() == 20) {
+            file.serverSha1.assign(serverHash.begin(), serverHash.end());
+        }
+        const auto dotted = [](std::uint64_t value) {
+            return std::to_string(value & 0xff) + "."
+                + std::to_string((value >> 8) & 0xff) + "."
+                + std::to_string((value >> 16) & 0xff) + "."
+                + std::to_string((value >> 24) & 0xff);
+        };
+        for (const auto &address : readProtoMessages(result, 210)) {
+            auto ip = readProtoUIntAt(address, std::array{3}).value_or(0);
+            auto port = readProtoUIntAt(address, std::array{4}).value_or(0);
+            if ((ip == 0 || port == 0)) {
+                ip = readProtoUIntAt(address, std::array{1}).value_or(0);
+                port = readProtoUIntAt(address, std::array{2}).value_or(0);
             }
+            if (ip == 0 || port == 0) continue;
+            file.downloadHosts.push_back(dotted(ip));
+            file.downloadPorts.push_back(static_cast<std::uint16_t>(port));
         }
     }
 
@@ -4623,6 +4655,14 @@ FileUploadData Session::prepareFileUpload(
         for (const auto &candidate : endpoints) {
             file.hosts.push_back(candidate.host);
             file.ports.push_back(candidate.port);
+        }
+        if (file.group && !file.applyIp.empty()) {
+            // The FTN upload session lives on the node returned by the apply
+            // response; chunks posted anywhere else are accepted but never mark
+            // the file entry complete.
+            file.hosts.insert(file.hosts.begin(), file.applyIp);
+            file.ports.insert(file.ports.begin(),
+                              file.applyPort ? file.applyPort : 80);
         }
         if (file.uploadKey.empty()) {
             throw std::runtime_error("文件上传未返回上传凭证");
@@ -4658,7 +4698,7 @@ FileUploadData Session::prepareFileUpload(
             writeProtoString(endpoint, 2, file.applyIp);
             BinaryWriter address;
             writeProtoMessage(address, 1, endpoint.take());
-            writeProtoUInt(address, 3, file.applyPort ? file.applyPort : 80);
+            writeProtoUInt(address, 2, file.applyPort ? file.applyPort : 80);
             BinaryWriter addressOuter;
             writeProtoMessage(addressOuter, 200, address.take());
             BinaryWriter data;
@@ -4679,11 +4719,11 @@ FileUploadData Session::prepareFileUpload(
             // official client, 2026-12-03).
             BinaryWriter client;
             writeProtoUInt(client, 100, state_.uin);
-            writeProtoUInt(client, 1640, 0);
+            writeProtoUInt(client, 200, 0);
             writeProtoUInt(client, 400, 0);
             BinaryWriter entry;
             writeProtoUInt(entry, 100, file.size);
-            writeProtoMessage(entry, 1640, file.md5);
+            writeProtoMessage(entry, 200, file.md5);
             writeProtoMessage(entry, 300, file.sha1);
             writeProtoMessage(entry, 400, file.md5);
             writeProtoMessage(entry, 500,
@@ -4692,22 +4732,27 @@ FileUploadData Session::prepareFileUpload(
             writeProtoMessage(entry, 700, file.uploadKey);
             BinaryWriter scheme;
             writeProtoUInt(scheme, 100, 3);
-            writeProtoString(scheme, 1640, "100");
+            writeProtoString(scheme, 200, "100");
             writeProtoUInt(scheme, 300, 3);
             writeProtoString(scheme, 400, "1.1.1");
             writeProtoUInt(scheme, 600, 4);
             BinaryWriter fileInfo;
             writeProtoString(fileInfo, 100, file.name);
+            const auto &addressHosts =
+                file.downloadHosts.empty() ? file.hosts : file.downloadHosts;
+            const auto &addressPorts =
+                file.downloadHosts.empty() ? file.ports : file.downloadPorts;
             BinaryWriter addresses;
-            for (std::size_t i = 0; i < file.hosts.size(); ++i) {
+            for (std::size_t i = 0; i < addressHosts.size(); ++i) {
                 BinaryWriter endpoint;
                 writeProtoUInt(endpoint, 1, 1);
-                writeProtoString(endpoint, 2, file.hosts[i]);
+                writeProtoString(endpoint, 2, addressHosts[i]);
                 BinaryWriter address;
                 writeProtoMessage(address, 1, endpoint.take());
                 writeProtoUInt(address, 2,
-                               i < file.ports.size() && file.ports[i] ? file.ports[i] : 80);
-                writeProtoMessage(addresses, 1640, address.take());
+                               i < addressPorts.size() && addressPorts[i]
+                                   ? addressPorts[i] : 80);
+                writeProtoMessage(addresses, 200, address.take());
             }
             BinaryWriter data;
             writeProtoMessage(data, 100, client.take());
@@ -4719,7 +4764,7 @@ FileUploadData Session::prepareFileUpload(
             writeProtoUInt(extension, 1, 100);
             writeProtoUInt(extension, 2, 1);
             writeProtoMessage(extension, 100, data.take());
-            writeProtoUInt(extension, 1640, 1);
+            writeProtoUInt(extension, 200, 1);
             file.extension = extension.take();
         }
     }
@@ -4762,18 +4807,7 @@ void uploadFileData(
         BinaryWriter base;
         writeProtoUInt(base, 1, 1);
         writeProtoString(base, 2, std::to_string(file.selfUin));
-        if (file.group) {
-            writeProtoString(base, 3, "PicUp.DataUp");
-        } else {
-            BinaryWriter tag;
-            tag.writeBytes(ascii("PicUp.DataUp"));
-            writeProtoUInt(tag, 4, 1);
-            writeProtoUInt(tag, 5, 0);
-            writeProtoUInt(tag, 6, file.appId);
-            writeProtoUInt(tag, 7, 16);
-            writeProtoUInt(tag, 8, 95);
-            writeProtoMessage(base, 3, tag.take());
-        }
+        writeProtoString(base, 3, "PicUp.DataUp");
         writeProtoUInt(base, 4, ++sequence);
         writeProtoUInt(base, 5, 0);
         writeProtoUInt(base, 6, file.appId);
@@ -4866,6 +4900,10 @@ IncomingMessage Session::finishFileUpload(
         writeProtoMessage(feed, 3, entry.data());
         writeProtoMessage(request, 5, feed.data());
         for (int attempt = 1; ; ++attempt) {
+            if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+                std::fprintf(stderr, "[file] group feed attempt %d\n", attempt);
+                std::fflush(stderr);
+            }
             const auto response = requestService(
                 "OidbSvcTrpcTcp.0x6d9_4",
                 buildOidbEnvelope(0x6d9, 4, request.data()));
@@ -4890,6 +4928,10 @@ IncomingMessage Session::finishFileUpload(
         writeProtoMessage(request, 10, completed.data());
         writeProtoUInt(request, 101, 3);
         writeProtoUInt(request, 102, 1);
+        if (std::getenv("QQ_PROTOCOL_DEBUG")) {
+            std::fprintf(stderr, "[file] c2c complete request\n");
+            std::fflush(stderr);
+        }
         const auto response = requestService(
             "OidbSvcTrpcTcp.0xe37_800",
             buildOidbEnvelope(0xe37, 800, request.data()));

@@ -185,6 +185,8 @@ struct FileUploadData
     std::vector<std::uint16_t> ports;
     std::string applyIp;
     std::uint16_t applyPort = 80;
+    std::vector<std::string> downloadHosts;
+    std::vector<std::uint16_t> downloadPorts;
     std::uint64_t peerUin = 0;
     std::vector<std::uint8_t> uploadKey;
     std::vector<std::uint8_t> ticket;
