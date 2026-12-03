@@ -145,6 +145,35 @@
 | Linux deb + Windows exe + macOS x86_64 pkg（兼容层） | 76–115，中位 ~95 |
 | 追加：macOS arm64（原生算法移植） | +25–40 |
 
+## 范围变更：只做 Linux + Windows（2026-12-03）
+
+macOS 取消，不再评估 pkg/公证。目标改为：
+
+- Linux：`deb`
+- Windows x64：NSIS `exe`
+- UI：Qt6，参考 NekoMusic 的构建与打包结构，外观交互保持现状
+- 签名：沿用 Linux 内嵌镜像，不重新逆向；Windows 走 SysV ABI + 符号 shim
+
+### 已落地（本仓库）
+
+- `qq-qt`：Qt6 登录壳，`-DQQ_BUILD_QT=ON` 构建，已在 Linux 实机跑通（二维码窗口）
+- `qq_core`：protocol / login / security 抽成静态库，Qt 与 X11 两套 UI 共用
+- CMake 拆分：`QQ_BUILD_X11` / `QQ_BUILD_QT` 互斥可选；关掉 X11 后不再依赖 X11/Pango/DBus/mpv
+- Windows 脚手架：`cmake/toolchains/mingw-w64.cmake`、`CMakePresets.json`（windows-mingw-release）、
+  `packaging/windows/qq.nsi`、`build_windows.sh`（PE 依赖递归补齐 + makensis）
+
+### 剩余工作（Windows 专项）
+
+1. Windows 依赖链：vcpkg（x64-mingw-static）装 OpenSSL/zlib/libpng/libjpeg-turbo/ICU/json-c/FFmpeg/libqrencode，
+   Qt6 MinGW 套件（aqtinstall），先让 `qq-qt.exe` 交叉编译通过
+2. Qt UI 全量：会话列表、消息流、输入框/IME、图片/GIF/视频/文件、通知、托盘、拖放
+3. 签名兼容层：`__attribute__((sysv_abi))` 包 894 个外部符号里签名路径用到的子集，
+   补 TLS/`dladdr`/线程，黄金向量回归
+4. Windows 平台能力：Toast 通知、原生文件对话框、libmpv `wid` 内嵌、剪贴板/拖放
+5. 安装器与 CI：PE 依赖补齐、NSIS、GitHub Actions windows runner 构建与冒烟测试
+
+修订工作量（Linux + Windows，不含 macOS）：**约 60–80 人日**。
+
 ## 需要确认的决策
 
 1. UI 技术栈：Qt6（推荐）/ 保留自绘 + 跨平台 canvas / 其他

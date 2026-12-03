@@ -186,7 +186,12 @@ void applyRelocations(std::uint64_t base, const std::vector<unsigned char> &rel)
         case 0: *slot = base + r.add; break;
         case 1:
             if (r.defined) *slot = base + r.value + r.add;
-            else *slot = reinterpret_cast<std::uint64_t>(symbol) + r.add;
+            else {
+                if (!symbol && std::getenv("QQ_VMSIGN_DEBUG")) {
+                    std::fprintf(stderr, "[vmsign] unresolved %s\n", r.name.c_str());
+                }
+                *slot = reinterpret_cast<std::uint64_t>(symbol) + r.add;
+            }
             break;
         case 2: *slot = tlsModId; break;
         case 3: {

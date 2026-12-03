@@ -1,0 +1,42 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": { "major": 3, "minor": 20, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "linux-x11-debug",
+      "displayName": "Linux X11 (Debug)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-x11-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "QQ_BUILD_X11": "ON",
+        "QQ_BUILD_QT": "OFF"
+      }
+    },
+    {
+      "name": "linux-qt-debug",
+      "displayName": "Linux Qt6 (Debug)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/linux-qt-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "QQ_BUILD_X11": "OFF",
+        "QQ_BUILD_QT": "ON"
+      }
+    },
+    {
+      "name": "windows-mingw-release",
+      "displayName": "Windows x64 (MinGW, Qt6)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/windows-mingw-release",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/mingw-w64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "QQ_BUILD_X11": "OFF",
+        "QQ_BUILD_QT": "ON",
+        "BUILD_TESTING": "OFF",
+        "CMAKE_PREFIX_PATH": "$env{QT_WIN_ROOT}"
+      }
+    }
+  ]
+}
