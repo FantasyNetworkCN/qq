@@ -109,6 +109,42 @@
 4. D/E 按平台补齐，最后 F 全量回归。
 5. macOS 放到 Windows 之后，避免公证流程拖慢主线。
 
+## 已确认决策（2026-12-03）
+
+- 签名：沿用 Linux 现有内嵌镜像方案，不逐平台重新逆向
+- Windows：`exe`（NSIS 安装器），x64
+- macOS：`pkg`，不做代码签名/公证
+- UI：参考上级 `NekoMusic` 的结构（Qt6 Widgets + CMake Presets + 三平台构建脚本 + packaging/），
+  保持现有 UI 外观与交互不变
+
+### 该决策带来的硬约束
+
+内嵌镜像是 **Linux x86-64 机器码**，依赖 SysV ABI 与 glibc/libstdc++ 符号，
+不能直接在 Windows/macOS 上执行。要做到“不重新逆向”，只有一条路：**兼容层**。
+
+- Windows x64：进程同为 x86-64，用 `__attribute__((sysv_abi))` 包一层符号 shim
+  （MinGW 支持），补 TLS/`dladdr`/线程；894 个外部符号里签名路径实际用到的子集需要逐个补
+- macOS：只能用 **x86_64**（Intel 或 Rosetta），arm64 无法执行这份镜像；
+  还要补 libstdc++ ABI（`std::string` 布局等）的 shim
+- 两端都需要真机或 CI 才能验证，Linux 上只能交叉编译
+
+因此签名段的工作量从“重新逆向”变成“兼容层”，风险相当：
+
+| 方案 | 人日 | 说明 |
+|---|---|---|
+| Windows 兼容层 | 10–18 | sysv_abi shim + TLS + 逐符号补齐 + 回归 |
+| macOS x86_64 兼容层 | 10–18 | 再加 libstdc++ ABI 兼容 |
+| 原生算法移植（可选） | 25–40 | 一次到位、支持 arm64，但需完整翻译 VM 签名树 |
+
+若必须支持 Apple Silicon 原生（arm64），当前镜像方案走不通，只能选原生移植。
+
+### 修订后的合计
+
+| 范围 | 人日 |
+|---|---|
+| Linux deb + Windows exe + macOS x86_64 pkg（兼容层） | 76–115，中位 ~95 |
+| 追加：macOS arm64（原生算法移植） | +25–40 |
+
 ## 需要确认的决策
 
 1. UI 技术栈：Qt6（推荐）/ 保留自绘 + 跨平台 canvas / 其他
