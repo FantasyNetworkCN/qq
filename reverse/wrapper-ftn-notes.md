@@ -281,7 +281,7 @@ extend（370 B）：
 
 私聊文件同样走 `POST /cgi-bin/httpconn?htcmd=0x6FF0087`，但 head 布局与群文件不同：
 
-- `base.field3` 是 102 B 的自定义 blob：原始 `"PicUp.DataUp"` + `4:1,5:0,6:appid,7:16,8:95`
+- `base.field3` 是 26 B 的自定义 blob：原始 `"PicUp.DataUp"` + `4:1,5:0,6:appid,7:16,8:95`
   （群文件是普通字符串 + `8:102`）
 - `extend.100` 里文件项字段号是 **1640** 而不是 200：
   - `1640.100` = size
@@ -291,7 +291,27 @@ extend（370 B）：
   - `1640.500` = 另一个 20 B hash
   - `1640.600` = c2c fileId（`md5_uuid` 形式）
   - `1640.700` = 523 B uploadKey
-- `extend.100.500` = 多个 `{1:{1:1,2:ip},3:port}` 地址（IPv6/IPv4）
-- 私聊按 32 KiB 分片（chunkLen=0x8000），群文件抓包是整文件一片
+- `extend.100.500` = 多个 `1640:{1:{1:1,2:ip},2:port}` 地址（端口在字段 2，不是 3）
+- 抓包文件恰好 32768 B，所以单分片无法确定上限；实现按 32 KiB 分片（更小的分片对所有大小都合法）
 
 抓包样本：`/tmp/pm_frame.bin`（33934 B，head 1156 B，chunk 32768 B）。
+
+## 私聊 DataUp 已实现（2026-12-03）
+
+`prepareFileUpload` 私聊分支按抓包重写：
+
+- extend.100.1640 文件项：`100` size、`1640` md5、`300` sha1、`400` md5、
+  `500` 服务端 20 B 哈希（响应里找 20 B 值，找不到回退文件 sha1）、`600` fileId（`md5_uuid`）、
+  `700` 原样回显申请响应 field 220（`{100:2,102:{...}}`）
+- extend.100.300：`{100:3, 1640:"100", 300:3, 400:"1.1.1", 600:4}`
+- extend.100.500：把 `fetchHighwayEndpoints` 的节点写成
+  `1640:{1:{1:1,2:ip}, 2:port}`
+- extend.1640 = 1
+
+`uploadFileData` 私聊分支：
+
+- `base.field3` 改为 `"PicUp.DataUp"` + `4:1,5:0,6:appId,7:16,8:95` 的 26 B 内联 blob
+- `base.field8 = 95`，分片 32 KiB
+
+待验证：需要真实发送一次私聊文件看服务端回执（`file-chunk-response` 的 field3，
+200013 就是这个字段）。

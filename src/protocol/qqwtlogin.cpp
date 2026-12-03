@@ -4604,6 +4604,14 @@ FileUploadData Session::prepareFileUpload(
         file.applyPort = static_cast<std::uint16_t>(
             readProtoUIntAt(result, std::array{14}).value_or(80));
         file.peerUin = peerUin;
+    } else {
+        for (const int candidate : {240, 230, 250, 8}) {
+            const auto hash = readProtoStringAt(result, std::array{candidate});
+            if (hash.size() == 20) {
+                file.serverSha1.assign(hash.begin(), hash.end());
+                break;
+            }
+        }
     }
 
     if (!file.exists) {
@@ -4666,33 +4674,52 @@ FileUploadData Session::prepareFileUpload(
             writeProtoUInt(extension, 200, 1);
             file.extension = extension.take();
         } else {
+            // Private-chat DataUp: the file entry uses the 1640 field set and the
+            // base tag carries the transfer parameters inline (captured from the
+            // official client, 2026-12-03).
             BinaryWriter client;
             writeProtoUInt(client, 100, state_.uin);
-            writeProtoUInt(client, 200, peerUin);
-            writeProtoUInt(client, 400, peerUin);
+            writeProtoUInt(client, 1640, 0);
+            writeProtoUInt(client, 400, 0);
             BinaryWriter entry;
             writeProtoUInt(entry, 100, file.size);
-            writeProtoMessage(entry, 200, file.md5);
+            writeProtoMessage(entry, 1640, file.md5);
             writeProtoMessage(entry, 300, file.sha1);
-            writeProtoString(entry, 400, file.fileId);
-            writeProtoMessage(entry, 500, file.uploadKey);
-            writeProtoString(entry, 600, file.name);
-            writeProtoMessage(entry, 700, file.md5First10MiB);
-            BinaryWriter network;
-            writeProtoUInt(network, 100, 3);
-            writeProtoString(network, 200, "100");
-            writeProtoUInt(network, 300, 3);
-            writeProtoString(network, 400, std::to_string(state_.uin));
-            writeProtoUInt(network, 600, 4);
+            writeProtoMessage(entry, 400, file.md5);
+            writeProtoMessage(entry, 500,
+                              file.serverSha1.empty() ? file.sha1 : file.serverSha1);
+            writeProtoString(entry, 600, file.fileId);
+            writeProtoMessage(entry, 700, file.uploadKey);
+            BinaryWriter scheme;
+            writeProtoUInt(scheme, 100, 3);
+            writeProtoString(scheme, 1640, "100");
+            writeProtoUInt(scheme, 300, 3);
+            writeProtoString(scheme, 400, "1.1.1");
+            writeProtoUInt(scheme, 600, 4);
+            BinaryWriter fileInfo;
+            writeProtoString(fileInfo, 100, file.name);
+            BinaryWriter addresses;
+            for (std::size_t i = 0; i < file.hosts.size(); ++i) {
+                BinaryWriter endpoint;
+                writeProtoUInt(endpoint, 1, 1);
+                writeProtoString(endpoint, 2, file.hosts[i]);
+                BinaryWriter address;
+                writeProtoMessage(address, 1, endpoint.take());
+                writeProtoUInt(address, 2,
+                               i < file.ports.size() && file.ports[i] ? file.ports[i] : 80);
+                writeProtoMessage(addresses, 1640, address.take());
+            }
             BinaryWriter data;
-            writeProtoMessage(data, 100, client.data());
-            writeProtoMessage(data, 200, entry.data());
-            writeProtoMessage(data, 300, network.data());
+            writeProtoMessage(data, 100, client.take());
+            writeProtoMessage(data, 200, entry.take());
+            writeProtoMessage(data, 300, scheme.take());
+            writeProtoMessage(data, 400, fileInfo.take());
+            if (!addresses.data().empty()) writeProtoMessage(data, 500, addresses.take());
             BinaryWriter extension;
             writeProtoUInt(extension, 1, 100);
             writeProtoUInt(extension, 2, 1);
-            writeProtoMessage(extension, 100, data.data());
-            writeProtoUInt(extension, 200, 1);
+            writeProtoMessage(extension, 100, data.take());
+            writeProtoUInt(extension, 1640, 1);
             file.extension = extension.take();
         }
     }
@@ -4720,7 +4747,7 @@ void uploadFileData(
     }
     std::ifstream input(file.path, std::ios::binary);
     if (!input) throw std::runtime_error("无法读取待发送文件");
-    constexpr std::size_t chunkSize = 1024 * 1024;
+    const std::size_t chunkSize = file.group ? 1024 * 1024 : 32 * 1024;
     std::uint64_t offset = 0;
     std::uint32_t sequence = 0;
     std::size_t endpointIndex = 0;
@@ -4735,12 +4762,23 @@ void uploadFileData(
         BinaryWriter base;
         writeProtoUInt(base, 1, 1);
         writeProtoString(base, 2, std::to_string(file.selfUin));
-        writeProtoString(base, 3, "PicUp.DataUp");
+        if (file.group) {
+            writeProtoString(base, 3, "PicUp.DataUp");
+        } else {
+            BinaryWriter tag;
+            tag.writeBytes(ascii("PicUp.DataUp"));
+            writeProtoUInt(tag, 4, 1);
+            writeProtoUInt(tag, 5, 0);
+            writeProtoUInt(tag, 6, file.appId);
+            writeProtoUInt(tag, 7, 16);
+            writeProtoUInt(tag, 8, 95);
+            writeProtoMessage(base, 3, tag.take());
+        }
         writeProtoUInt(base, 4, ++sequence);
         writeProtoUInt(base, 5, 0);
         writeProtoUInt(base, 6, file.appId);
         writeProtoUInt(base, 7, 16);
-        writeProtoUInt(base, 8, file.group ? 102 : 69);
+        writeProtoUInt(base, 8, file.group ? 102 : 95);
         BinaryWriter segment;
         writeProtoUInt(segment, 1, 0);
         writeProtoUInt(segment, 2, file.size);
