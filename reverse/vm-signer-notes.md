@@ -226,3 +226,39 @@ NATV a393f13a2ae03bd65d5787e58160d9e0e49778a5e4f05003f2ec027592363a1f94ea1a9d08f
 - CTest 9/9 通过
 - 运行时日志：`安全签名: 内置 VM 签名`
 - 运行时 `resources/` 只有 `qq-faces/`，无 wrapper.node、无官方 .so
+
+## 多身份（machineId + uin）与运行期崩溃
+
+现象：`configure` 同一个镜像第二次（换 `machineId` 或 `uin`，例如恢复的会话
+`uin=1178878128` 与登录页新设备 `uin=0`）后，VM 在 0x691fe90 附近的混淆状态机里
+解引用野指针（`si_addr=0xcffa5032`），1~2 秒内 SIGSEGV。
+
+定位过程：
+
+- 单身份连续签名（同一 machineId/uin）稳定：`configure` 只执行一次，`0x690e739`
+  多次调用都返回 48 B。
+- 只要第二次 `configure` 带来不同 machineId/uin 就必崩；与线程抑制无关。
+- 结论：镜像内部的"已配置"状态绑定在静态数据上，不能重新指向另一个账号。
+
+处理：**每个 (machineId, uin) 使用一份全新的镜像实例**。
+
+- `mapImage()`：gunzip 页集/重定位表 → mmap → 拷页 → 应用 360,391 条重定位
+  → 按段 mprotect → 登记基址。
+- `startImage()`：`DT_INIT`、265 个 `INIT_ARRAY`、`0x691d00b`。
+- `createImage()`：加载后立刻用该身份的 config 调 `0x691d691`，之后只签不发配置。
+- 镜像**不释放**：构造函数注册的 exit handler 指向镜像内地址，卸载会在退出时崩。
+  身份数量上限 6，实际使用通常只有 2（恢复会话 + 登录页）。
+
+## 后台线程抑制
+
+镜像不是真正的 dlopen 模块：它的 TLS 指向宿主 libstdc++，自己 `std::thread`
+启动的工作线程一跑就 SIGILL/SIGSEGV。签名全程同步，所以把镜像创建的线程全部
+替换为空函数：
+
+- `pthread_create` 包装里判断：调用栈任意帧落在任一镜像跨度内（`backtrace`，
+  因为 `std::thread` 的调用者是 libstdc++，只看返回值地址会漏掉），或当前线程
+  正处于镜像调用保护区内（`ImageCallGuard`）。
+- 只拦截"镜像发起的"线程，宿主自己的 ImageLoader/网络线程不受影响。
+
+验证：`aa`（同身份两次）、`ab`（两个身份交替）、`b`（仅新身份）三种序列均返回
+48 B；GUI 进程持续运行 5 分钟以上，会话同步、头像下载正常。
