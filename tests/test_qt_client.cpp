@@ -1,10 +1,11 @@
 #include "qt/client.h"
 #include <QApplication>
-#include <QScrollBar>
 #include <QDialog>
 #include <QFile>
-#include <QVideoWidget>
+#include <QScrollBar>
+#include <QSignalSpy>
 #include <QTest>
+#include <QVideoWidget>
 #include <iostream>
 #include <stdexcept>
 
@@ -115,6 +116,78 @@ struct ClientTest {
                       {}, {}, {}, {}, {}, 0, 0, 0, 0);
         check(c.current->messages.size() == 6 && !c.current->messages.back().pending,
               "duplicate echo");
+        // Synthetic content only: long, unbroken words used to lose the final line.
+        c.select(&c.chats.at({101, 166}));
+        auto push = [&](int seq, const std::string &text, qq::MediaKind kind) {
+            api.onMessage(101, 166, 12345678, now + seq, "", "", text, true, true, kind,
+                          kind == qq::MediaKind::Image ? "local" : "", "",
+                          kind != qq::MediaKind::NoMedia, false, seq, {}, std::nullopt, {}, 0, {},
+                          {}, {}, {}, {}, {}, 0, 0, 0, kind == qq::MediaKind::Voice ? 9 : 0);
+        };
+        push(11, "[语音]", qq::MediaKind::Voice);
+        const auto voiceId = c.current->messages.back().uiId;
+        push(12, "换行测试\n" + std::string(170, 'W') + "\n末行完整显示", qq::MediaKind::NoMedia);
+        push(13, "[图片]", qq::MediaKind::Image);
+        QPixmap portrait(180, 360);
+        portrait.fill(QColor("#4b9277"));
+        c.images.insert("m" + QString::number(c.current->messages.back().uiId),
+                        new QPixmap(portrait), 256);
+        c.redraw();
+        QTest::qWait(70);
+        auto model = c.messages->model();
+        check(model->index(0, 0).data(Rows::Voice).toInt() == 9, "voice duration lost");
+        auto photo = c.messageRows->hitBox(model->index(2, 0));
+        check(photo.height() == 2 * photo.width() && photo.height() > 144,
+              "portrait forced into landscape box");
+        check(c.messages->viewport()->geometry().bottom() <= c.messages->height() - 10,
+              "no composer gutter");
+        capture("portrait");
+        c.messages->scrollToTop();
+        QTest::qWait(40);
+        capture("voice");
+        auto voiceBox = c.messageRows->hitBox(model->index(0, 0));
+        check(c.voice.start(), "voice worker failed");
+        QTest::mouseClick(c.messages->viewport(), Qt::LeftButton, {}, voiceBox.center());
+        check(c.activeVoice == voiceId && c.recoveringVoice, "voice single click ignored");
+        api.onVoiceUrl(voiceId, {}, "模拟不可用");
+        check(!c.activeVoice, "failed recovery left voice loading");
+        const auto wide = c.messages->sizeHintForRow(1);
+        c.resize(780, 540);
+        QTest::qWait(80);
+        check(c.messages->sizeHintForRow(1) > wide, "narrow transcript did not reflow");
+        c.messages->scrollToBottom();
+        QTest::qWait(50);
+        capture("narrow");
+        // Two frames, red and blue, 90 ms each. Test the delegate and preview separately.
+        const auto gif = QByteArray::fromBase64(
+            "R0lGODlhIAAgAPAAAP8AAAAAACH/"
+            "C05FVFNDQVBFMi4wAwEAAAAh+QQACQAAACwAAAAAIAAgAAACHoSPqcvtD6OctNqLs968+w+"
+            "G4kiW5omm6sq27gubBQAh+QQACQAAACwAAAAAIAAgAIAAAP8AAAACHoSPqcvtD6OctNqLs968+w+"
+            "G4kiW5omm6sq27gubBQA7");
+        push(14, "[动画表情]", qq::MediaKind::Image);
+        const auto gifId = c.current->messages.back().uiId;
+        const auto gifKey = "m" + QString::number(gifId);
+        c.storeImage(gifId, gif);
+        c.schedule(true);
+        QTest::qWait(75);
+        auto movie = c.movies.object(gifKey);
+        check(movie && movie->state() == QMovie::Running, "visible GIF stopped");
+        QSignalSpy frames(movie, &QMovie::frameChanged);
+        check(frames.wait(650), "chat GIF did not advance");
+        check(c.picture(gifKey).toImage().pixelColor(0, 0) ==
+                  movie->currentImage().pixelColor(0, 0),
+              "wrong GIF frame");
+        c.messages->scrollToTop();
+        QTest::qWait(40);
+        check(movie->state() == QMovie::Paused, "offscreen GIF still playing");
+        c.messages->scrollToBottom();
+        QTest::qWait(40);
+        check(movie->state() == QMovie::Running, "GIF did not resume");
+        c.activate(c.current->messages.back());
+        auto preview = c.findChild<QDialog *>();
+        auto full = preview ? preview->findChild<QMovie *>() : nullptr;
+        check(full && QSignalSpy(full, &QMovie::frameChanged).wait(650), "preview did not animate");
+        preview->close();
         // Optional fixture for headless playback checks with a local video.
         if (qEnvironmentVariableIsSet("QQ_TEST_VIDEO")) {
             QFile clip(qEnvironmentVariable("QQ_TEST_VIDEO"));

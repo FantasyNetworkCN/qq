@@ -7,11 +7,12 @@
 #include "ui/desktop_notify.h"
 #include "ui/file_downloader.h"
 #include "ui/image_loader.h"
-#include <QMediaPlayer>
 #include "ui/voice_audio.h"
 #include <QCache>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMediaPlayer>
+#include <QMovie>
 #include <QPointer>
 #include <QPropertyAnimation>
 #include <QSocketNotifier>
@@ -36,6 +37,13 @@ class Client : public QWidget
     using History = qq::ui::ChatHistory;
     struct Message {
         Id uiId = 0, sender = 0, seq = 0, serverId = 0, random = 0, clientSeq = 0, size = 0;
+        bool animated = false;
+        QSize imageSize;
+        unsigned voiceSeconds = 0;
+        qq::VoiceMessageKey voiceKey() const
+        {
+            return {sender, time, seq, serverId, random, clientSeq};
+        }
         qint64 time = 0;
         std::string text, senderUid, url, download, fileId, uuid, hash, md5, forward;
         QString name, file, status;
@@ -81,6 +89,11 @@ class Client : public QWidget
     Chat *current = nullptr;
     QCache<QString, QPixmap> images{12 * 1024};
     QHash<quint64, std::string> media;
+    QSet<quint64> animatedIds;
+    QCache<QString, QMovie> movies{16 * 1024};
+    QHash<QString, int> mediaRows;
+    void storeImage(Id id, const QByteArray &data);
+    void syncMovies();
     QHash<quint64, QPointer<QPlainTextEdit>> forwards;
     qq::ui::ChatSearch find;
     int folder = 0;
@@ -96,6 +109,10 @@ class Client : public QWidget
     Editor *editor;
     QListWidget *list;
     Transcript *messages;
+    Rows *messageRows;
+    bool recoveringVoice = false;
+    void updatePlayback();
+    void recoverVoice(const Message &m);
     QSet<quint64> downloading;
     void showVideo(const QUrl &source, QByteArray data = {});
     void playVoice();
@@ -124,7 +141,7 @@ class Client : public QWidget
     void stage(const QMimeData *);
     void messageMenu(QPoint);
     void activate(const Message &);
-    void showImage(QPixmap);
+    void showImage(QPixmap, const QByteArray &data = {});
     void report(QString);
     bool locked() const;
     bool writable() const;

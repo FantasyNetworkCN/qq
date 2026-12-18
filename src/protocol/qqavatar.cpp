@@ -677,6 +677,12 @@ std::vector<std::uint8_t> fetchMediaPng(const std::string &url, bool preview)
                     return response;
                 }
             }
+            // Preserve the container: the Qt decoder needs all frames, not a PNG of frame 0.
+            if (response.size() >= 12 && std::memcmp(response.data(), "RIFF", 4) == 0
+                && std::memcmp(response.data() + 8, "WEBP", 4) == 0) {
+                writeMediaCache(cacheKey, response);
+                return response;
+            }
             if (response.size() >= 10
                 && ((std::memcmp(response.data(), "GIF87a", 6) == 0)
                     || (std::memcmp(response.data(), "GIF89a", 6) == 0))) {

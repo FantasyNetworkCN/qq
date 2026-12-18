@@ -65,15 +65,26 @@ class Rows final : public QStyledItemDelegate
         Joined,
         Last,
         Draft,
-        Caption
+        Sent,
+        ImageSize,
+        Animated,
+        Voice
     };
+    void setPlayback(quint64 id, bool loading, bool playing, qint64 position, qint64 duration);
+    QRect hitBox(const QModelIndex &index) const;
     using Picture = std::function<QPixmap(const QString &)>;
     Rows(QListWidget *view, bool messages, Picture picture);
     QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override;
     void paint(QPainter *, const QStyleOptionViewItem &, const QModelIndex &) const override;
 
   private:
-    int bubble(QPainter *, const QRect &, const QModelIndex &) const;
+    struct Playback {
+        quint64 id;
+        bool loading, playing;
+        qint64 position, duration;
+    } playback{};
+    void drawVoice(QPainter &, QRect, const QModelIndex &) const;
+    int bubble(QPainter *, const QRect &, const QModelIndex &, QRect *hit = nullptr) const;
     void avatar(QPainter &, QRect, const QModelIndex &) const;
     QListWidget *view;
     bool messages;
