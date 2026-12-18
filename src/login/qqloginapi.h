@@ -39,6 +39,9 @@ public:
         WaitingForScan,
         WaitingForConfirm,
         Succeeded,
+        Reconnecting,
+        Offline,
+        SignedOut,
         Cancelled,
         Failed,
     };
@@ -97,7 +100,8 @@ public:
     QqLoginApi();
     ~QqLoginApi();
 
-    bool start();
+    bool start(bool resume = true);
+    void retryConnection();
     void refresh();
     void cancel();
     void sendMessage(std::uint64_t uin, const std::string &uid,
@@ -170,13 +174,15 @@ public:
     FileSentCallback onFileSent;
 
 private:
-    void workerLoop();
+    void workerLoop(bool resume);
+    bool recoverConnection(int &attempt);
     void emitEvent(const std::string &event);
     void emitState(const std::string &message);
     void emitFatal(const std::string &message);
     void enterOnline(std::uint64_t uin);
     void syncContacts();
     void messageLoop();
+    void reportSignOut();
     void emitIncomingMessage(const qq::wtlogin::IncomingMessage &message, bool history);
     void saveSession();
     void setState(State state, const std::string &message);
@@ -189,6 +195,9 @@ private:
     std::string inputBuffer_;
     State state_ = State::Starting;
     std::thread worker_;
+    std::mutex eventMutex_;
+    std::atomic_bool disconnected_{false};
+    std::atomic_bool retryRequested_{false};
     std::atomic_bool stopRequested_{false};
     std::atomic_bool restartRequested_{false};
     std::atomic_bool cancelRequested_{false};

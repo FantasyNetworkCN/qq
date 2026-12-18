@@ -34,13 +34,14 @@ public:
 
     int preferredHeight(int width);
     void draw(ComposerBox bounds, Drawable surface, XftDraw *draw, GC gc,
-              XftColor text, XftColor muted);
+              XftColor text, XftColor muted, bool showCaret = true);
     bool buttonPress(const XButtonEvent &event);
     bool buttonRelease(const XButtonEvent &event);
     bool motion(const XMotionEvent &event);
     void pointerLeft();
     bool dragOutside() const;
     bool scrollDrag();
+    std::string committedText(XKeyEvent &event);
     KeyResult keyPress(XKeyEvent &event);
     bool selectionEvent(const XEvent &event);
     void copyTextToClipboard(const std::string &text, Time time);

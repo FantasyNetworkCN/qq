@@ -255,6 +255,8 @@ public:
                  std::uint16_t port = 8080, int timeoutMs = 15000);
     void close();
     bool isOpen() const;
+    bool kicked() const { return kicked_; }
+    int heartbeatSeconds();
 
     QrCodeInfo requestQrCode();
     PollResult poll();
@@ -350,6 +352,7 @@ private:
     AppInfo appInfo_;
     SessionState state_;
     TcpSocket socket_;
+    bool kicked_ = false;
     int sequence_ = 0;
     std::vector<std::pair<std::string, std::vector<std::uint8_t>>> pendingServices_;
     std::function<bool(const std::string &,

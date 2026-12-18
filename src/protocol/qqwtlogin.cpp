@@ -451,7 +451,7 @@ struct ServiceMessage
     std::uint32_t sequence = 0;
 };
 
-ServiceMessage readSsoPayload(const Bytes &sso)
+ServiceMessage readSsoPayload(const Bytes &sso, bool &kicked)
 {
     BinaryReader reader(sso);
     const std::uint32_t headLength = reader.readU32();
@@ -471,6 +471,13 @@ ServiceMessage readSsoPayload(const Bytes &sso)
     };
     const Bytes extra = readString(headReader);
     const Bytes command = readString(headReader);
+    // A push may arrive while any synchronous request is awaiting its response.
+    const std::string name(command.begin(), command.end());
+    if (name == "trpc.qq_new_tech.status_svc.StatusService.KickNT"
+        || name == "StatSvc.ReqMSFOffline" || name == "MessageSvc.PushForceOffline") {
+        kicked = true;
+        throw std::runtime_error("当前账号已被强制下线");
+    }
     (void)readString(headReader);
     const std::uint32_t dataFlag = headReader.readU32();
     (void)readString(headReader);
@@ -500,10 +507,10 @@ ServiceMessage readSsoPayload(const Bytes &sso)
             throw std::runtime_error("failed to decompress QQ response");
         }
     }
-    return {std::move(decoded), std::string(command.begin(), command.end()), sequence};
+    return {std::move(decoded), name, sequence};
 }
 
-ServiceMessage parseD2ServiceFrame(const Bytes &frame, const SessionState &state)
+ServiceMessage parseD2ServiceFrame(const Bytes &frame, const SessionState &state, bool &kicked)
 {
     debugDump("d2-service", frame);
     BinaryReader reader(frame);
@@ -544,7 +551,7 @@ ServiceMessage parseD2ServiceFrame(const Bytes &frame, const SessionState &state
     tryCandidate(authOffset, false);
     tryCandidate(authOffset, true);
     if (candidates.empty()) throw std::runtime_error("cannot parse D2 service response");
-    return readSsoPayload(candidates.front());
+    return readSsoPayload(candidates.front(), kicked);
 }
 
 Bytes buildWtPacket(const AppInfo &appInfo, const SessionState &state,
@@ -3305,6 +3312,8 @@ Session::Session(AppInfo appInfo)
 
 bool Session::connect(const std::string &host, std::uint16_t port, int timeoutMs)
 {
+    if (kicked_) return false;
+    pendingServices_.clear();
     const bool connected = socket_.connect(host, port, timeoutMs);
     if (connected) state_.connectionSequence = unixTime();
     return connected;
@@ -3317,7 +3326,7 @@ void Session::close()
 
 bool Session::isOpen() const
 {
-    return socket_.isOpen();
+    return !kicked_ && socket_.isOpen();
 }
 
 const SessionState &Session::state() const
@@ -3344,6 +3353,7 @@ Bytes Session::receiveServiceFrame()
     BinaryReader reader(header);
     const std::uint32_t length = reader.readU32();
     if (length < 4 || length > 64 * 1024 * 1024) {
+        close();
         throw std::runtime_error("invalid QQ response length");
     }
     Bytes result(length);
@@ -3509,9 +3519,20 @@ void Session::queuePush(const std::string &command, const Bytes &payload)
     }
 }
 
+int Session::heartbeatSeconds()
+{
+    BinaryWriter request;
+    writeProtoUInt(request, 1, 1);
+    writeProtoMessage(request, 2, {});
+    const auto response = requestService(
+        "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat", request.data());
+    const auto seconds = readProtoUIntAt(response, std::array{3}).value_or(0);
+    return seconds >= 10 && seconds <= 300 ? static_cast<int>(seconds) : 60;
+}
+
 bool Session::registerOnline(std::string &message)
 {
-    if (!socket_.isOpen() && !connect()) {
+    if (!isOpen()) {
         throw std::runtime_error("QQ transport is not connected");
     }
     sequence_ += 1;
@@ -3528,7 +3549,7 @@ bool Session::registerOnline(std::string &message)
     ServiceMessage response;
     bool matched = false;
     for (int attempt = 0; attempt < 32; ++attempt) {
-        response = parseD2ServiceFrame(receiveServiceFrame(), state_);
+        response = parseD2ServiceFrame(receiveServiceFrame(), state_, kicked_);
         if (response.command == target) {
             matched = true;
             break;
@@ -3548,12 +3569,12 @@ bool Session::registerOnline(std::string &message)
     debugDump("online-response", response.payload);
     const Bytes registerResponse = ascii(parseProtoString(response.payload, 7));
     message = parseProtoString(registerResponse, 2);
-    return message == "register success" || message.find("success") != std::string::npos;
+    return message.starts_with("register success") || message == "success";
 }
 
 std::vector<ChatContact> Session::fetchChatContacts()
 {
-    if (!socket_.isOpen() && !connect()) {
+    if (!isOpen()) {
         throw std::runtime_error("QQ transport is not connected");
     }
     std::vector<ChatContact> contacts;
@@ -3570,7 +3591,7 @@ std::vector<ChatContact> Session::fetchChatContacts()
         constexpr std::string_view target = "OidbSvcTrpcTcp.0xfd4_1";
         bool matched = false;
         for (int attempt = 0; attempt < 32; ++attempt) {
-            response = parseD2ServiceFrame(receiveServiceFrame(), state_);
+            response = parseD2ServiceFrame(receiveServiceFrame(), state_, kicked_);
             if (response.command == target) {
                 matched = true;
                 break;
@@ -3599,7 +3620,7 @@ std::vector<ChatContact> Session::fetchChatContacts()
 
 std::vector<ChatGroup> Session::fetchChatGroups()
 {
-    if (!socket_.isOpen() && !connect()) {
+    if (!isOpen()) {
         throw std::runtime_error("QQ transport is not connected");
     }
     sequence_ += 1;
@@ -3613,7 +3634,7 @@ std::vector<ChatGroup> Session::fetchChatGroups()
     ServiceMessage response;
     bool matched = false;
     for (int attempt = 0; attempt < 32; ++attempt) {
-        response = parseD2ServiceFrame(receiveServiceFrame(), state_);
+        response = parseD2ServiceFrame(receiveServiceFrame(), state_, kicked_);
         if (response.command == target) {
             matched = true;
             break;
@@ -3707,7 +3728,7 @@ std::vector<GroupMemberRole> Session::fetchGroupMemberRoles(
 Bytes Session::requestService(const std::string &command,
                               const Bytes &payload)
 {
-    if (!socket_.isOpen() && !connect()) {
+    if (!isOpen()) {
         throw std::runtime_error("QQ transport is not connected");
     }
     sequence_ += 1;
@@ -3718,7 +3739,7 @@ Bytes Session::requestService(const std::string &command,
     }
     for (int attempt = 0; attempt < 32; ++attempt) {
         ServiceMessage response =
-            parseD2ServiceFrame(receiveServiceFrame(), state_);
+            parseD2ServiceFrame(receiveServiceFrame(), state_, kicked_);
         if (response.sequence == static_cast<std::uint32_t>(sequence_)
             || response.command == command) {
             return response.payload;
@@ -5243,6 +5264,7 @@ std::vector<IncomingMessage> Session::fetchForwardedMessages(
 bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload,
                           int wakeFd)
 {
+    if (!isOpen()) throw std::runtime_error("QQ transport is not connected");
     if (!pendingServices_.empty()) {
         command = std::move(pendingServices_.front().first);
         payload = std::move(pendingServices_.front().second);
@@ -5254,11 +5276,15 @@ bool Session::pollService(int timeoutMs, std::string &command, Bytes &payload,
     do {
         ready = ::poll(descriptors, std::size(descriptors), timeoutMs);
     } while (ready < 0 && errno == EINTR);
-    if (ready <= 0 || !(descriptors[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+    if (ready < 0 || (descriptors[0].revents & POLLNVAL)) {
+        close();
+        throw std::runtime_error("QQ transport poll failed");
+    }
+    if (ready == 0 || !(descriptors[0].revents & (POLLIN | POLLHUP | POLLERR))) {
         return false;
     }
     ServiceMessage response =
-        parseD2ServiceFrame(receiveServiceFrame(), state_);
+        parseD2ServiceFrame(receiveServiceFrame(), state_, kicked_);
     command = std::move(response.command);
     payload = std::move(response.payload);
     return true;
@@ -5272,9 +5298,9 @@ void Session::setIncomingHandler(
 
 void Session::pumpIncoming(int timeoutMs)
 {
-    if (!socket_.isOpen() || !socket_.waitReadable(timeoutMs)) return;
+    if (!isOpen() || !socket_.waitReadable(timeoutMs)) return;
     ServiceMessage response =
-        parseD2ServiceFrame(receiveServiceFrame(), state_);
+        parseD2ServiceFrame(receiveServiceFrame(), state_, kicked_);
     if (incomingHandler_
         && incomingHandler_(response.command, response.payload)) {
         return;

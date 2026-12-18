@@ -334,7 +334,7 @@ QqLoginApi::~QqLoginApi()
     if (workerWakeFd_ >= 0) ::close(workerWakeFd_);
 }
 
-bool QqLoginApi::start()
+bool QqLoginApi::start(bool resume)
 {
     if (worker_.joinable()) return true;
     int events[2];
@@ -356,7 +356,7 @@ bool QqLoginApi::start()
     stopRequested_ = false;
     restartRequested_ = false;
     cancelRequested_ = false;
-    worker_ = std::thread(&QqLoginApi::workerLoop, this);
+    worker_ = std::thread(&QqLoginApi::workerLoop, this, resume);
     return true;
 }
 
@@ -583,8 +583,18 @@ void QqLoginApi::readEvents()
             }
         } else if (kind == "scanned") {
             setState(State::WaitingForConfirm, "已扫描，请在手机上确认登录");
+        } else if (kind == "reconnecting" && fields.size() >= 2) {
+            setState(State::Reconnecting, "正在重连 · 第 " + std::string(fields[1]) + " 次尝试");
+        } else if (kind == "restored") {
+            setState(State::Succeeded, "连接已恢复");
+        } else if (kind == "offline") {
+            setState(State::Offline, "无法连接，请检查网络后重试");
+        } else if (kind == "signed_out") {
+            setState(State::SignedOut, fields.size() > 1 && fields[1] == "kick"
+                ? "账号已被强制下线，可能已在其他设备登录"
+                : "无法恢复会话，请重新扫码登录");
         } else if (kind == "logged_in") {
-            setState(State::Succeeded, "QQ 客户端登录成功，登录票据已持久化");
+            setState(State::Succeeded, "已登录");
             if (onLogin) {
                 std::string payload =
                     fields.size() >= 2 ? std::string(fields[1]) : "{}";
@@ -884,11 +894,11 @@ void QqLoginApi::readEvents()
     }
 }
 
-void QqLoginApi::workerLoop()
+void QqLoginApi::workerLoop(bool resume)
 {
     bool requestNewCode = true;
     bool scanReported = false;
-    bool attemptedResume = false;
+    bool attemptedResume = !resume;
     auto sleepShort = [] {
         std::this_thread::sleep_for(std::chrono::milliseconds(120));
     };
@@ -925,9 +935,14 @@ void QqLoginApi::workerLoop()
                     requestNewCode = false;
                     continue;
                 } catch (const std::exception &) {
+                    if (session_ && session_->kicked()) {
+                        reportSignOut();
+                        requestNewCode = false;
+                        continue;
+                    }
                     if (session_) session_->close();
                     session_.reset();
-                    emitState("已保存会话已失效，请重新扫码");
+                    emitState("未能恢复会话，正在准备扫码登录…");
                 }
             }
         }
@@ -972,7 +987,9 @@ void QqLoginApi::workerLoop()
                 std::this_thread::sleep_for(std::chrono::milliseconds(1200));
             }
         } catch (const std::exception &error) {
-            if (!stopRequested_ && !restartRequested_) {
+            if (session_ && session_->kicked()) {
+                reportSignOut();
+            } else if (!stopRequested_ && !restartRequested_) {
                 emitFatal(error.what());
             }
             if (session_) session_->close();
@@ -995,7 +1012,84 @@ void QqLoginApi::enterOnline(std::uint64_t uin)
     emitEvent("logged_in\tuin=" + std::to_string(uin)
               + "\tdevice=" + cleanField(session_->state().deviceName));
     syncContacts();
-    messageLoop();
+    int attempt = 0;
+    for (;;) {
+        const auto started = std::chrono::steady_clock::now();
+        messageLoop();
+        if (stopRequested_ || restartRequested_ || cancelRequested_ || session_->kicked()) return;
+        // A server that accepts registration and immediately drops the socket
+        // must not cause an unbounded reconnect loop.
+        if (std::chrono::steady_clock::now() - started >= std::chrono::minutes(1)) attempt = 0;
+        if (!recoverConnection(attempt)) return;
+        emitEvent("restored");
+        syncContacts();
+    }
+}
+
+void QqLoginApi::reportSignOut()
+{
+    session_->close();
+    emitEvent(session_->kicked() ? "signed_out\tkick" : "signed_out\texpired");
+    // Do not resume a revoked ticket on the next launch. A different login
+    // may already have replaced the cached session.
+    if (!session_->kicked()) return;
+    const auto saved = readSessionFile();
+    if (saved && saved->uin == session_->state().uin && saved->d2 == session_->state().d2) {
+        ::unlink(cachePath().c_str());
+    }
+}
+
+void QqLoginApi::retryConnection()
+{
+    if (state_ != State::Offline) return;
+    setState(State::Reconnecting, "正在重新连接…");
+    retryRequested_ = true;
+    wakeWorker();
+}
+
+bool QqLoginApi::recoverConnection(int &attempt)
+{
+    using namespace std::chrono;
+    constexpr int delays[] = {1, 2, 4, 8, 16};
+    const auto interrupted = [&] { return stopRequested_ || restartRequested_ || cancelRequested_; };
+    while (!interrupted()) {
+        session_->close();
+        if (session_->kicked()) {
+            reportSignOut();
+            return false;
+        }
+        const bool manual = attempt >= static_cast<int>(std::size(delays));
+        if (manual) emitEvent("offline");
+        else emitEvent("reconnecting\t" + std::to_string(attempt + 1));
+        const auto deadline = steady_clock::now() + seconds(manual ? 0 : delays[attempt]);
+        while (!interrupted()) {
+            if (manual && retryRequested_.exchange(false)) {
+                attempt = 0;
+                emitEvent("reconnecting\t1");
+                break;
+            }
+            const auto left = ceil<milliseconds>(deadline - steady_clock::now()).count();
+            if (!manual && left <= 0) break;
+            pollfd wake{workerWakeFd_, POLLIN, 0};
+            if (::poll(&wake, 1, manual ? -1 : static_cast<int>(left)) > 0) {
+                eventfd_t count{};
+                ::eventfd_read(workerWakeFd_, &count);
+            }
+        }
+        if (interrupted()) return false;
+        ++attempt;
+        try {
+            if (!session_->connect()) continue;
+            std::string message;
+            if (session_->registerOnline(message)) return !interrupted();
+            if (message.empty()) continue;
+            reportSignOut();
+            return false;
+        } catch (const std::exception &) {
+            // Recheck the terminal push flag before attempting another connection.
+        }
+    }
+    return false;
 }
 
 void QqLoginApi::syncContacts()
@@ -1044,7 +1138,19 @@ void QqLoginApi::messageLoop()
         std::string_view stage = "校验文件";
     };
     std::optional<PendingFile> pendingFile;
-    while (!stopRequested_ && !restartRequested_ && !cancelRequested_) {
+    disconnected_ = false;
+    auto nextHeartbeat = Clock::now() + std::chrono::seconds(30);
+    while (session_->isOpen() && !stopRequested_ && !restartRequested_ && !cancelRequested_) {
+        if (Clock::now() >= nextHeartbeat) {
+            try {
+                const auto interval = session_->heartbeatSeconds();
+                nextHeartbeat = Clock::now() + std::chrono::seconds(interval);
+            } catch (const std::exception &) {
+                if (!session_->isOpen()) break;
+                // A service error or malformed response is not a TCP failure.
+                nextHeartbeat = Clock::now() + std::chrono::seconds(60);
+            }
+        }
         eventfd_t wakeCount{};
         while (::eventfd_read(workerWakeFd_, &wakeCount) < 0 && errno == EINTR) {}
         if (pendingFile
@@ -1093,7 +1199,7 @@ void QqLoginApi::messageLoop()
                                 },
                                 [this] {
                                     return stopRequested_ || restartRequested_
-                                        || cancelRequested_;
+                                        || cancelRequested_ || disconnected_;
                                 });
                             wakeWorker();
                             return file;
@@ -1207,7 +1313,7 @@ void QqLoginApi::messageLoop()
                             } wake{this};
                             return qq::wtlogin::hashUploadFile(path, [this] {
                                 return stopRequested_ || restartRequested_
-                                    || cancelRequested_;
+                                    || cancelRequested_ || disconnected_;
                             });
                         });
                 } else if (outgoing.batchMessage) {
@@ -1661,11 +1767,25 @@ void QqLoginApi::messageLoop()
                     }
                 }
             }
-        } catch (const std::exception &error) {
-            emitEvent("service_error\t" + cleanField(error.what()));
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            if (!session_->isOpen()) return;
+        } catch (const std::exception &) {
+            if (!session_->isOpen()) break;
+            if (std::getenv("QQ_PROTOCOL_DEBUG")) std::fprintf(stderr, "ignored invalid push\n");
         }
+    }
+    if (stopRequested_ || restartRequested_ || cancelRequested_) return;
+    disconnected_ = true;
+    if (session_->kicked()) reportSignOut();
+    else if (pendingFile || pendingBatch) emitEvent("reconnecting\t1");
+    if (pendingFile) {
+        if (pendingFile->future.valid()) pendingFile->future.wait();
+        emitEvent("file_progress\t" + std::to_string(pendingFile->message.localId)
+                  + "\t0\t0\t0\t5\t" + encodeText("连接中断，请检查后重试"));
+    }
+    if (pendingBatch) {
+        const auto &message = pendingBatch->message;
+        emitEvent("image_send_error\t" + std::to_string(message.uin) + "\t"
+                  + std::to_string(message.type) + "\t" + std::to_string(message.localId)
+                  + "\t连接中断，请检查后重试");
     }
 }
 
@@ -1784,6 +1904,7 @@ void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message
 
 void QqLoginApi::emitEvent(const std::string &event)
 {
+    const std::lock_guard lock(eventMutex_);
     if (eventWriteFd_ >= 0) writeAll(eventWriteFd_, event + "\n", stopRequested_);
 }
 

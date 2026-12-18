@@ -258,7 +258,7 @@ void X11Composer::ensureCaretVisible()
 }
 
 void X11Composer::draw(ComposerBox bounds, Drawable surface, XftDraw *draw, GC gc,
-                       XftColor text, XftColor muted)
+                       XftColor text, XftColor muted, bool showCaret)
 {
     bounds_ = bounds;
     scrollBy(0);
@@ -321,7 +321,7 @@ void X11Composer::draw(ComposerBox bounds, Drawable surface, XftDraw *draw, GC g
     } else {
         pango_xft_render_layout(draw, &text, layout_, x * units, y * units);
     }
-    if (focused() && !menuOpen_) {
+    if (showCaret && focused() && !menuOpen_) {
         const auto caret = caretPosition();
         fill(display_, surface, gc, accentColor, x + caret.x / units, y + caret.y / units,
              2, std::max(1, caret.height / units));
@@ -590,6 +590,11 @@ void X11Composer::moveVertical(int direction, bool extend)
     int index = 0, trailing = 0;
     pango_layout_xy_to_index(layout_, desiredX_, y, &index, &trailing);
     editor_.moveTo(layoutIndex(index, trailing), extend);
+}
+
+std::string X11Composer::committedText(XKeyEvent &event)
+{
+    return lookup(inputFocused_ ? inputContext_ : nullptr, event).text;
 }
 
 X11Composer::KeyResult X11Composer::keyPress(XKeyEvent &event)

@@ -230,6 +230,7 @@ struct ChatItem
 
 struct App
 {
+    QqLoginApi::State connection = QqLoginApi::State::Starting;
     Display *display = nullptr;
     Window window{};
     Drawable canvas{};
@@ -437,6 +438,9 @@ struct App
     std::vector<ChatItem> chats;
     int selectedChat = -1;
     int chatScroll = 0;
+    bool searching = false;
+    std::string searchQuery;
+    std::vector<int> chatRows;
     bool contactsLoaded = false;
     std::string syncMessage = "正在同步会话…";
     qq::ui::X11Composer composer;
@@ -853,7 +857,7 @@ qq::ui::ComposerBox mentionPopupBox(App &app, int rows)
 
 void refreshMentionPicker(App &app)
 {
-    if (app.selectedChat < 0
+    if (app.searching || app.selectedChat < 0
         || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
         || app.chats[app.selectedChat].type != 82
         || !app.composer.focused()) {
@@ -2727,9 +2731,42 @@ void drawMessageContextMenu(App &app)
     }
 }
 
+qq::ui::ComposerBox connectionAction(const App &app)
+{
+    if (app.connection == QqLoginApi::State::Offline) return {244, 88, 88, 44};
+    return {app.windowWidth / 2 - 88, app.windowHeight / 2 + 42, 176, 44};
+}
+
+void drawSignOutDialog(App &app)
+{
+    const int x = app.windowWidth / 2, y = app.windowHeight / 2;
+    const int width = std::clamp(app.windowWidth - 32, 240, 432);
+    fillRoundedRect(app, x - width / 2, y - 110, width, 220, 28, kSurfaceContainerHigh);
+    strokeRoundedRect(app, x - width / 2, y - 110, width, 220, 28, kOutlineVariant);
+    auto line = [&](XftFont *font, XftColor &color, int baseline, const std::string &text) {
+        const auto label = ellipsizeText(app, font, text, width - 40);
+        drawText(app, font, color, x - textWidth(app, font, label) / 2, y + baseline, label);
+    };
+    line(app.titleFont, app.errorColor, -58, "已下线");
+    line(app.bodyFont, app.textColor, -20, app.status);
+    line(app.bodyFont, app.mutedColor, 8, "重新登录将清空本次未发送的草稿");
+    const auto button = connectionAction(app);
+    fillRoundedRect(app, button.x, button.y, button.width, button.height, 22, kPrimary);
+    line(app.bodyFont, app.onPrimaryColor, 69, "重新扫码登录");
+}
+
 void renderMain(App &app)
 {
     ensureMainBuffer(app);
+    if (app.connection == QqLoginApi::State::SignedOut) {
+        XSetForeground(app.display, app.gc, rgb(kSurface));
+        XFillRectangle(app.display, app.canvas, app.gc, 0, 0, app.windowWidth, app.windowHeight);
+        drawSignOutDialog(app);
+        XCopyArea(app.display, app.canvas, app.window, app.gc,
+                  0, 0, app.windowWidth, app.windowHeight, 0, 0);
+        XFlush(app.display);
+        return;
+    }
     app.photoCards.clear();
     app.fileCards.clear();
     app.forwardCards.clear();
@@ -2756,17 +2793,55 @@ void renderMain(App &app)
     auto *selfAvatar = avatarFor(app, app.selfUin, 166);
     drawAvatar(app, selfAvatar, 44, 38, 24, "Q");
     drawText(app, app.titleFont, app.textColor, 82, 34, "消息");
-    drawText(app, app.bodyFont, app.mutedColor, 82, 57,
-             ellipsizeText(app, app.bodyFont,
-                           app.contactsLoaded ? "最近会话" : app.syncMessage, 240));
+    const bool connected = app.connection == QqLoginApi::State::Succeeded;
+    const bool retry = app.connection == QqLoginApi::State::Offline;
+    const bool reconnecting = app.connection == QqLoginApi::State::Reconnecting;
+    const unsigned long dot = connected ? 0x6dd58c : reconnecting ? kPrimary : kError;
+    fillCircle(app, 61, 55, 8, kSurfaceContainerLow);
+    fillCircle(app, 61, 55, 5, dot);
+    drawText(app, app.bodyFont, connected ? app.successColor : reconnecting ? app.mutedColor : app.errorColor,
+             82, 57, std::string(connected ? "在线" : reconnecting ? "连接中" : "已离线")
+                 + "  ·  " + app.accountUin);
 
     fillRoundedRect(app, 20, 84, kSidebarWidth - 40, 52, 26,
-                    kSurfaceContainerHigh);
-    drawSearchIcon(app, 45, 110, kOnSurfaceVariant);
-    drawText(app, app.bodyFont, app.mutedColor, 68, 115, "搜索会话");
+                    connected ? kSurfaceContainerHigh : kSecondaryContainer);
+    if (connected) {
+        drawSearchIcon(app, 45, 110, kOnSurfaceVariant);
+        if (app.searching) {
+            strokeRoundedRect(app, 20, 84, kSidebarWidth - 40, 52, 26, kPrimary);
+            drawText(app, app.bodyFont, app.textColor, 68, 115,
+                     ellipsizeText(app, app.bodyFont, app.searchQuery + "│", 218));
+            drawText(app, app.bodyFont, app.mutedColor, 304, 115, "×");
+        } else {
+            drawText(app, app.bodyFont, app.mutedColor, 68, 115, "搜索会话");
+            drawText(app, app.bodyFont, app.mutedColor, 270, 115, "Ctrl+K");
+        }
+    } else {
+        drawText(app, app.bodyFont, app.textColor, 38, 115,
+                 ellipsizeText(app, app.bodyFont, app.status, retry ? 198 : 280));
+        if (retry) {
+            const auto button = connectionAction(app);
+            fillRoundedRect(app, button.x, button.y, button.width, button.height, 22, kPrimary);
+            const std::string label = "重试";
+            drawText(app, app.bodyFont, app.onPrimaryColor,
+                     button.x + (button.width - textWidth(app, app.bodyFont, label)) / 2, 115, label);
+        }
+    }
 
-    drawText(app, app.bodyFont, app.mutedColor, 22, 165, "最近会话");
-    const std::string chatCount = std::to_string(app.chats.size());
+    app.chatRows.clear();
+    const auto query = lowerAscii(app.searchQuery);
+    for (int i = 0; i < static_cast<int>(app.chats.size()); ++i) {
+        const auto &chat = app.chats[i];
+        if (query.empty() || lowerAscii(chat.name).find(query) != std::string::npos
+            || std::to_string(chat.uin).find(query) != std::string::npos) {
+            app.chatRows.push_back(i);
+        }
+    }
+    const int count = static_cast<int>(app.chatRows.size());
+    app.chatScroll = std::clamp(app.chatScroll, 0, std::max(0, count - visibleChatRows(app)));
+    drawText(app, app.bodyFont, app.mutedColor, 22, 165,
+             app.searching ? "搜索结果" : "最近会话");
+    const std::string chatCount = std::to_string(count);
     const int countWidth = textWidth(app, app.bodyFont, chatCount) + 20;
     const int countX = kSidebarWidth - 20 - countWidth;
     fillRoundedRect(app, countX, 149, countWidth, 22, 11,
@@ -2774,15 +2849,17 @@ void renderMain(App &app)
     drawText(app, app.bodyFont, app.mutedColor,
              countX + 10, 164, chatCount);
 
-    if (app.chats.empty()) {
-        const auto message = ellipsizeText(app, app.bodyFont, app.syncMessage,
+    if (app.chatRows.empty()) {
+        const auto message = ellipsizeText(app, app.bodyFont,
+                                          app.searching ? "未找到匹配的会话" : app.syncMessage,
                                           kSidebarWidth - 48);
         drawText(app, app.bodyFont, app.mutedColor, 24, 220, message);
     } else {
         const int rows = visibleChatRows(app);
-        const int end = std::min<int>(app.chats.size(), app.chatScroll + rows);
-        for (int index = app.chatScroll; index < end; ++index) {
-            const int row = index - app.chatScroll;
+        const int end = std::min(count, app.chatScroll + rows);
+        for (int position = app.chatScroll; position < end; ++position) {
+            const int index = app.chatRows[position];
+            const int row = position - app.chatScroll;
             const int y = kChatRowStart + row * kChatRowHeight;
             if (index == app.selectedChat) {
                 fillRoundedRect(app, 12, y + 2, kSidebarWidth - 24,
@@ -2831,7 +2908,7 @@ void renderMain(App &app)
                              - textWidth(app, app.bodyFont, unreadText)) / 2,
                          y + 64, unreadText);
             }
-            if (index != app.selectedChat && index + 1 < end) {
+            if (index != app.selectedChat && position + 1 < end) {
                 XSetForeground(app.display, app.gc, rgb(kOutlineVariant));
                 XDrawLine(app.display, app.canvas, app.gc,
                           88, y + kChatRowHeight - 1, kSidebarWidth - 22,
@@ -3668,7 +3745,7 @@ void renderMain(App &app)
     } else {
         const std::string empty = app.contactsLoaded
             ? "选择左侧会话开始聊天"
-            : "正在获取真实会话与头像…";
+            : "正在同步会话…";
         const int centerY = (kTopBarHeight + height) / 2 - 10;
         const int centerX = kSidebarWidth + (width - kSidebarWidth) / 2;
         fillCircle(app, centerX, centerY - 34, 38, kSurfaceContainer);
@@ -3850,7 +3927,7 @@ void renderMain(App &app)
     fillRoundedRect(app, box.x, box.y, box.width, box.height, 22,
                     app.composer.focused() ? kSurfaceContainerHigh
                                            : kSurfaceContainer);
-    if (app.composer.focused()) {
+    if (!app.searching && app.composer.focused()) {
         strokeRoundedRect(app, box.x, box.y, box.width, box.height,
                           22, kPrimary, 1);
     }
@@ -3858,7 +3935,7 @@ void renderMain(App &app)
     drawPaperclipIcon(app, attach.x + attach.width / 2,
                       box.y + box.height / 2, kOnSurfaceVariant);
     const auto send = sendButton(app);
-    const bool canSend = selected
+    const bool canSend = connected && selected
         && (app.composer.text().find_first_not_of(" \t\n") != std::string::npos
             || !app.attachments.empty() || hasReadyFiles(app));
     fillCircle(app, send.x + send.width / 2, send.y + send.height / 2,
@@ -3868,7 +3945,7 @@ void renderMain(App &app)
     const qq::ui::ComposerBox textBox{
         box.x + kAttachSide, box.y, box.width - kAttachSide, box.height};
     app.composer.draw(textBox, app.canvas, app.textDraw, app.gc,
-                      app.textColor, app.mutedColor);
+                      app.textColor, app.mutedColor, !app.searching);
     if (app.pendingReply.active) {
         const auto reply = replyBannerBox(app);
         fillRoundedRect(app, reply.x, reply.y, reply.width, reply.height,
@@ -4967,6 +5044,7 @@ void selectChat(App &app, int index)
 
 void sendComposer(App &app)
 {
+    if (app.connection != QqLoginApi::State::Succeeded) return;
     if (app.selectedChat < 0
         || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()) {
         return;
@@ -5332,7 +5410,7 @@ void showMainPage(App &app, const std::string &loginPayload)
     app.selectedChat = -1;
     app.chatScroll = 0;
     app.contactsLoaded = false;
-    app.syncMessage = "正在获取真实会话与头像…";
+    app.syncMessage = "正在同步会话…";
     if (app.qrImage) {
         app.qrImage->data = nullptr;
         XDestroyImage(app.qrImage);
@@ -5462,7 +5540,7 @@ bool initX11(App &app)
 }
 } // namespace
 
-int main()
+static int runClient(bool resume)
 {
     const char *home = std::getenv("HOME");
     std::string cache = std::string(home ? home : "/tmp") + "/.cache/qq-login-api";
@@ -5473,8 +5551,31 @@ int main()
     if (!initX11(app)) return 1;
     std::fprintf(stderr, "安全签名: %s\n",
                  qq::security::usingVmSigner() ? "内置 VM 签名" : "签名不可用");
-    app.api.onState = [&app](QqLoginApi::State, const std::string &message) {
+    app.api.onState = [&app](QqLoginApi::State state, const std::string &message) {
+        if (state != QqLoginApi::State::Succeeded && app.searching) {
+            app.searching = false;
+            app.searchQuery.clear();
+        }
+        app.connection = state;
         app.status = message;
+        if (state == QqLoginApi::State::SignedOut && app.page == Page::Login) {
+            app.page = Page::Main;
+            app.canvas = app.mainBuffer;
+            XftDrawChange(app.textDraw, app.canvas);
+        }
+        if (app.page == Page::Main) {
+            setWindowTitle(app, state == QqLoginApi::State::Succeeded ? "QQ" : "QQ · " + message);
+            if (state == QqLoginApi::State::SignedOut) {
+                closeAllForwardWindows(app);
+                closePhotoViewer(app);
+                stopVoicePlayback(app);
+                render(app);
+                app.notifier.notify("QQ 已下线", message, 0);
+                return;
+            } else if (state == QqLoginApi::State::Offline) {
+                app.notifier.notify("QQ 连接中断", message, 0);
+            }
+        }
         render(app);
     };
     app.api.onQrCode = [&app](std::vector<std::uint8_t> bytes, const std::string &) {
@@ -5521,7 +5622,7 @@ int main()
         app.syncMessage = message.empty()
             ? "已同步 " + std::to_string(count) + " 项资料"
             : message + "，" + std::to_string(count) + " 项资料";
-        if (!app.chats.empty()) {
+        if (!app.searching && app.selectedChat >= 0) {
             const int rows = visibleChatRows(app);
             if (app.selectedChat < app.chatScroll) {
                 app.chatScroll = app.selectedChat;
@@ -6167,7 +6268,7 @@ int main()
     app.assetLoader.start();
     app.fileDownloader.start();
     app.voiceAudio.start();
-    app.api.start();
+    app.api.start(resume);
     render(app);
 
     int x11Fd = ConnectionNumber(app.display);
@@ -6175,6 +6276,7 @@ int main()
     const int assetFd = app.assetLoader.eventFd();
     const int fileFd = app.fileDownloader.eventFd();
     const int voiceFd = app.voiceAudio.eventFd();
+    bool relogin = false;
     bool running = true;
     while (running) {
         const int videoFd = app.photoViewer && app.photoViewer->videoPlayer
@@ -6315,9 +6417,82 @@ int main()
         while (XPending(app.display)) {
             XEvent event;
             XNextEvent(app.display, &event);
+            if (app.connection == QqLoginApi::State::SignedOut
+                && event.type != Expose && event.type != ConfigureNotify
+                && event.type != ClientMessage) {
+                if (event.type == ButtonPress && event.xbutton.button == Button1
+                    && connectionAction(app).contains(event.xbutton.x, event.xbutton.y)) {
+                    relogin = true;
+                    running = false;
+                    break;
+                }
+                if (event.type == KeyPress && XLookupKeysym(&event.xkey, 0) == XK_Escape) {
+                    running = false;
+                    break;
+                }
+                if (event.type == KeyPress && XLookupKeysym(&event.xkey, 0) == XK_Return
+                    && (event.xkey.state & ControlMask)) {
+                    relogin = true;
+                    running = false;
+                    break;
+                }
+                continue;
+            }
+            if (app.connection == QqLoginApi::State::Offline && event.xany.window == app.window
+                && ((event.type == ButtonPress && event.xbutton.button == Button1
+                     && connectionAction(app).contains(event.xbutton.x, event.xbutton.y))
+                    || (event.type == KeyPress && XLookupKeysym(&event.xkey, 0) == XK_F5))) {
+                app.api.retryConnection();
+                continue;
+            }
             if (handlePhotoWindowEvent(app, event)) continue;
             if (handleForwardWindowEvent(app, event)) continue;
             if (handleFileDropEvent(app, event)) continue;
+            if (app.page == Page::Main && event.xany.window == app.window
+                && app.connection == QqLoginApi::State::Succeeded) {
+                const bool keyPress = event.type == KeyPress;
+                const auto key = keyPress ? XLookupKeysym(&event.xkey, 0) : NoSymbol;
+                const bool click = event.type == ButtonPress && event.xbutton.button == Button1;
+                const bool searchClick = click && qq::ui::ComposerBox{20, 84, 320, 52}
+                    .contains(event.xbutton.x, event.xbutton.y);
+                if ((keyPress && key == XK_k && (event.xkey.state & ControlMask)) || searchClick) {
+                    app.searching = !(searchClick && app.searching && event.xbutton.x >= 290);
+                    if (!app.searching) app.searchQuery.clear();
+                    app.chatScroll = 0;
+                    app.composer.setFocused(true);
+                    render(app);
+                    continue;
+                }
+                if (app.searching && keyPress) {
+                    if (XFilterEvent(&event, None)) continue;
+                    if (key == XK_Escape || key == XK_Return || key == XK_KP_Enter) {
+                        if (key != XK_Escape && !app.chatRows.empty()) {
+                            selectChat(app, app.chatRows[app.chatScroll]);
+                        }
+                        app.searching = false;
+                        app.searchQuery.clear();
+                        app.chatScroll = std::max(0, app.selectedChat);
+                    } else if (key == XK_BackSpace && !app.searchQuery.empty()) {
+                        auto pos = app.searchQuery.size() - 1;
+                        while (pos && (app.searchQuery[pos] & 0xc0) == 0x80) --pos;
+                        app.searchQuery.erase(pos);
+                        app.chatScroll = 0;
+                    } else if (!(event.xkey.state & (ControlMask | Mod1Mask))) {
+                        const auto text = app.composer.committedText(event.xkey);
+                        if (!text.empty() && static_cast<unsigned char>(text.front()) >= 32
+                            && app.searchQuery.size() + text.size() <= 128) app.searchQuery += text;
+                        app.chatScroll = 0;
+                    }
+                    render(app);
+                    continue;
+                }
+                if (app.searching && click && event.xbutton.x >= kSidebarWidth) {
+                    app.searching = false;
+                    app.searchQuery.clear();
+                    render(app);
+                    continue;
+                }
+            }
             if (event.type == KeyPress && event.xkey.window == app.window
                 && app.page == Page::Main
                 && (event.xkey.state & ControlMask) != 0) {
@@ -6436,6 +6611,7 @@ int main()
                     if (fileIndex >= 0
                         && fileIndex
                             < static_cast<int>(app.fileAttachments.size())
+                        && app.connection == QqLoginApi::State::Succeeded
                         && app.fileAttachments[fileIndex].stage >= 5) {
                         auto &file = app.fileAttachments[fileIndex];
                         const auto chat = findChat(app, file.chatUin, file.chatType);
@@ -6488,15 +6664,20 @@ int main()
                     } else if (mouse.button == Button5) {
                         const int rows = visibleChatRows(app);
                         const int maximum = std::max(
-                            0, static_cast<int>(app.chats.size()) - rows);
+                            0, static_cast<int>(app.chatRows.size()) - rows);
                         app.chatScroll = std::min(maximum, app.chatScroll + 1);
                     } else if (mouse.button == Button1) {
                         const int rows = visibleChatRows(app);
                         const int row = (mouse.y - kChatRowStart) / kChatRowHeight;
                         const int index = app.chatScroll + row;
                         if (mouse.y >= kChatRowStart && row < rows
-                            && static_cast<std::size_t>(index) < app.chats.size()) {
-                            selectChat(app, index);
+                            && static_cast<std::size_t>(index) < app.chatRows.size()) {
+                            selectChat(app, app.chatRows[index]);
+                            if (app.searching) {
+                                app.searching = false;
+                                app.searchQuery.clear();
+                                app.chatScroll = std::max(0, app.selectedChat - row);
+                            }
                         } else {
                             app.composer.setFocused(false);
                         }
@@ -6624,14 +6805,24 @@ int main()
         (void)side;
         XFreePixmap(app.display, mask);
     }
+    if (app.titleFont) XftFontClose(app.display, app.titleFont);
+    if (app.bodyFont) XftFontClose(app.display, app.bodyFont);
     if (app.emojiTitleFont) XftFontClose(app.display, app.emojiTitleFont);
     if (app.emojiBodyFont) XftFontClose(app.display, app.emojiBodyFont);
     app.notifier.shutdown();
     app.composer.shutdown();
     XftDrawDestroy(app.textDraw);
-    XFreePixmap(app.display, app.mainBuffer);
+    if (app.mainBuffer) XFreePixmap(app.display, app.mainBuffer);
     XFreeGC(app.display, app.gc);
     XDestroyWindow(app.display, app.window);
     XCloseDisplay(app.display);
-    return 0;
+    return relogin ? 2 : 0;
+}
+
+int main()
+{
+    // A fresh app owns all account-scoped queues, drafts and media workers.
+    int result = runClient(true);
+    while (result == 2) result = runClient(false);
+    return result;
 }

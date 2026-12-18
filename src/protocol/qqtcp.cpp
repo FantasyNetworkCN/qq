@@ -95,8 +95,9 @@ bool TcpSocket::writeAll(const std::vector<std::uint8_t> &data)
     while (offset < data.size()) {
         const ssize_t count =
             ::send(fd_, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
-        if (count < 0) {
-            if (errno == EINTR) continue;
+        if (count <= 0) {
+            if (count < 0 && errno == EINTR) continue;
+            close();
             return false;
         }
         offset += static_cast<std::size_t>(count);
@@ -112,6 +113,7 @@ bool TcpSocket::readExact(std::vector<std::uint8_t> &data, std::size_t size)
         const ssize_t count = ::recv(fd_, data.data() + offset, size - offset, 0);
         if (count <= 0) {
             if (count < 0 && errno == EINTR) continue;
+            close();
             return false;
         }
         offset += static_cast<std::size_t>(count);

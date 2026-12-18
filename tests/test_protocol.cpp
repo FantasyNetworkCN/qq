@@ -16,6 +16,9 @@
 #include <string_view>
 #include <vector>
 #include <zlib.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 namespace {
 using Bytes = std::vector<std::uint8_t>;
@@ -453,6 +456,80 @@ void testLoginRequest()
     poll.noPicSig.clear();
     requireThrows([&] { qq::wtlogin::buildLoginRequest(app, state, poll); },
                   "missing QR authorization ticket was accepted");
+}
+
+void testConnectionLifecycle()
+{
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof(address);
+    require(listener >= 0 && ::bind(listener, reinterpret_cast<sockaddr *>(&address), size) == 0
+                && ::getsockname(listener, reinterpret_cast<sockaddr *>(&address), &size) == 0
+                && ::listen(listener, 1) == 0, "local test listener failed");
+    const auto port = ntohs(address.sin_port);
+    const Bytes key(16, 42);
+    auto connectLocal = [&](qq::wtlogin::Session &session) {
+        session.state().uin = 123;
+        session.state().d2 = {1};
+        session.state().d2Key = key;
+        require(session.connect("127.0.0.1", port, 500), "local connect failed");
+        const int peer = ::accept(listener, nullptr, nullptr);
+        require(peer >= 0, "local accept failed");
+        return peer;
+    };
+    auto push = [&](int peer, const std::string &command, const Bytes &payload) {
+        qq::BinaryWriter body;
+        body.writeU32(32 + command.size());
+        body.writeU32(999);
+        body.writeU32(0);
+        body.writeU32(4);
+        body.writeU32(4 + command.size());
+        body.writeString(command);
+        body.writeU32(4);
+        body.writeU32(0);
+        body.writeU32(4);
+        body.writeU32(4 + payload.size());
+        body.writeBytes(payload);
+        qq::BinaryWriter frame;
+        frame.writeU32(0);
+        frame.writeU32(12);
+        frame.writeU8(1);
+        frame.writeU8(0);
+        frame.writeU32(4);
+        frame.writeBytes(qq::crypto::teaEncrypt(body.data(), key));
+        frame.patchU32(0, frame.data().size());
+        require(::send(peer, frame.data().data(), frame.data().size(), MSG_NOSIGNAL)
+                    == static_cast<ssize_t>(frame.data().size()), "local send failed");
+    };
+    qq::wtlogin::Session session;
+    int peer = connectLocal(session);
+    std::string command;
+    Bytes data;
+    auto poll = [&] { return session.pollService(500, command, data, -1); };
+    require(!session.pollService(0, command, data, -1) && session.isOpen(), "idle disconnect");
+    ::close(peer);
+    requireThrows(poll, "EOF ignored");
+    require(!session.isOpen() && !session.kicked(), "EOF must allow reconnect");
+    peer = connectLocal(session);
+    push(peer, "trpc.msg.olpush.OlPushService.MsgPush", {42});
+    push(peer, "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat", {24, 45});
+    require(session.heartbeatSeconds() == 45, "heartbeat interval ignored");
+    require(poll() && data == Bytes{42}, "heartbeat swallowed incoming message");
+    const std::string kick = "trpc.qq_new_tech.status_svc.StatusService.KickNT";
+    push(peer, kick, {});
+    requireThrows([&] { session.heartbeatSeconds(); }, "synchronous kick ignored");
+    require(session.kicked() && !session.isOpen() && !session.connect("127.0.0.1", port, 500),
+            "kicked connection was reused");
+    ::close(peer);
+    qq::wtlogin::Session idle;
+    peer = connectLocal(idle);
+    push(peer, kick, {});
+    requireThrows([&] { idle.pollService(500, command, data, -1); }, "idle kick ignored");
+    require(idle.kicked() && !idle.isOpen(), "idle kick not terminal");
+    ::close(peer);
+    ::close(listener);
 }
 
 void testServiceRequest()
@@ -1763,6 +1840,7 @@ int main(int argc, char **argv)
             std::cout << "native signing tests passed\n";
             return 0;
         }
+        testConnectionLifecycle();
         testHash();
         testTea();
         testKeyExchange();
