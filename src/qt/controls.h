@@ -23,6 +23,7 @@ class Action final : public QPushButton
         Next,
         Refresh,
         Smile,
+        Download,
         Gallery,
         More
     };
@@ -86,7 +87,8 @@ class Rows final : public QStyledItemDelegate
         Animated,
         Voice,
         Video,
-        Group
+        Group,
+        File
     };
     void setPlayback(quint64 id, bool loading, bool playing, qint64 position, qint64 duration);
     QRect hitBox(const QModelIndex &index) const;

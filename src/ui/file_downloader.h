@@ -17,7 +17,7 @@ namespace qq::ui {
 class FileDownloader
 {
 public:
-    enum class State { Idle, Queued, Downloading, Completed, Failed };
+    enum class State { Idle, Queued, Downloading, Cancelling, Cancelled, Completed, Failed };
     struct Snapshot
     {
         State state = State::Idle;
@@ -33,7 +33,8 @@ public:
 
     bool start();
     int eventFd() const { return eventFd_; }
-    void request(std::uint64_t id, std::string url,
+    bool cancel(std::uint64_t id);
+    bool request(std::uint64_t id, std::string url,
                  std::string fileName, std::uint64_t sizeHint = 0);
     std::optional<Snapshot> snapshot(std::uint64_t id) const;
     void readEvents();
@@ -58,6 +59,7 @@ private:
         std::uint64_t total = 0;
         std::string path;
         std::string error;
+        int socket = -1;
         Clock::time_point started = Clock::now();
         Clock::time_point lastNotify = Clock::time_point::min();
     };

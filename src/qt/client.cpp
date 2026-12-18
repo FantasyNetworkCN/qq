@@ -142,21 +142,7 @@ void Client::start(bool resume)
             updateComposer();
         });
     if (downloads.start())
-        watch(downloads.eventFd(), [this] {
-            downloads.readEvents();
-            for (auto id : QSet<quint64>(downloading)) {
-                auto info = downloads.snapshot(id);
-                if (!info)
-                    continue;
-                using Status = qq::ui::FileDownloader::State;
-                if (info->state == Status::Completed || info->state == Status::Failed) {
-                    downloading.remove(id);
-                    report(info->state == Status::Completed ? "已保存：" + str(info->path)
-                                                            : "下载失败：" + str(info->error));
-                } else if (info->total)
-                    report("下载中  " + QString::number(info->bytes * 100 / info->total) + "%");
-            }
-        });
+        watch(downloads.eventFd(), [this] { readDownloads(); });
     if (voice.start())
         watch(voice.eventFd(), [this] {
             voice.readEvents();
@@ -323,6 +309,12 @@ void Client::buildUi()
     search->setClearButtonEnabled(true);
     search->setPlaceholderText("搜索会话    Ctrl+K");
     toolbar->layout()->addWidget(search);
+    transferIcon = new Action(Action::Download, "文件传输 (Ctrl+J)");
+
+    toolbar->layout()->addWidget(transferIcon);
+    transferWindow = new TransferWindow(this);
+    transferWindow->activate = [this](quint64 id) { fileAction(id); };
+    connect(transferIcon, &QPushButton::clicked, this, &Client::showTransfers);
     auto bar = row(left, 41);
     for (auto name : {"全部", "未读", "群聊", "私聊"}) {
         auto tab = button(name);
@@ -402,6 +394,7 @@ void Client::buildUi()
         QMenu menu(this);
         auto copy = menu.addAction(current->isGroup() ? "复制群号" : "复制 QQ 号");
         auto searchAction = menu.addAction("搜索聊天记录");
+        auto files = menu.addAction("会话文件");
         auto latest = menu.addAction("回到最新消息");
         auto result = menu.exec(
             more->mapToGlobal(QPoint(more->width() - menu.sizeHint().width(), more->height())));
@@ -411,6 +404,8 @@ void Client::buildUi()
             QApplication::clipboard()->setText(QString::number(current->key.first));
         if (result == searchAction)
             findButton->click();
+        if (result == files)
+            showChatFiles();
         if (result == latest)
             messages->scrollToBottom();
     });
@@ -459,8 +454,9 @@ void Client::buildUi()
     messages->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(messages, &QWidget::customContextMenuRequested, this, &Client::messageMenu);
     connect(messages, &QListWidget::itemDoubleClicked, this, [this](auto item) {
-        if (auto m = messageAt(item);
-            m && m->kind != qq::MediaKind::Voice && m->kind != qq::MediaKind::Video)
+        if (auto m = messageAt(item); m && m->kind != qq::MediaKind::Voice &&
+                                      m->kind != qq::MediaKind::Video &&
+                                      m->kind != qq::MediaKind::File)
             activate(*m);
     });
     jump = new Action(Action::Down, "回到最新消息");
@@ -489,7 +485,16 @@ void Client::buildUi()
     right->addWidget(composer);
     auto bottom = box(composer);
     draftInfo = label({}, "hint");
-    bottom->addWidget(draftInfo);
+    auto draftRow = row(bottom);
+    draftRow->layout()->addWidget(draftInfo);
+    asFile = new QCheckBox("以文件发送");
+    asFile->setToolTip("保留原始文件，不转换成图片消息");
+    draftRow->layout()->addWidget(asFile);
+    asFile->hide();
+    connect(asFile, &QCheckBox::toggled, this, [this](bool checked) {
+        if (current)
+            current->asFile = checked;
+    });
     draftInfo->hide();
     auto input = row(bottom, 0, 1);
     auto attach = new Action(Action::Attach, "添加文件或图片");
@@ -568,6 +573,9 @@ void Client::buildUi()
     }
     auto searchItem = button("搜索会话                  Ctrl+K");
     d->addWidget(searchItem);
+    transferButton = button("文件传输                  Ctrl+J");
+    d->addWidget(transferButton);
+    connect(transferButton, &QPushButton::clicked, this, &Client::showTransfers);
     d->addStretch();
     connect(searchItem, &QPushButton::clicked, this, [this] {
         toggleMenu(false);
@@ -586,6 +594,7 @@ void Client::buildUi()
     auto shortcut = [this](QString key, auto action) {
         connect(new QShortcut(QKeySequence(key), this), &QShortcut::activated, this, action);
     };
+    shortcut("Ctrl+J", [this] { showTransfers(); });
     shortcut("Ctrl+K", [this] {
         toggleMenu(false);
         search->setFocus();
@@ -666,12 +675,21 @@ bool Client::eventFilter(QObject *o, QEvent *e)
             return true;
         }
     }
+    if (o == messages->viewport() && e->type() == QEvent::MouseButtonDblClick) {
+        auto mouse = static_cast<QMouseEvent *>(e);
+        if (mouse->button() == Qt::LeftButton &&
+            messages->indexAt(mouse->position().toPoint()).data(Rows::File).isValid())
+            skipFileRelease = true;
+    }
     if (o == messages->viewport() && e->type() == QEvent::MouseButtonRelease) {
+        if (std::exchange(skipFileRelease, false))
+            return false;
         auto mouse = static_cast<QMouseEvent *>(e);
         const auto point = mouse->position().toPoint();
         auto index = messages->indexAt(point);
         if (mouse->button() == Qt::LeftButton &&
-            (index.data(Rows::Voice).isValid() || index.data(Rows::Video).toBool()) &&
+            (index.data(Rows::Voice).isValid() || index.data(Rows::Video).toBool() ||
+             index.data(Rows::File).isValid()) &&
             messageRows->hitBox(index).contains(point)) {
             if (auto m = messageAt(messages->item(index.row())))
                 activate(*m);
@@ -703,6 +721,9 @@ void Client::updateState(State next, QString text)
     stateText->setText(text);
     if (next == State::SignedOut) {
         logged = false;
+        resolving.clear();
+        for (auto id : std::as_const(downloading))
+            downloads.cancel(id);
         movies.clear();
         refresh.stop();
         stopAudio();
@@ -955,6 +976,8 @@ void Client::bind()
         for (auto &m : chat({id, type}).messages)
             if (m.seq == seq && m.outgoing) {
                 m.recalled = true;
+                if (chatFiles && filesKey == Key{id, type})
+                    chatFiles->removeTask(m.uiId);
                 m.text = "你撤回了一条消息";
                 m.reply.reset();
                 m.kind = qq::MediaKind::NoMedia;
@@ -984,10 +1007,16 @@ void Client::insert(Chat &c, Message m)
     c.sequence = std::max(c.sequence, m.seq);
     if (m.time >= c.time) {
         c.time = m.time;
-        c.preview = str(m.text).left(128);
+        c.preview = m.kind == qq::MediaKind::File && !m.file.isEmpty() ? "[文件] " + m.file
+                                                                       : str(m.text).left(128);
     }
     auto pos = std::upper_bound(c.messages.begin(), c.messages.end(), m.time,
                                 [](auto time, const auto &item) { return time < item.time; });
+    if (chatFiles && c.key == filesKey && m.kind == qq::MediaKind::File) {
+        auto t = fileInfo(m);
+        t.chat = c.name;
+        chatFiles->updateTask(m.uiId, t);
+    }
     c.messages.insert(pos, std::move(m));
     if (gallery && galleryKey == c.key)
         navigateMedia(0, true);
@@ -1152,7 +1181,15 @@ void Client::updateComposer()
                          : c.reply               ? "回复：" + str(c.reply->text)
                                                  : QString{};
     draftInfo->setVisible(!desc.isEmpty());
-    draftInfo->setText(desc.simplified().left(36) + "    × 取消");
+    asFile->setVisible(!c.attachment.isEmpty());
+    asFile->setChecked(c.asFile);
+    draftInfo->parentWidget()->setVisible(!desc.isEmpty());
+    const auto size =
+        c.attachment.isEmpty() ? QString{} : "  ·  " + byteCount(QFileInfo(c.attachment).size());
+    draftInfo->setText(draftInfo->fontMetrics().elidedText(desc.simplified(), Qt::ElideMiddle,
+                                                           qMax(70, panel->width() - 300)) +
+                       size + "   ×");
+    draftInfo->setToolTip("点击取消附件或回复");
     send->setEnabled(writable() && (!editor->toPlainText().trimmed().isEmpty() ||
                                     !c.attachment.isEmpty() || !c.image.isNull()));
 }
@@ -1175,6 +1212,7 @@ void Client::redrawMessages()
     messages->clear();
     media.clear();
     mediaRows.clear();
+    fileRows.clear();
     animatedIds.clear();
     videoSources.clear();
     if (!find.query.empty())
@@ -1218,6 +1256,13 @@ void Client::redrawMessages()
             if (text == "[语音]")
                 text.clear();
         }
+        if (m.kind == qq::MediaKind::File) {
+            const auto t = fileInfo(m);
+            fileRows[m.uiId] = int(i);
+            row->setData(Rows::File, QVariant::fromValue(t));
+            row->setToolTip((t.name + "\n" + t.status() + "\n" + t.action()).toHtmlEscaped());
+            text.clear();
+        }
         const bool isVideo = m.kind == qq::MediaKind::Video;
         if (isVideo || ((m.kind == qq::MediaKind::Image || m.kind == qq::MediaKind::Sticker) &&
                         (!m.url.empty() || !m.download.empty()))) {
@@ -1246,12 +1291,15 @@ void Client::redrawMessages()
                 text.clear();
         }
         row->setData(Rows::Preview, text);
-        row->setData(Qt::AccessibleTextRole, m.kind == qq::MediaKind::Voice
+        row->setData(Qt::AccessibleTextRole, m.kind == qq::MediaKind::File
+                                                 ? fileInfo(m).name + " " + fileInfo(m).status()
+                                             : m.kind == qq::MediaKind::Voice
                                                  ? QString("播放语音，%1 秒").arg(m.voiceSeconds)
                                                  : str(m.text));
-        row->setData(Rows::Time, m.failed    ? "发送失败"
-                                 : m.pending ? (m.status.isEmpty() ? "发送中…" : m.status)
-                                             : date.toString("HH:mm"));
+        row->setData(Rows::Time, m.failed ? "发送失败"
+                                 : m.pending && m.kind != qq::MediaKind::File
+                                     ? (m.status.isEmpty() ? "发送中…" : m.status)
+                                     : date.toString("HH:mm"));
         row->setData(Rows::Failed, m.failed);
         row->setData(Rows::Sent,
                      m.outgoing && !m.failed && !m.pending && !m.recalled && m.seq != 0);
@@ -1299,12 +1347,17 @@ void Client::stage(const QMimeData *data)
         c.image = img;
         c.attachment.clear();
     } else if (data->hasUrls() && !data->urls().isEmpty()) {
+        if (data->urls().size() != 1) {
+            report("请一次选择一个文件");
+            return;
+        }
         auto path = data->urls().first().toLocalFile();
         if (!QFileInfo(path).isFile()) {
             report("请选择本地文件");
             return;
         }
         c.attachment = path;
+        c.asFile = false;
         c.image = {};
     }
     updateComposer();
@@ -1339,7 +1392,12 @@ void Client::submit()
     m.reply = c.reply;
     QImage image = c.image;
     QByteArray gif;
-    if (!c.attachment.isEmpty() && QFileInfo(c.attachment).size() <= 8 * 1024 * 1024) {
+    if (!c.attachment.isEmpty() &&
+        (!QFileInfo(c.attachment).isFile() || !QFileInfo(c.attachment).isReadable())) {
+        report("文件已移动或无法读取，请重新选择");
+        return;
+    }
+    if (!c.asFile && !c.attachment.isEmpty() && QFileInfo(c.attachment).size() <= 8 * 1024 * 1024) {
         QImageReader reader(c.attachment);
         reader.setAutoTransform(true);
         if (reader.canRead() && reader.format() == "gif") {
@@ -1381,6 +1439,16 @@ void Client::submit()
         m.kind = qq::MediaKind::File;
         m.file = QFileInfo(c.attachment).fileName();
         m.text = ("[文件] " + m.file).toStdString();
+        m.size = QFileInfo(c.attachment).size();
+        auto t = fileInfo(m);
+        t.chat = c.name;
+        t.upload = true;
+        t.state = Transfer::State::Queued;
+        t.phase = "等待发送…";
+        t.path = c.attachment;
+        tasks[m.uiId] = t;
+        taskChats[m.uiId] = c.key;
+        publishTransfer(m.uiId);
         api.sendFile(id, c.uid, c.attachment.toStdString(), type, m.uiId);
     } else
         api.sendMessage(id, c.uid, text, type, c.reply, c.mentions);
@@ -1426,8 +1494,15 @@ void Client::messageMenu(QPoint point)
         m.outgoing && m.seq && !m.recalled && QDateTime::currentSecsSinceEpoch() - m.time <= 120
             ? menu.addAction("撤回")
             : nullptr;
-    auto open = m.kind != qq::MediaKind::NoMedia || !m.forward.empty() ? menu.addAction("打开附件")
-                                                                       : nullptr;
+    const bool isFile = m.kind == qq::MediaKind::File;
+    const auto transfer = isFile ? fileInfo(m) : Transfer{};
+    auto path = isFile && transfer.state == Transfer::State::Completed
+                    ? menu.addAction("复制文件路径")
+                    : nullptr;
+    auto center = isFile ? menu.addAction("文件传输") : nullptr;
+    auto open = m.kind != qq::MediaKind::NoMedia || !m.forward.empty()
+                    ? menu.addAction(isFile ? transfer.action() : QString("打开附件"))
+                    : nullptr;
     auto action = menu.exec(messages->viewport()->mapToGlobal(point));
     if (!action || !logged || current != source)
         return;
@@ -1446,6 +1521,10 @@ void Client::messageMenu(QPoint point)
     } else if (action == recall && state == State::Succeeded)
         api.recallMessage(current->key.first, current->uid, current->key.second, m.seq, m.random,
                           m.time, m.clientSeq);
+    else if (action == path)
+        QApplication::clipboard()->setText(transfer.path);
+    else if (action == center)
+        showTransfers();
     else if (action == open)
         activate(m);
 }
@@ -1469,29 +1548,64 @@ void Client::bindMedia()
         finish(local, true, 0);
         report(str(error));
     };
-    api.onFileProgress = [this, finish](Id id, Id bytes, Id total, double, int stage,
+    api.onFileProgress = [this, finish](Id id, Id bytes, Id total, double speed, int stage,
                                         const auto &error) {
-        if (stage == 5) {
-            finish(id, true, 0);
-            report(str(error));
-        } else if (stage < 4)
-            finish(id, false, 0,
-                   total ? QString::number(bytes * 100 / total) + "%" : QString("准备中"));
-    };
-    api.onFileSent = [finish](Id id, Id, int, const auto &, Id, const auto &, const auto &,
-                              const auto &, const auto &, Id seq) { finish(id, false, seq); };
-    api.onFileUrl = [this](Id id, const auto &url, const auto &error) {
-        if (url.empty()) {
-            downloading.remove(id);
-            report(str(error));
+        if (!tasks.contains(id))
             return;
+        auto &t = tasks[id];
+        t.bytes = bytes;
+        t.speed = speed;
+        if (total)
+            t.total = total;
+        if (stage == 5) {
+            t.state = Transfer::State::Failed;
+            t.error = str(error);
+            finish(id, true, 0);
+        } else if (stage == 4)
+            t.state = Transfer::State::Completed;
+        else if (stage == 3)
+            t.state = Transfer::State::Downloading;
+        else {
+            t.state = Transfer::State::Queued;
+            t.phase = stage == 1 ? "正在校验文件…" : "正在准备上传…";
         }
-        for (auto &[key, c] : chats)
-            for (auto &m : c.messages)
-                if (m.uiId == id) {
-                    downloads.request(id, url, m.file.toStdString(), m.size);
-                    return;
-                }
+        publishTransfer(id);
+    };
+    api.onFileSent = [this, finish](Id id, Id peer, int type, const auto &, Id size,
+                                    const auto &fileId, const auto &uuid, const auto &hash,
+                                    const auto &md5, Id seq) {
+        for (auto &m : chat({peer, type}).messages)
+            if (m.uiId == id) {
+                stored -= m.bytes();
+                m.fileId = fileId;
+                m.uuid = uuid;
+                m.hash = hash;
+                m.md5 = md5;
+                m.size = size;
+                stored += m.bytes();
+                break;
+            }
+        if (tasks.contains(id)) {
+            auto &t = tasks[id];
+            t.state = Transfer::State::Completed;
+            t.total = t.bytes = size;
+            publishTransfer(id);
+        }
+        finish(id, false, seq);
+    };
+    api.onFileUrl = [this](Id token, const auto &url, const auto &error) {
+        // A cancelled URL lookup may finish after a retry. Never enqueue its stale response.
+        const auto id = resolving.key(token, 0);
+        if (!id || !logged)
+            return;
+        resolving.remove(id);
+        auto &t = tasks[id];
+        if (url.empty()) {
+            t.state = Transfer::State::Failed;
+            t.error = error.empty() ? QString("下载地址不可用") : str(error);
+        } else
+            queueDownload(id, url);
+        publishTransfer(id);
     };
     api.onVoiceUrl = [this](Id id, const auto &url, const auto &error) {
         if (id != activeVoice)
@@ -1673,27 +1787,13 @@ void Client::activate(const Message &m)
     } else if (m.kind == Media::Image || m.kind == Media::Sticker || m.kind == Media::Video) {
         openMedia(m);
     } else if (m.kind == Media::File) {
-        if (downloads.eventFd() < 0) {
-            report("无法启动下载");
-            return;
+        if (!tasks.contains(m.uiId)) {
+            auto t = fileInfo(m);
+            t.chat = current->name;
+            tasks.insert(m.uiId, t);
+            taskChats[m.uiId] = current->key;
         }
-        if (auto snapshot = downloads.snapshot(m.uiId);
-            snapshot && snapshot->state == qq::ui::FileDownloader::State::Completed) {
-            report(str(snapshot->path));
-            return;
-        }
-        if (!m.download.empty() || !m.url.empty())
-            downloads.request(m.uiId, m.download.empty() ? m.url : m.download, m.file.toStdString(),
-                              m.size);
-        else if (!m.fileId.empty() || !m.uuid.empty())
-            api.resolveFileUrl(m.uiId, current->key.first, current->key.second, current->uid,
-                               m.fileId, m.uuid, m.hash, m.md5, m.file.toStdString(), m.size);
-        else {
-            report("下载地址不可用");
-            return;
-        }
-        downloading.insert(m.uiId);
-        report("正在下载文件…");
+        fileAction(m.uiId);
     } else if (m.kind == Media::Voice) {
         if (activeVoice == m.uiId && audio) {
             if (audio->mediaStatus() == QMediaPlayer::EndOfMedia)
@@ -1724,5 +1824,206 @@ void Client::activate(const Message &m)
             voice.request(m.uiId, m.url.empty() ? m.download : m.url);
         else
             recoverVoice(m);
+    }
+}
+
+void Client::showChatFiles()
+{
+    if (!logged || !current)
+        return;
+    if (chatFiles)
+        chatFiles->close();
+    filesKey = current->key;
+    chatFiles = new TransferWindow(this, true);
+    chatFiles->setAttribute(Qt::WA_DeleteOnClose);
+    chatFiles->setWindowTitle(current->name + " · 文件");
+    chatFiles->activate = [this, source = current](quint64 id) {
+        for (const auto &m : source->messages)
+            if (m.uiId == id && !m.recalled) {
+                if (!tasks.contains(id)) {
+                    auto t = fileInfo(m);
+                    t.chat = source->name;
+                    tasks.insert(id, t);
+                    taskChats[id] = source->key;
+                }
+                fileAction(id);
+                return;
+            }
+    };
+    for (const auto &m : current->messages) {
+        if (m.kind != qq::MediaKind::File || m.recalled)
+            continue;
+        auto t = fileInfo(m);
+        if (t.chat.isEmpty())
+            t.chat =
+                QDateTime::fromSecsSinceEpoch(m.time).toString("yyyy-MM-dd HH:mm") + "  " + m.name;
+        chatFiles->updateTask(m.uiId, t);
+    }
+    chatFiles->show();
+}
+
+void Client::showTransfers()
+{
+    if (!logged)
+        return;
+    toggleMenu(false);
+    transferWindow->show();
+    transferWindow->raise();
+    transferWindow->activateWindow();
+}
+
+Transfer Client::fileInfo(const Message &m) const
+{
+    if (auto it = tasks.constFind(m.uiId); it != tasks.cend())
+        return it.value();
+    Transfer t;
+    t.name = m.file.isEmpty() ? str(m.text).simplified() : m.file;
+    if (t.name.isEmpty())
+        t.name = "QQ文件";
+    t.total = m.size;
+    return t;
+}
+
+void Client::publishTransfer(Id id)
+{
+    const auto &t = tasks[id];
+    transferWindow->updateTask(id, t);
+    if (chatFiles && taskChats.at(id) == filesKey)
+        chatFiles->updateTask(id, t);
+    const int row = fileRows.value(id, -1);
+    if (auto item = messages->item(row); item && item->data(Rows::Id).toULongLong() == id) {
+        item->setData(Rows::File, QVariant::fromValue(t));
+        item->setData(Qt::AccessibleTextRole, t.name + " " + t.status() + " " + t.action());
+        item->setToolTip((t.name + "\n" + t.status() + "\n" + t.action()).toHtmlEscaped());
+    }
+    int active = 0;
+    for (const auto &task : std::as_const(tasks))
+        if (task.active())
+            ++active;
+    transferButton->setText(active ? QString("文件传输    ·    %1 项进行中").arg(active)
+                                   : "文件传输                  Ctrl+J");
+    transferIcon->setToolTip(active ? QString("%1 项文件正在传输").arg(active)
+                                    : "文件传输 (Ctrl+J)");
+    transferIcon->setProperty("transferring", active > 0);
+    transferIcon->update();
+}
+
+void Client::fileAction(Id id)
+{
+    if (!logged || !tasks.contains(id))
+        return;
+    using S = Transfer::State;
+    auto &t = tasks[id];
+    if (t.state == S::Completed) {
+        if (QFileInfo(t.path).isFile()) {
+            auto mime = new QMimeData;
+            mime->setUrls({QUrl::fromLocalFile(t.path)});
+            mime->setText(t.path);
+            QApplication::clipboard()->setMimeData(mime);
+            QToolTip::showText(QCursor::pos(), "已复制文件和路径");
+            return;
+        }
+        t.state = S::Failed;
+        t.error = "本地文件已移走";
+        publishTransfer(id);
+        return;
+    }
+    if (t.upload) {
+        if (t.state == S::Failed) {
+            auto &source = chats.at(taskChats.at(id));
+            if (!source.attachment.isEmpty() || !source.image.isNull()) {
+                QToolTip::showText(QCursor::pos(), "该会话已有待发送附件");
+                return;
+            }
+            if (!QFileInfo(t.path).isFile()) {
+                QToolTip::showText(QCursor::pos(), "源文件不可用，请重新选择");
+                return;
+            }
+            source.attachment = t.path;
+            source.asFile = true;
+            select(&source);
+            transferWindow->hide();
+            if (chatFiles)
+                chatFiles->hide();
+            report("文件已放回输入框，请核对后发送");
+        }
+        return;
+    }
+    if (t.active()) {
+        if (resolving.remove(id)) {
+            t.state = S::Cancelled;
+            t.phase.clear();
+        } else if (downloads.cancel(id))
+            t.state = S::Cancelling;
+        publishTransfer(id);
+        return;
+    }
+    auto it = chats.find(taskChats.at(id));
+    if (it == chats.end())
+        return;
+    auto &c = it->second;
+    const auto m = std::find_if(c.messages.begin(), c.messages.end(),
+                                [id](auto &msg) { return msg.uiId == id; });
+    if (m == c.messages.end() || m->recalled) {
+        t.state = S::Failed;
+        t.error = "文件已撤回";
+        publishTransfer(id);
+        return;
+    }
+    const bool retry = t.state == S::Failed;
+    t.state = S::Queued;
+    t.bytes = 0;
+    t.speed = 0;
+    t.error.clear();
+    t.phase.clear();
+    const auto &url = m->download.empty() ? m->url : m->download;
+    const bool resolvable = c.isGroup() ? !m->fileId.empty() : !m->uuid.empty();
+    if (downloads.eventFd() < 0) {
+        t.state = S::Failed;
+        t.error = "下载服务不可用";
+    } else if ((url.empty() || retry) && resolvable && state == State::Succeeded) {
+        const auto token = ++serial;
+        resolving[id] = token;
+        t.phase = "正在获取下载地址…";
+        api.resolveFileUrl(token, c.key.first, c.key.second, c.uid, m->fileId, m->uuid, m->hash,
+                           m->md5, t.name.toStdString(), m->size);
+    } else if (!url.empty())
+        queueDownload(id, url);
+    else {
+        t.state = S::Failed;
+        t.error = resolvable ? "请联网后重试" : "下载地址不可用";
+    }
+    publishTransfer(id);
+}
+
+void Client::queueDownload(Id id, const std::string &url)
+{
+    auto &t = tasks[id];
+    t.phase.clear();
+    if (downloads.request(id, url, t.name.toStdString(), t.total))
+        downloading.insert(id);
+    else {
+        t.state = Transfer::State::Failed;
+        t.error = "无法加入下载队列";
+    }
+}
+
+void Client::readDownloads()
+{
+    downloads.readEvents();
+    for (auto id : QSet<quint64>(downloading)) {
+        auto info = downloads.snapshot(id);
+        if (!info)
+            continue;
+        auto &t = tasks[id];
+        t.state = info->state;
+        t.bytes = info->bytes;
+        t.total = info->total;
+        t.speed = info->bytesPerSecond;
+        t.path = str(info->path);
+        t.error = str(info->error);
+        if (!t.active())
+            downloading.remove(id);
+        publishTransfer(id);
     }
 }

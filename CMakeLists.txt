@@ -95,6 +95,7 @@ add_library(qq_widgets STATIC
         src/qt/client.cpp
         src/qt/controls.cpp
         src/qt/media_viewer.cpp
+        src/qt/transfers.cpp
         src/ui/desktop_notify.cpp
         src/ui/voice_audio.cpp
 )

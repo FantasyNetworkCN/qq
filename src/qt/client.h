@@ -3,6 +3,7 @@
 #include "login/qqloginapi.h"
 #include "media_viewer.h"
 #include "protocol/qqwtlogin.h"
+#include "transfers.h"
 #include "ui/chat_history.h"
 #include "ui/chat_search.h"
 #include "ui/desktop_notify.h"
@@ -10,6 +11,7 @@
 #include "ui/image_loader.h"
 #include "ui/voice_audio.h"
 #include <QCache>
+#include <QCheckBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMediaPlayer>
@@ -67,7 +69,7 @@ class Client : public QWidget
         Id sequence = 0;
         qint64 time = 0;
         int unread = 0, pin = -1, role = 0;
-        bool muted = false, rolesRequested = false;
+        bool muted = false, rolesRequested = false, asFile = false;
         qq::wtlogin::GroupStatus group;
         History history;
         std::vector<Message> messages;
@@ -123,6 +125,24 @@ class Client : public QWidget
     void updatePlayback();
     void recoverVoice(const Message &m);
     QSet<quint64> downloading;
+    QHash<quint64, quint64> resolving;
+    QHash<quint64, Transfer> tasks;
+    std::map<Id, Key> taskChats;
+    QHash<quint64, int> fileRows;
+    Action *transferIcon;
+    QPushButton *transferButton;
+    TransferWindow *transferWindow;
+    Transfer fileInfo(const Message &) const;
+    void showTransfers();
+    void showChatFiles();
+    QPointer<TransferWindow> chatFiles;
+    Key filesKey{};
+    QCheckBox *asFile;
+    bool skipFileRelease = false;
+    void fileAction(Id id);
+    void publishTransfer(Id id);
+    void queueDownload(Id id, const std::string &url);
+    void readDownloads();
     void openMedia(const Message &message);
     void navigateMedia(int step, bool refreshOnly = false);
     void playVoice();

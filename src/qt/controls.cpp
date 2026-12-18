@@ -1,4 +1,5 @@
 #include "controls.h"
+#include "transfers.h"
 #include <QAbstractTextDocumentLayout>
 #include <QBuffer>
 #include <QKeyEvent>
@@ -73,7 +74,9 @@ void Action::paintEvent(QPaintEvent *)
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(136, 190, 232, isDown() ? 64 : hasFocus() ? 44 : int(30 * t)));
     p.drawEllipse(QPoint(0, 0), 19, 19);
-    const auto color = !isEnabled() ? QColor("#52687c") : symbol == Send || t > .45 ? blue : muted;
+    const auto color = !isEnabled() ? QColor("#52687c")
+                       : symbol == Send || property("transferring").toBool() || t > .45 ? blue
+                                                                                        : muted;
     p.setPen(QPen(color, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     p.setBrush(Qt::NoBrush);
     const auto scale = isDown() ? .87 : 1.0 + .09 * t;
@@ -126,6 +129,12 @@ void Action::paintEvent(QPaintEvent *)
         p.drawArc(-8, -8, 16, 16, 0, 290 * 16);
         p.drawLine(8, 0, 8, -6);
         p.drawLine(8, 0, 2, 0);
+        break;
+    case Download:
+        p.translate(0, 2 * t);
+        p.drawLine(0, -10, 0, 4);
+        p.drawPolyline(QPolygon{{-6, -2}, {0, 4}, {6, -2}});
+        p.drawPolyline(QPolygon{{-9, 5}, {-9, 9}, {9, 9}, {9, 5}});
         break;
     case Gallery:
         p.drawRoundedRect(-9, -8, 18, 16, 3, 3);
@@ -362,6 +371,7 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
     const auto media = i.data(Media).toString(), stamp = i.data(Time).toString();
     const bool voice = i.data(Voice).isValid();
     const bool video = i.data(Video).toBool();
+    const bool file = i.data(File).isValid();
     const bool photo = !media.isEmpty() && text.isEmpty() && name.isEmpty() && quote.isEmpty();
     const int limit = qBound(128, r.width() - 112, 430);
     const QFont normal = fontAt(15), small = fontAt(12), bold = fontAt(14, true);
@@ -401,14 +411,13 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
         imageSize.setWidth(qMax(1, imageSize.width()));
         imageSize.setHeight(qMax(1, imageSize.height()));
     }
-    const bool wrapTime = !voice && !photo && (body.isEmpty() || last + tw + 24 > limit);
+    const bool wrapTime = !file && !voice && !photo && (body.isEmpty() || last + tw + 24 > limit);
     const int textW = qCeil(qMax(widest, wrapTime ? 0. : last + tw)) + 24;
     const int w =
-        photo
-            ? imageSize.width()
-            : qMin(limit,
-                   std::max({78, textW, QFontMetrics(bold).horizontalAdvance(name) + 26,
-                             quote.isEmpty() ? 0 : 240, imageSize.width() + 16, voice ? 246 : 0}));
+        photo ? imageSize.width()
+              : qMin(limit, std::max({78, textW, QFontMetrics(bold).horizontalAdvance(name) + 26,
+                                      quote.isEmpty() ? 0 : 240, imageSize.width() + 16,
+                                      voice ? 246 : 0, file ? 344 : 0}));
     const int y = (joined ? 2 : 8) + (day.isEmpty() ? 0 : 36);
     const int x = out ? r.width() - w - 16 : (!i.data(Avatar).toString().isEmpty() ? 58 : 16);
     int top = y + (photo ? 0 : 8);
@@ -421,6 +430,9 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
     const QRect image(x + (w - imageSize.width()) / 2, top, imageSize.width(), imageSize.height());
     if (!media.isEmpty())
         top += image.height() + (photo ? 0 : 5);
+    const QRect fileRect(x + 11, top, w - 22, 44);
+    if (file)
+        top += 61;
     const QRect voiceRect(x + 9, top, w - 18, 40);
     if (voice)
         top += voiceRect.height();
@@ -498,6 +510,8 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
         }
         p->restore();
     }
+    if (file)
+        i.data(File).value<Transfer>().paint(*p, fileRect);
     if (voice)
         drawVoice(*p, voiceRect, i);
     p->setPen(ink);

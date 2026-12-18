@@ -1,10 +1,13 @@
 #include "qt/client.h"
 #include <QApplication>
+#include <QClipboard>
 #include <QDialog>
 #include <QFile>
+#include <QMimeData>
 #include <QScrollBar>
 #include <QSignalSpy>
 #include <QSlider>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QVideoWidget>
 #include <iostream>
@@ -187,7 +190,7 @@ struct ClientTest {
         QTest::qWait(40);
         check(movie->state() == QMovie::Running, "GIF did not resume");
         c.activate(c.current->messages.back());
-        auto preview = c.findChild<QDialog *>();
+        auto preview = c.gallery.data();
         auto full = preview ? preview->findChild<QMovie *>() : nullptr;
         check(full && QSignalSpy(full, &QMovie::frameChanged).wait(650), "preview did not animate");
         auto previous = preview->findChild<QPushButton *>("previousMedia");
@@ -261,6 +264,103 @@ struct ClientTest {
             QTest::keyClick(c.gallery, Qt::Key_Left);
             check(!playing && c.previewId == gifId, "video continued after switching");
         }
+        // Downloads are started explicitly; a reply for a cancelled lookup must be ignored.
+        c.select(&c.chats.at({102, 82}));
+        check(c.downloads.start(), "download worker not started");
+        auto sendFile = [&](int seq, const std::string &name) {
+            api.onMessage(102, 82, 42, now + seq, "", "夏天", "[文件]", false, true,
+                          qq::MediaKind::File, "", "", true, false, seq, {}, std::nullopt, name,
+                          12345678, "file-id", {}, {}, {}, {}, {}, 0, 0, 0, 0);
+            return c.current->messages.back().uiId;
+        };
+        const auto fileId = sendFile(101, "项目进度 2026.pdf");
+        c.resize(1080, 720);
+        c.schedule(true);
+        QTest::qWait(80);
+        auto row = c.messages->model()->index(c.messages->count() - 1, 0);
+        check(row.data(Rows::File).value<Transfer>().name == "项目进度 2026.pdf" &&
+                  !c.tasks.contains(fileId),
+              "file card not idle");
+        auto card = c.messageRows->hitBox(row);
+        QTest::mouseClick(c.messages->viewport(), Qt::LeftButton, {}, card.center());
+        auto token = c.resolving.value(fileId);
+        check(token && c.tasks[fileId].active(), "click did not start lookup");
+        c.fileAction(fileId);
+        check(c.tasks[fileId].state == Transfer::State::Cancelled, "lookup was not cancelled");
+        c.fileAction(fileId);
+        api.onFileUrl(token, "https://example.invalid/ignored", {});
+        check(!c.downloading.contains(fileId) && c.resolving.value(fileId) != token,
+              "stale callback started download");
+        api.onFileUrl(c.resolving.value(fileId), {}, "链接已过期");
+        check(c.tasks[fileId].state == Transfer::State::Failed, "missing resolve error");
+        const auto second = sendFile(102, "旅行相册.zip");
+        c.activate(c.current->messages.back());
+        auto &task = c.tasks[second];
+        task.state = Transfer::State::Downloading;
+        task.bytes = 5242880;
+        task.speed = 1032000;
+        c.publishTransfer(second);
+        sendFile(103, "季度预算表.xlsx");
+        c.schedule(true);
+        QTest::qWait(80);
+        capture("files");
+        c.showTransfers();
+        QTest::qWait(40);
+        check(c.transferWindow->findChild<QListWidget *>()->count() == 2,
+              "transfer list out of sync");
+        if (qEnvironmentVariableIsSet("QQ_TEST_SCREENSHOTS"))
+            c.transferWindow->grab().save(qEnvironmentVariable("QQ_TEST_SCREENSHOTS") +
+                                          "/transfers.png");
+        c.transferWindow->hide();
+        c.showChatFiles();
+        QTest::qWait(30);
+        auto fileList = c.chatFiles->findChild<QListWidget *>();
+        check(fileList->count() == 3, "chat files missing idle document");
+        auto fileSearch = c.chatFiles->findChild<QLineEdit *>();
+        fileSearch->setText("xlsx");
+        check(!fileList->item(0)->isHidden() && fileList->item(1)->isHidden(), "chat file filter");
+        c.chatFiles->hide();
+        if (const char *base = std::getenv("QQ_TEST_FILE_URL")) {
+            QTemporaryDir temp;
+            check(temp.isValid(), "temp download directory");
+            qputenv("XDG_DOWNLOAD_DIR", temp.path().toUtf8());
+            c.select(&c.chats.at({101, 166}));
+            c.fileAction(fileId);
+            api.onFileUrl(c.resolving.value(fileId), std::string(base) + "/ok", {});
+            for (int n = 0; n < 200 && c.tasks[fileId].active(); ++n) {
+                QTest::qWait(10);
+                c.readDownloads();
+            }
+            check(c.tasks[fileId].state == Transfer::State::Completed &&
+                      QFileInfo(c.tasks[fileId].path).size() == 65536,
+                  "UI did not receive completed download");
+            c.fileAction(fileId);
+            check(QApplication::clipboard()->mimeData()->urls().first().toLocalFile() ==
+                      c.tasks[fileId].path,
+                  "file copy failed");
+        }
+        c.select(&c.chats.at({102, 82}));
+        QTemporaryDir staging;
+        check(staging.isValid(), "temporary attachment directory");
+        auto path = staging.filePath("原图.png");
+        check(portrait.save(path), "image fixture");
+        QMimeData attachment;
+        attachment.setUrls({QUrl::fromLocalFile(path)});
+        c.stage(&attachment);
+        c.asFile->setChecked(true);
+        c.editor->clear();
+        c.submit();
+        const auto upload = c.serial;
+        const auto sent = std::find_if(c.current->messages.begin(), c.current->messages.end(),
+                                       [upload](const auto &msg) { return msg.uiId == upload; });
+        check(sent != c.current->messages.end() && sent->kind == qq::MediaKind::File &&
+                  c.tasks[upload].upload,
+              "raw file was converted to a photo");
+        api.onFileProgress(upload, 32, 64, 128, 3, {});
+        check(c.tasks[upload].bytes == 32 && c.tasks[upload].active(), "upload progress missing");
+        api.onFileSent(upload, 102, 82, "原图.png", 64, "id", "uuid", "hash", "md5", 201);
+        check(c.tasks[upload].state == Transfer::State::Completed && !sent->pending,
+              "upload receipt missing");
         api.onState(State::SignedOut, "账号已被强制下线");
         check(c.pages->currentWidget() == c.signedOut && !c.writable(), "signout not terminal");
         capture("signedout");

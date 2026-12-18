@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -151,7 +152,8 @@ std::optional<Endpoint> parseEndpoint(std::string url)
         slash == std::string::npos ? "/" : url.substr(slash);
     const std::size_t fragment = endpoint.path.find('#');
     if (fragment != std::string::npos) endpoint.path.resize(fragment);
-    if (authority.empty()) return std::nullopt;
+    if (authority.empty() || authority.find_first_of("\r\n") != std::string::npos
+        || endpoint.path.find_first_of("\r\n") != std::string::npos) return std::nullopt;
     if (authority.front() == '[') {
         const std::size_t bracket = authority.find(']');
         if (bracket == std::string::npos) return std::nullopt;
@@ -225,7 +227,6 @@ int connectTcp(const std::string &host, const std::string &port)
 
 bool connectTls(TlsSocket &socket, const Endpoint &endpoint)
 {
-    socket.fd = connectTcp(endpoint.host, endpoint.port);
     if (socket.fd < 0) return false;
     socket.context = tlsContext();
     if (!socket.context) return false;
@@ -247,8 +248,7 @@ bool writeAll(SSL *ssl, std::string_view data)
                 data.size() - offset, 0x7fffffff)));
         if (count <= 0) {
             const int error = SSL_get_error(ssl, count);
-            if (error == SSL_ERROR_WANT_READ
-                || error == SSL_ERROR_WANT_WRITE) continue;
+            if (error == SSL_ERROR_SYSCALL && errno == EINTR) continue;
             return false;
         }
         offset += static_cast<std::size_t>(count);
@@ -262,9 +262,7 @@ int readTls(SSL *ssl, char *buffer, std::size_t size)
         const int count = SSL_read(ssl, buffer, static_cast<int>(size));
         if (count > 0) return count;
         const int error = SSL_get_error(ssl, count);
-        if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
-            continue;
-        }
+        if (error == SSL_ERROR_SYSCALL && errno == EINTR) continue;
         return count == 0 ? 0 : -1;
     }
 }
@@ -363,22 +361,46 @@ bool FileDownloader::start()
     return true;
 }
 
-void FileDownloader::request(std::uint64_t id, std::string url,
+bool FileDownloader::request(std::uint64_t id, std::string url,
                              std::string fileName, std::uint64_t sizeHint)
 {
-    if (id == 0 || url.empty() || eventFd_ < 0) return;
+    if (id == 0 || url.empty() || eventFd_ < 0) return false;
     {
         const std::lock_guard lock(mutex_);
+        if (stopping_) return false;
         const auto existing = entries_.find(id);
-        if (existing != entries_.end()
-            && existing->second.state != State::Failed) return;
-        entries_[id] = Entry{State::Queued, 0, sizeHint, {}, {},
-                             Clock::now(), Clock::time_point::min()};
+        if (existing != entries_.end()) {
+            const auto &old = existing->second;
+            std::error_code ec;
+            if (old.state != State::Failed && old.state != State::Cancelled
+                && !(old.state == State::Completed && !std::filesystem::exists(old.path, ec) && !ec))
+                return false;
+        }
+        entries_[id] = Entry{};
+        entries_[id].total = sizeHint;
         requests_.push_back(
             {id, std::move(url), std::move(fileName), sizeHint});
     }
     changed_.notify_one();
     notify();
+    return true;
+}
+
+bool FileDownloader::cancel(std::uint64_t id)
+{
+    const std::lock_guard lock(mutex_);
+    const auto found = entries_.find(id);
+    if (found == entries_.end()) return false;
+    auto &entry = found->second;
+    if (entry.state == State::Queued) {
+        std::erase_if(requests_, [id](const Request &req) { return req.id == id; });
+        entry.state = State::Cancelled;
+    } else if (entry.state == State::Downloading) {
+        entry.state = State::Cancelling;
+        if (entry.socket >= 0) ::shutdown(entry.socket, SHUT_RDWR);
+    } else return false;
+    notify();
+    return true;
 }
 
 std::optional<FileDownloader::Snapshot>
@@ -416,6 +438,11 @@ void FileDownloader::shutdown()
     {
         const std::lock_guard lock(mutex_);
         stopping_ = true;
+        for (auto &[id, entry] : entries_) {
+            if (entry.state == State::Queued) entry.state = State::Cancelled;
+            if (entry.state == State::Downloading) entry.state = State::Cancelling;
+            if (entry.socket >= 0) ::shutdown(entry.socket, SHUT_RDWR);
+        }
         requests_.clear();
     }
     changed_.notify_all();
@@ -473,6 +500,10 @@ std::string FileDownloader::sanitizeFileName(const std::string &fileName)
         }
         if (result.size() >= 180) break;
     }
+    if (result.size() < fileName.size()) {
+        while (!result.empty() && (static_cast<unsigned char>(fileName[result.size()]) & 0xc0) == 0x80)
+            result.pop_back();
+    }
     while (!result.empty() && result.back() == ' ') result.pop_back();
     if (result.empty() || result == "." || result == "..") {
         return "QQ文件";
@@ -485,7 +516,11 @@ bool FileDownloader::download(
     std::uint64_t &total, std::string &error)
 {
     std::string url = request.url;
-    const std::string cookie = takeInternalCookie(url);
+    std::string cookie = takeInternalCookie(url);
+    if (cookie.find_first_of("\r\n") != std::string::npos) {
+        error = "下载凭据无效";
+        return false;
+    }
     for (int redirect = 0; redirect <= 5; ++redirect) {
         const auto endpoint = parseEndpoint(url);
         if (!endpoint) {
@@ -493,6 +528,26 @@ bool FileDownloader::download(
             return false;
         }
         TlsSocket socket;
+        // Register the descriptor only while this socket owns it. Unregister before close.
+        struct Registration {
+            FileDownloader &owner;
+            std::uint64_t id;
+            ~Registration() {
+                const std::lock_guard lock(owner.mutex_);
+                owner.entries_.at(id).socket = -1;
+            }
+        } registration{*this, request.id};
+        {
+            const std::lock_guard lock(mutex_);
+            if (entries_.at(request.id).state == State::Cancelling) return false;
+        }
+        socket.fd = connectTcp(endpoint->host, endpoint->port);
+        {
+            const std::lock_guard lock(mutex_);
+            auto &entry = entries_.at(request.id);
+            if (entry.state == State::Cancelling) return false;
+            entry.socket = socket.fd;
+        }
         if (!connectTls(socket, *endpoint)) {
             error = "无法连接下载服务器";
             return false;
@@ -542,20 +597,27 @@ bool FileDownloader::download(
                 return false;
             }
             url = resolveRedirect(url, location);
+            const auto next = parseEndpoint(url);
+            if (!next || next->host != endpoint->host || next->port != endpoint->port)
+                cookie.clear();
             if (url.empty()) {
                 error = "下载重定向地址无效";
                 return false;
             }
             continue;
         }
-        if (status < 200 || status >= 300) {
+        if (status != 200) {
             error = "下载服务器返回 HTTP " + std::to_string(status);
             return false;
         }
 
-        const std::uint64_t contentLength =
-            parseUnsigned(headerValue(headers, "content-length"), 10)
-                .value_or(0);
+        const auto lengthHeader = headerValue(headers, "content-length");
+        const auto length = parseUnsigned(lengthHeader, 10);
+        if (!lengthHeader.empty() && !length) {
+            error = "下载文件长度无效";
+            return false;
+        }
+        const std::uint64_t contentLength = length.value_or(0);
         total = contentLength ? contentLength : request.sizeHint;
         const bool chunked =
             lowercase(headerValue(headers, "transfer-encoding"))
@@ -582,7 +644,7 @@ bool FileDownloader::download(
                 }
                 progress(body.size());
             }
-            for (;;) {
+            while (!length || downloaded < contentLength) {
                 const int count = readTls(socket.ssl, buffer.data(), buffer.size());
                 if (count < 0) {
                     error = "下载过程中连接中断";
@@ -595,7 +657,7 @@ bool FileDownloader::download(
                 }
                 progress(static_cast<std::size_t>(count));
             }
-            if (contentLength && downloaded != contentLength) {
+            if (length && downloaded != contentLength) {
                 error = "下载文件大小不匹配";
                 return false;
             }
@@ -610,6 +672,10 @@ bool FileDownloader::download(
             if (!readingData) {
                 const std::size_t end = pending.find("\r\n");
                 if (end == std::string::npos) {
+                    if (pending.size() > kMaximumHeaderSize) {
+                        error = "分块响应头过大";
+                        return false;
+                    }
                     const int count =
                         readTls(socket.ssl, buffer.data(), buffer.size());
                     if (count <= 0) {
@@ -679,6 +745,11 @@ bool FileDownloader::download(
 
 void FileDownloader::run()
 {
+    // OpenSSL may attempt a final write after a cancellation interrupts its socket.
+    sigset_t signals;
+    sigemptyset(&signals);
+    sigaddset(&signals, SIGPIPE);
+    pthread_sigmask(SIG_BLOCK, &signals, nullptr);
     for (;;) {
         Request request;
         {
@@ -702,68 +773,54 @@ void FileDownloader::run()
         std::filesystem::create_directories(directory, directoryError);
         std::string fileName = sanitizeFileName(request.fileName);
         std::filesystem::path destination = directory / fileName;
-        if (directoryError) {
-            const std::lock_guard lock(mutex_);
-            auto &entry = entries_[request.id];
-            entry.state = State::Failed;
-            entry.error = "无法创建下载目录";
-            notify();
-            continue;
-        }
-        if (std::filesystem::exists(destination)) {
-            const std::filesystem::path stem =
-                destination.stem().string().empty()
-                    ? std::filesystem::path(fileName)
-                    : std::filesystem::path(destination.stem());
-            const std::string extension = destination.extension().string();
-            for (int index = 1; index < 10000; ++index) {
-                const std::filesystem::path candidate =
-                    directory / (stem.string() + " (" + std::to_string(index)
-                                 + ")" + extension);
-                if (!std::filesystem::exists(candidate)) {
-                    destination = candidate;
-                    break;
-                }
-            }
-        }
-        const std::filesystem::path partial =
-            destination.string() + ".part." + std::to_string(::getpid())
-            + "." + std::to_string(request.id);
-        const int output = ::open(
-            partial.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        if (output < 0) {
-            const std::lock_guard lock(mutex_);
-            auto &entry = entries_[request.id];
-            entry.state = State::Failed;
-            entry.error = "无法创建下载文件";
-            notify();
-            continue;
-        }
-
+        std::string partial = (directory / ".qq-part-XXXXXX").string();
+        const int output = directoryError ? -1 : ::mkostemp(partial.data(), O_CLOEXEC);
         std::uint64_t downloaded = 0;
         std::uint64_t total = request.sizeHint;
         std::string error;
         bool success = false;
-        try {
-            success = download(request, output, downloaded, total, error);
-        } catch (const std::exception &exception) {
-            error = std::string("下载失败：") + exception.what();
+        if (output < 0) {
+            error = directoryError ? "无法创建下载目录" : "无法创建下载文件";
+        } else {
+            try {
+                success = download(request, output, downloaded, total, error);
+            } catch (const std::exception &exception) {
+                error = std::string("下载失败：") + exception.what();
+            }
+            if (::close(output) != 0 && success) {
+                success = false;
+                error = "下载文件关闭失败";
+            }
+            if (success && total && downloaded != total) {
+                success = false;
+                error = "下载文件大小不匹配";
+            }
         }
-        if (::close(output) != 0 && success) {
-            error = "下载文件关闭失败";
-        }
-        if (success && ::rename(partial.c_str(), destination.c_str()) != 0) {
-            error = "无法保存下载文件";
-        }
-        if (!error.empty()) ::unlink(partial.c_str());
         {
             const std::lock_guard lock(mutex_);
-            auto &entry = entries_[request.id];
+            auto &entry = entries_.at(request.id);
+            const bool cancelled = entry.state == State::Cancelling;
+            if (success && !cancelled) {
+                // Publish atomically, without a check-then-rename race across processes.
+                const auto stem = destination.stem().string();
+                const auto extension = destination.extension().string();
+                success = false;
+                for (int n = 0; n < 10000; ++n) {
+                    if (n) destination = directory / (stem + " (" + std::to_string(n) + ")" + extension);
+                    if (::renameat2(AT_FDCWD, partial.c_str(), AT_FDCWD, destination.c_str(), RENAME_NOREPLACE) == 0) {
+                        success = true;
+                        entry.path = destination.string();
+                        break;
+                    }
+                    if (errno != EEXIST) break;
+                }
+                if (!success) error = "无法保存下载文件";
+            }
+            if (output >= 0 && (!success || cancelled)) ::unlink(partial.c_str());
             entry.bytes = downloaded;
             entry.total = total;
-            entry.path = destination.string();
-            entry.error = error;
-            entry.state = error.empty() ? State::Completed : State::Failed;
+            entry.error = cancelled ? "" : error;
+            entry.state = cancelled ? State::Cancelled : success ? State::Completed : State::Failed;
         }
         notify();
     }
