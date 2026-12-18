@@ -453,12 +453,7 @@ void Client::buildUi()
     messages->hide();
     messages->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(messages, &QWidget::customContextMenuRequested, this, &Client::messageMenu);
-    connect(messages, &QListWidget::itemDoubleClicked, this, [this](auto item) {
-        if (auto m = messageAt(item); m && m->kind != qq::MediaKind::Voice &&
-                                      m->kind != qq::MediaKind::Video &&
-                                      m->kind != qq::MediaKind::File)
-            activate(*m);
-    });
+    messages->viewport()->setMouseTracking(true);
     jump = new Action(Action::Down, "回到最新消息");
     jump->setParent(messages->viewport());
     jump->hide();
@@ -484,6 +479,25 @@ void Client::buildUi()
     composer = new QWidget;
     right->addWidget(composer);
     auto bottom = box(composer);
+    replyRow = row(bottom, 52);
+    replyButton = new ReplyButton;
+    replyButton->setFixedHeight(52);
+    replyButton->setCursor(Qt::PointingHandCursor);
+    replyButton->setToolTip("跳转到原消息");
+    replyRow->layout()->addWidget(replyButton);
+    auto dismissReply = new Action(Action::Close, "取消回复 (Esc)");
+    replyRow->layout()->addWidget(dismissReply);
+    replyRow->hide();
+    connect(replyButton, &QPushButton::clicked, this, [this] {
+        if (current && current->reply)
+            jumpToReply(*current->reply);
+    });
+    connect(dismissReply, &QPushButton::clicked, this, [this] {
+        if (current)
+            current->reply.reset();
+        updateComposer();
+        editor->setFocus();
+    });
     draftInfo = label({}, "hint");
     auto draftRow = row(bottom);
     draftRow->layout()->addWidget(draftInfo);
@@ -615,7 +629,10 @@ void Client::buildUi()
             toggleMenu(false);
         else if (header->currentIndex())
             close->click();
-        else
+        else if (current && current->reply) {
+            current->reply.reset();
+            updateComposer();
+        } else
             search->clear();
     });
     for (auto control : QList<QWidget *>{query, shade, draftInfo, messages->viewport()})
@@ -663,7 +680,6 @@ bool Client::eventFilter(QObject *o, QEvent *e)
         if (o == draftInfo && current) {
             current->attachment.clear();
             current->image = {};
-            current->reply.reset();
             updateComposer();
             return true;
         }
@@ -675,24 +691,66 @@ bool Client::eventFilter(QObject *o, QEvent *e)
             return true;
         }
     }
-    if (o == messages->viewport() && e->type() == QEvent::MouseButtonDblClick) {
-        auto mouse = static_cast<QMouseEvent *>(e);
-        if (mouse->button() == Qt::LeftButton &&
-            messages->indexAt(mouse->position().toPoint()).data(Rows::File).isValid())
-            skipFileRelease = true;
+    if (o == messages->viewport() && e->type() == QEvent::MouseMove) {
+        const auto point = static_cast<QMouseEvent *>(e)->position().toPoint();
+        auto index = messages->indexAt(point);
+        const bool link = index.isValid() && messageRows->quoteBox(index).contains(point);
+        messages->viewport()->setCursor(link ? Qt::PointingHandCursor : Qt::ArrowCursor);
     }
-    if (o == messages->viewport() && e->type() == QEvent::MouseButtonRelease) {
-        if (std::exchange(skipFileRelease, false))
-            return false;
+    if (o == messages->viewport() && e->type() == QEvent::MouseButtonPress) {
+        skipMessageRelease = false;
         auto mouse = static_cast<QMouseEvent *>(e);
         const auto point = mouse->position().toPoint();
         auto index = messages->indexAt(point);
-        if (mouse->button() == Qt::LeftButton &&
-            (index.data(Rows::Voice).isValid() || index.data(Rows::Video).toBool() ||
-             index.data(Rows::File).isValid()) &&
-            messageRows->hitBox(index).contains(point)) {
-            if (auto m = messageAt(messages->item(index.row())))
-                activate(*m);
+        pressedQuote =
+            mouse->button() == Qt::LeftButton && messageRows->quoteBox(index).contains(point)
+                ? index.data(Rows::Id).toULongLong()
+                : 0;
+    }
+    if (o == messages->viewport() && e->type() == QEvent::MouseButtonDblClick) {
+        auto mouse = static_cast<QMouseEvent *>(e);
+        const auto point = mouse->position().toPoint();
+        auto index = messages->indexAt(point);
+        if (mouse->button() == Qt::LeftButton && index.isValid()) {
+            skipMessageRelease = true;
+            auto m = messageAt(messages->item(index.row()));
+            const auto box = messageRows->hitBox(index);
+            if (!m || (index.data(Rows::Day).isValid() && point.y() < box.top()) ||
+                messageRows->quoteBox(index).contains(point))
+                return true;
+            // Only the actual attachment consumes a double-click. The blank
+            // space on either side of its bubble belongs to the message row.
+            if (box.contains(point) && (m->kind != qq::MediaKind::NoMedia || !m->forward.empty())) {
+                if (m->kind == qq::MediaKind::Image || m->kind == qq::MediaKind::Sticker ||
+                    !m->forward.empty())
+                    activate(*m);
+            } else
+                beginReply(*m);
+            return true;
+        }
+    }
+    if (o == messages->viewport() && e->type() == QEvent::MouseButtonRelease) {
+        if (std::exchange(skipMessageRelease, false))
+            return true;
+        auto mouse = static_cast<QMouseEvent *>(e);
+        const auto point = mouse->position().toPoint();
+        auto index = messages->indexAt(point);
+        const auto pressed = std::exchange(pressedQuote, Id(0));
+        if (mouse->button() == Qt::LeftButton && index.isValid()) {
+            if (messageRows->quoteBox(index).contains(point)) {
+                if (pressed && pressed == index.data(Rows::Id).toULongLong()) {
+                    if (auto m = messageAt(messages->item(index.row())); m && m->reply)
+                        jumpToReply(*m->reply);
+                }
+                return true;
+            }
+            if (!pressed &&
+                (index.data(Rows::Voice).isValid() || index.data(Rows::Video).toBool() ||
+                 index.data(Rows::File).isValid()) &&
+                messageRows->hitBox(index).contains(point)) {
+                if (auto m = messageAt(messages->item(index.row())))
+                    activate(*m);
+            }
         }
     }
     if (o == messages->viewport() &&
@@ -721,6 +779,7 @@ void Client::updateState(State next, QString text)
     stateText->setText(text);
     if (next == State::SignedOut) {
         logged = false;
+        pendingReplyJump.reset();
         resolving.clear();
         for (auto id : std::as_const(downloading))
             downloads.cancel(id);
@@ -869,9 +928,12 @@ void Client::bind()
         auto &c = chat({id, type});
         c.history.finish(next, !error.empty(), false);
         if (current == &c) {
-            if (!error.empty())
-                report("历史消息加载失败，请重试");
             schedule();
+            if (!error.empty()) {
+                pendingReplyJump.reset();
+                report("历史消息加载失败，请重试");
+            } else if (pendingReplyJump)
+                continueReplyJump();
         }
     };
     api.onMessage = [this](Id id, int type, Id sender, qint64 time, const auto &name,
@@ -1036,6 +1098,9 @@ void Client::select(Chat *c)
     if (!c)
         return;
     if (current != c) {
+        pendingReplyJump.reset();
+        pressedQuote = 0;
+        messageRows->highlight(0);
         stopAudio();
         mediaRows.clear();
         syncMovies();
@@ -1176,9 +1241,15 @@ void Client::updateComposer()
     }
     lock->setVisible(locked());
     composer->setVisible(!locked());
+    replyRow->setVisible(c.reply.has_value());
+    if (c.reply) {
+        indexReplies();
+        const auto preview = describeReply(*c.reply);
+        replyButton->display(preview,
+                             preview.thumbnail.isEmpty() ? QPixmap{} : picture(preview.thumbnail));
+    }
     const QString desc = !c.attachment.isEmpty() ? QFileInfo(c.attachment).fileName()
                          : !c.image.isNull()     ? "剪贴板图片"
-                         : c.reply               ? "回复：" + str(c.reply->text)
                                                  : QString{};
     draftInfo->setVisible(!desc.isEmpty());
     asFile->setVisible(!c.attachment.isEmpty());
@@ -1189,7 +1260,7 @@ void Client::updateComposer()
     draftInfo->setText(draftInfo->fontMetrics().elidedText(desc.simplified(), Qt::ElideMiddle,
                                                            qMax(70, panel->width() - 300)) +
                        size + "   ×");
-    draftInfo->setToolTip("点击取消附件或回复");
+    draftInfo->setToolTip("点击取消附件");
     send->setEnabled(writable() && (!editor->toPlainText().trimmed().isEmpty() ||
                                     !c.attachment.isEmpty() || !c.image.isNull()));
 }
@@ -1199,6 +1270,7 @@ void Client::redrawMessages()
         return;
     auto &c = *current;
     auto &items = c.messages;
+    indexReplies();
     auto scroll = messages->verticalScrollBar();
     const bool bottom = toBottom || scroll->value() >= scroll->maximum() - 3;
     const int distance = scroll->maximum() - scroll->value();
@@ -1249,7 +1321,7 @@ void Client::redrawMessages()
             row->setData(Rows::Avatar, avatarKey(m.sender, false));
         }
         if (m.reply)
-            row->setData(Rows::Quote, str(m.reply->text));
+            row->setData(Rows::Quote, QVariant::fromValue(describeReply(*m.reply)));
         auto text = str(m.text);
         if (m.kind == qq::MediaKind::Voice) {
             row->setData(Rows::Voice, m.voiceSeconds);
@@ -1472,6 +1544,169 @@ Client::Message *Client::messageAt(QListWidgetItem *item)
             return &m;
     return nullptr;
 }
+void Client::beginReply(const Message &m)
+{
+    if (!writable() || m.recalled)
+        return;
+    if (m.pending || m.failed || (!m.seq && !m.serverId)) {
+        report("该消息尚未确认，暂时无法回复");
+        return;
+    }
+    const bool atBottom =
+        messages->verticalScrollBar()->value() == messages->verticalScrollBar()->maximum();
+    current->reply = qq::ReplyQuote{m.seq, m.sender, m.serverId, m.senderUid,
+                                    str(m.text).left(80).toStdString()};
+    if (atBottom)
+        schedule(true);
+    updateComposer();
+    editor->setFocus();
+}
+
+void Client::indexReplies()
+{
+    byServer.clear();
+    bySequence.clear();
+    for (int n = 0; n < int(current->messages.size()); ++n) {
+        const auto &m = current->messages[n];
+        if (m.serverId)
+            byServer.insert(m.serverId, n);
+        if (m.seq)
+            bySequence.insert(m.seq, n);
+    }
+}
+
+int Client::replyTarget(const qq::ReplyQuote &quote) const
+{
+    // A direct chat may contain the same sequence in both directions.
+    auto lookup = [&](const auto &map, Id key, bool byId) {
+        if (!key)
+            return -1;
+        int found = -1;
+        for (auto it = map.constFind(key); it != map.cend() && it.key() == key; ++it) {
+            const auto &m = current->messages.at(it.value());
+            if (quote.sender && m.sender != quote.sender)
+                continue;
+            if (!quote.senderUid.empty() && !m.senderUid.empty() && quote.senderUid != m.senderUid)
+                continue;
+            if (!byId && quote.messageId && quote.messageId != quote.sequence && m.serverId &&
+                m.serverId != quote.messageId)
+                continue;
+            if (found >= 0)
+                return -1;
+            found = it.value();
+        }
+        return found;
+    };
+    const int exact = lookup(byServer, quote.messageId, true);
+    if (exact >= 0)
+        return exact;
+    return lookup(bySequence, quote.sequence, false);
+}
+
+ReplyPreview Client::describeReply(const qq::ReplyQuote &quote) const
+{
+    ReplyPreview preview;
+    const int index = replyTarget(quote);
+    const Message *source = index >= 0 ? &current->messages[index] : nullptr;
+    auto sender = source ? source->sender : quote.sender;
+    if (!sender && byUid.contains(quote.senderUid))
+        sender = byUid.at(quote.senderUid);
+    if ((source && source->outgoing) || (sender && sender == self))
+        preview.author = "我";
+    else if (source && !source->name.isEmpty())
+        preview.author = source->name;
+    else if (!current->isGroup() && sender == current->key.first)
+        preview.author = current->name;
+    else if (auto contact = contacts.find({sender, 166}); contact != contacts.end())
+        preview.author = contact->second.second;
+    if (preview.author.isEmpty())
+        preview.author = sender ? QString::number(sender) : QString("原消息");
+    preview.summary = str(quote.text).simplified();
+    if (source) {
+        using Media = qq::MediaKind;
+        if (source->recalled)
+            preview.summary = "消息已撤回";
+        else {
+            preview.media = source->kind != Media::NoMedia;
+            if (source->viewable())
+                preview.thumbnail = "m" + QString::number(source->uiId);
+            switch (source->kind) {
+            case Media::Image:
+                preview.summary = "图片";
+                break;
+            case Media::Sticker:
+                preview.summary = "动画表情";
+                break;
+            case Media::Video:
+                preview.summary = "视频";
+                break;
+            case Media::Voice:
+                preview.summary = "语音";
+                break;
+            case Media::File:
+                preview.summary = source->file.isEmpty() ? QString("文件") : source->file;
+                break;
+            default:
+                preview.summary = str(source->text).left(160).simplified();
+                break;
+            }
+        }
+    }
+    if (preview.summary.isEmpty())
+        preview.summary = "查看原消息";
+    return preview;
+}
+
+void Client::jumpToReply(const qq::ReplyQuote &quote)
+{
+    if (!current || !logged)
+        return;
+    pendingReplyJump = quote;
+    jumpPages = 0;
+    continueReplyJump();
+}
+
+void Client::continueReplyJump()
+{
+    if (!pendingReplyJump || !current || !logged)
+        return;
+    indexReplies();
+    const int index = replyTarget(*pendingReplyJump);
+    if (index >= 0) {
+        pendingReplyJump.reset();
+        if (hint->text() == "正在查找原消息…")
+            hint->hide();
+        const auto &target = current->messages[index];
+        if (target.recalled) {
+            report("原消息已撤回");
+            return;
+        }
+        refresh.stop();
+        toBottom = false;
+        redraw();
+        messages->scrollToItem(messages->item(index), QAbstractItemView::PositionAtCenter);
+        messageRows->highlight(target.uiId);
+        return;
+    }
+    using H = History::State;
+    if (current->history.state == H::Loading)
+        return;
+    if ((pendingReplyJump->sequence || pendingReplyJump->messageId) && jumpPages < 8 &&
+        state == State::Succeeded && current->history.state != H::Exhausted &&
+        current->history.state != H::Limited) {
+        ++jumpPages;
+        load(History::Trigger::Older);
+        if (current->history.state == H::Loading) {
+            if (jumpPages == 1)
+                report("正在查找原消息…");
+            return;
+        }
+    }
+    pendingReplyJump.reset();
+    report(state == State::Succeeded ? "未找到原消息，可加载更早的记录后重试"
+                                     : "网络断开，暂时无法查找原消息");
+}
+
 void Client::messageMenu(QPoint point)
 {
     if (!current)
@@ -1486,7 +1721,9 @@ void Client::messageMenu(QPoint point)
     auto source = current;
     QMenu menu(this);
     auto copy = menu.addAction("复制");
-    auto reply = writable() && !m.recalled ? menu.addAction("回复") : nullptr;
+    auto reply = writable() && !m.recalled && !m.pending && !m.failed && (m.seq || m.serverId)
+                     ? menu.addAction("回复")
+                     : nullptr;
     auto mention = writable() && current->isGroup() && !m.outgoing && !m.senderUid.empty()
                        ? menu.addAction("@ 提及")
                        : nullptr;
@@ -1509,10 +1746,7 @@ void Client::messageMenu(QPoint point)
     if (action == copy)
         QApplication::clipboard()->setText(str(m.text));
     else if (action == reply && writable()) {
-        current->reply = qq::ReplyQuote{m.seq, m.sender, m.serverId, m.senderUid,
-                                        str(m.text).left(80).toStdString()};
-        updateComposer();
-        editor->setFocus();
+        beginReply(m);
     } else if (action == mention && writable()) {
         const auto name = m.name.isEmpty() ? QString::number(m.sender) : m.name;
         current->mentions.push_back({m.sender, m.senderUid, name.toStdString()});

@@ -156,6 +156,78 @@ void Action::paintEvent(QPaintEvent *)
     }
 }
 
+int ReplyPreview::preferredWidth() const
+{
+    const auto authorWidth = QFontMetrics(fontAt(13, true)).horizontalAdvance(author);
+    const auto textWidth = QFontMetrics(fontAt(13)).horizontalAdvance(summary);
+    return qMax(76, qMax(authorWidth, textWidth) + 18 + (thumbnail.isEmpty() ? 0 : 39));
+}
+
+void ReplyPreview::paint(QPainter &p, QRect area, const QPixmap &pix) const
+{
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing);
+    QPainterPath clip;
+    clip.addRoundedRect(area, 5, 5);
+    p.setClipPath(clip, Qt::IntersectClip);
+    p.fillRect(area, QColor(107, 185, 245, 34));
+    p.fillRect(area.x(), area.y(), 3, area.height(), blue);
+    int left = area.x() + 10;
+    if (!thumbnail.isEmpty()) {
+        QRect target(left, area.center().y() - 15, 32, 32);
+        p.save();
+        QPainterPath frame;
+        frame.addRoundedRect(target, 4, 4);
+        p.setClipPath(frame, Qt::IntersectClip);
+        if (pix.isNull())
+            p.fillRect(target, QColor("#406282"));
+        else {
+            const int side = qMin(pix.width(), pix.height());
+            p.drawPixmap(target, pix,
+                         QRect((pix.width() - side) / 2, (pix.height() - side) / 2, side, side));
+        }
+        p.restore();
+        left += 39;
+    }
+    const int width = qMax(0, area.right() - left - 6);
+    p.setPen(QColor("#8cd2ff"));
+    p.setFont(fontAt(13, true));
+    p.drawText(left, area.y() + 16, p.fontMetrics().elidedText(author, Qt::ElideRight, width));
+    p.setFont(fontAt(13));
+    p.setPen(media ? blue : ink);
+    p.drawText(left, area.y() + 34, p.fontMetrics().elidedText(summary, Qt::ElideRight, width));
+    p.restore();
+}
+
+void ReplyButton::display(ReplyPreview value, QPixmap picture)
+{
+    preview = std::move(value);
+    pix = std::move(picture);
+    setAccessibleName("回复 " + preview.author + "：" + preview.summary);
+    update();
+}
+void ReplyButton::paintEvent(QPaintEvent *)
+{
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.setPen(QPen(blue, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.drawPolyline(QPolygon{{23, 13}, {16, 20}, {23, 27}});
+    QPainterPath arrow;
+    arrow.moveTo(16, 20);
+    arrow.cubicTo(29, 20, 34, 21, 34, 32);
+    p.drawPath(arrow);
+    preview.paint(p, QRect(46, 5, width() - 48, 42), pix);
+}
+
+void Rows::highlight(quint64 id)
+{
+    pulse.stop();
+    highlighted = id;
+    if (id)
+        pulse.start();
+    view->viewport()->update();
+}
+
 void Transcript::alignBottom()
 {
     const int available = contentsRect().height();
@@ -213,6 +285,12 @@ void Editor::insertFromMimeData(const QMimeData *data)
 Rows::Rows(QListWidget *v, bool history, Picture fetch)
     : QStyledItemDelegate(v), view(v), messages(history), picture(std::move(fetch))
 {
+    pulse.setDuration(1350);
+    pulse.setStartValue(0.0);
+    pulse.setKeyValueAt(.10, 1.0);
+    pulse.setKeyValueAt(.40, 1.0);
+    pulse.setEndValue(0.0);
+    connect(&pulse, &QVariantAnimation::valueChanged, this, [this] { view->viewport()->update(); });
     v->setItemDelegate(this);
     v->setMouseTracking(true);
     v->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -363,16 +441,19 @@ void Rows::drawVoice(QPainter &p, QRect rect, const QModelIndex &i) const
     p.restore();
 }
 
-int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) const
+int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit,
+                 QRect *quoteHit) const
 {
     const bool out = i.data(Out).toBool(), joined = i.data(Joined).toBool();
     const auto text = i.data(Preview).toString(), day = i.data(Day).toString();
-    const auto name = i.data(Sender).toString(), quote = i.data(Quote).toString();
+    const auto name = i.data(Sender).toString();
+    const auto quote = i.data(Quote).value<ReplyPreview>();
+    const bool quoted = i.data(Quote).isValid();
     const auto media = i.data(Media).toString(), stamp = i.data(Time).toString();
     const bool voice = i.data(Voice).isValid();
     const bool video = i.data(Video).toBool();
     const bool file = i.data(File).isValid();
-    const bool photo = !media.isEmpty() && text.isEmpty() && name.isEmpty() && quote.isEmpty();
+    const bool photo = !media.isEmpty() && text.isEmpty() && name.isEmpty() && !quoted;
     const int limit = qBound(128, r.width() - 112, 430);
     const QFont normal = fontAt(15), small = fontAt(12), bold = fontAt(14, true);
     const bool sent = i.data(Sent).toBool();
@@ -416,17 +497,19 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
     const int w =
         photo ? imageSize.width()
               : qMin(limit, std::max({78, textW, QFontMetrics(bold).horizontalAdvance(name) + 26,
-                                      quote.isEmpty() ? 0 : 240, imageSize.width() + 16,
-                                      voice ? 246 : 0, file ? 344 : 0}));
+                                      quoted ? quote.preferredWidth() + 20 : 0,
+                                      imageSize.width() + 16, voice ? 246 : 0, file ? 344 : 0}));
     const int y = (joined ? 2 : 8) + (day.isEmpty() ? 0 : 36);
     const int x = out ? r.width() - w - 16 : (!i.data(Avatar).toString().isEmpty() ? 58 : 16);
     int top = y + (photo ? 0 : 8);
     const int nameY = top;
     if (!name.isEmpty())
         top += 21;
-    const int quoteY = top;
-    if (!quote.isEmpty())
-        top += 31;
+    const QRect quoteArea = quoted ? QRect(x + 10, top, w - 20, 42) : QRect{};
+    if (quoteHit)
+        *quoteHit = quoteArea;
+    if (quoted)
+        top += quoteArea.height() + 5;
     const QRect image(x + (w - imageSize.width()) / 2, top, imageSize.width(), imageSize.height());
     if (!media.isEmpty())
         top += image.height() + (photo ? 0 : 5);
@@ -452,6 +535,10 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
         p->setPen(ink);
         p->drawText(pill, Qt::AlignCenter, day);
     }
+    if (highlighted && i.data(Id).toULongLong() == highlighted &&
+        pulse.state() == QAbstractAnimation::Running)
+        p->fillRect(0, y - 1, r.width(), h + 2,
+                    QColor(65, 146, 212, qRound(85 * pulse.currentValue().toReal())));
     if (!out && i.data(Last).toBool() && x == 58)
         avatar(*p, {10, y + h - 36, 36, 36}, i);
     p->setPen(Qt::NoPen);
@@ -469,14 +556,9 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
         p->setPen(blue);
         p->drawText(x + 12, nameY + 15, p->fontMetrics().elidedText(name, Qt::ElideRight, w - 24));
     }
-    if (!quote.isEmpty()) {
-        p->fillRect(x + 10, quoteY, w - 20, 26, QColor(99, 177, 240, 32));
-        p->fillRect(x + 10, quoteY, 3, 26, blue);
-        p->setFont(small);
-        p->setPen(blue);
-        p->drawText(x + 19, quoteY + 17,
-                    p->fontMetrics().elidedText(quote.simplified(), Qt::ElideRight, w - 32));
-    }
+    if (quoted)
+        quote.paint(*p, quoteArea,
+                    quote.thumbnail.isEmpty() ? QPixmap{} : picture(quote.thumbnail));
     if (!media.isEmpty()) {
         const auto pix = picture(media);
         p->save();
@@ -544,5 +626,14 @@ QRect Rows::hitBox(const QModelIndex &i) const
 {
     QRect box;
     bubble(nullptr, view->viewport()->rect(), i, &box);
+    return box.translated(view->visualRect(i).topLeft());
+}
+
+QRect Rows::quoteBox(const QModelIndex &i) const
+{
+    if (!i.data(Quote).isValid())
+        return {};
+    QRect box;
+    bubble(nullptr, view->viewport()->rect(), i, nullptr, &box);
     return box.translated(view->visualRect(i).topLeft());
 }

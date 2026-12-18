@@ -37,6 +37,25 @@ class Action final : public QPushButton
     void paintEvent(QPaintEvent *) override;
 };
 
+struct ReplyPreview {
+    QString author, summary, thumbnail;
+    bool media = false;
+    int preferredWidth() const;
+    void paint(QPainter &, QRect, const QPixmap &) const;
+};
+Q_DECLARE_METATYPE(ReplyPreview)
+
+class ReplyButton final : public QPushButton
+{
+  public:
+    void display(ReplyPreview value, QPixmap picture);
+
+  private:
+    void paintEvent(QPaintEvent *) override;
+    ReplyPreview preview;
+    QPixmap pix;
+};
+
 class Transcript final : public QListWidget
 {
   public:
@@ -92,6 +111,8 @@ class Rows final : public QStyledItemDelegate
     };
     void setPlayback(quint64 id, bool loading, bool playing, qint64 position, qint64 duration);
     QRect hitBox(const QModelIndex &index) const;
+    QRect quoteBox(const QModelIndex &index) const;
+    void highlight(quint64 id);
     using Picture = std::function<QPixmap(const QString &)>;
     Rows(QListWidget *view, bool messages, Picture picture);
     QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override;
@@ -104,7 +125,10 @@ class Rows final : public QStyledItemDelegate
         qint64 position, duration;
     } playback{};
     void drawVoice(QPainter &, QRect, const QModelIndex &) const;
-    int bubble(QPainter *, const QRect &, const QModelIndex &, QRect *hit = nullptr) const;
+    int bubble(QPainter *, const QRect &, const QModelIndex &, QRect *hit = nullptr,
+               QRect *quoteHit = nullptr) const;
+    QVariantAnimation pulse;
+    quint64 highlighted = 0;
     void avatar(QPainter &, QRect, const QModelIndex &) const;
     QListWidget *view;
     bool messages;

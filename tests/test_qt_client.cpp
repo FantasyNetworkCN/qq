@@ -361,6 +361,100 @@ struct ClientTest {
         api.onFileSent(upload, 102, 82, "原图.png", 64, "id", "uuid", "hash", "md5", 201);
         check(c.tasks[upload].state == Transfer::State::Completed && !sent->pending,
               "upload receipt missing");
+        // The whole horizontal strip is a reply target, not just the bubble.
+        if (c.gallery)
+            c.gallery->close();
+        c.activateWindow();
+        QTest::qWait(60);
+        c.resize(1080, 720);
+        c.select(&c.chat({100, 82}));
+        auto post = [&](int seq, quint64 sender, QString text,
+                        qq::MediaKind kind = qq::MediaKind::NoMedia,
+                        std::optional<qq::ReplyQuote> reply = std::nullopt) {
+            api.onMessage(100, 82, sender, now - 600 + seq, "设计讨论组",
+                          sender == 42 ? "夏天" : "我", text.toStdString(), sender == 12345678,
+                          true, kind, kind == qq::MediaKind::Image ? "local" : "", "", false, false,
+                          seq, {}, reply, {}, 0, {}, {}, {}, {}, {}, {}, 1000 + seq, 0, 0, 0);
+        };
+        post(1, 42, "第一条原消息");
+        for (int n = 2; n <= 15; ++n)
+            post(n, 42, QString("消息 %1").arg(n));
+        post(16, 42, "[图片]", qq::MediaKind::Image);
+        const auto key = "m" + QString::number(c.current->messages.back().uiId);
+        QPixmap thumb(240, 130);
+        thumb.fill(QColor("#447aa1"));
+        c.images.insert(key, new QPixmap(thumb), 128);
+        post(17, 12345678, "收到", qq::MediaKind::NoMedia,
+             qq::ReplyQuote{16, 42, 1016, {}, "[图片]"});
+        post(18, 12345678, "稍后确认", qq::MediaKind::NoMedia,
+             qq::ReplyQuote{1, 42, 1001, {}, "第一条原消息"});
+        c.schedule(true);
+        QTest::qWait(100);
+        auto viewport = c.messages->viewport();
+        auto quoteAt = [&](int n) {
+            return c.messageRows->quoteBox(c.messages->model()->index(n, 0));
+        };
+        auto previewData = c.messages->item(16)->data(Rows::Quote).value<ReplyPreview>();
+        check(previewData.author == "夏天" && previewData.summary == "图片" &&
+                  previewData.thumbnail == key,
+              "photo reply lost thumbnail");
+        auto lastBox = c.messageRows->hitBox(c.messages->model()->index(17, 0));
+        check(lastBox.left() > 30, "outgoing bubble alignment");
+        c.editor->setPlainText("草稿不丢失");
+        QTest::mouseDClick(viewport, Qt::LeftButton, {}, QPoint(12, lastBox.center().y()));
+        QTest::qWait(60);
+        check(c.current->reply && c.current->reply->sequence == 18 && c.replyRow->isVisible(),
+              "full width reply ignored");
+        c.messages->scrollToBottom();
+        QTest::qWait(50);
+        capture("replies");
+        QTest::keyClick(c.editor, Qt::Key_Escape);
+        check(!c.current->reply && c.editor->toPlainText() == "草稿不丢失", "Esc lost the draft");
+        QTest::qWait(60);
+        c.messages->scrollToBottom();
+        const auto quotePoint = quoteAt(17).center();
+        check(viewport->rect().contains(quotePoint), "quote not visible");
+        QTest::mouseClick(viewport, Qt::LeftButton, {}, quotePoint);
+        QTest::qWait(200);
+        check(c.messages->visualItemRect(c.messages->item(0)).intersects(viewport->rect()),
+              "quote did not jump");
+        capture("jump-highlight");
+        QTest::mouseDClick(
+            viewport, Qt::LeftButton, {},
+            QPoint(viewport->width() - 5,
+                   c.messageRows->hitBox(c.messages->model()->index(0, 0)).center().y()));
+        check(c.current->reply && c.current->reply->sender == 42, "incoming row reply failed");
+        c.current->reply.reset();
+        c.updateComposer();
+        c.messages->scrollToBottom();
+        QTest::qWait(60);
+        auto imageBox = c.messageRows->hitBox(c.messages->model()->index(15, 0));
+        QTest::mouseDClick(viewport, Qt::LeftButton, {}, imageBox.center());
+        check(c.gallery && !c.current->reply, "photo double click did not open the viewer");
+        c.gallery->close();
+        QTest::mouseDClick(viewport, Qt::LeftButton, {},
+                           QPoint(viewport->width() - 8, imageBox.center().y()));
+        check(c.current->reply && c.current->reply->sequence == 16,
+              "photo whitespace did not reply");
+        c.current->reply.reset();
+        c.updateComposer();
+        c.current->history.state = qq::ui::ChatHistory::State::Ready;
+        c.current->history.cursor = qq::HistoryCursor{10, 0};
+        c.jumpToReply({50, 42, 1050, {}, "更早的消息"});
+        check(c.pendingReplyJump && c.current->history.state == qq::ui::ChatHistory::State::Loading,
+              "missing source did not load history");
+        api.onHistoryDone(100, 82, {5, 0}, {});
+        check(c.jumpPages == 2, "stopped looking after one page");
+        api.onMessage(100, 82, 42, now - 800, "设计讨论组", "夏天", "更早的消息", false, true,
+                      qq::MediaKind::NoMedia, {}, {}, false, false, 50, {}, std::nullopt, {}, 0, {},
+                      {}, {}, {}, {}, {}, 1050, 0, 0, 0);
+        api.onHistoryDone(100, 82, {}, {});
+        check(!c.pendingReplyJump &&
+                  c.messages->visualItemRect(c.messages->item(0)).intersects(viewport->rect()),
+              "history jump failed");
+        c.jumpToReply({999, 42, {}, {}, {}});
+        check(!c.pendingReplyJump && c.hint->text().contains("未找到"),
+              "missing quote silently ignored");
         api.onState(State::SignedOut, "账号已被强制下线");
         check(c.pages->currentWidget() == c.signedOut && !c.writable(), "signout not terminal");
         capture("signedout");
