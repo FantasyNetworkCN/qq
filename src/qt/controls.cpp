@@ -1,0 +1,349 @@
+#include "controls.h"
+#include <QAbstractTextDocumentLayout>
+#include <QKeyEvent>
+#include <QMimeData>
+#include <QPainterPath>
+#include <QScrollBar>
+#include <QTextBlock>
+#include <QTextDocument>
+#include <QTimer>
+
+namespace
+{
+const QColor ink("#f2f6fa"), muted("#99afc3"), blue("#62bcff");
+QFont fontAt(int px, bool bold = false)
+{
+    QFont f;
+    f.setPixelSize(px);
+    f.setBold(bold);
+    return f;
+}
+} // namespace
+
+Action::Action(Symbol icon, const QString &name) : symbol(icon)
+{
+    setAccessibleName(name);
+    setToolTip(name);
+    setCursor(Qt::PointingHandCursor);
+    setFixedSize(44, 44);
+    hover.setDuration(145);
+    hover.setStartValue(0.0);
+    hover.setEndValue(1.0);
+    hover.setEasingCurve(QEasingCurve::OutCubic);
+    connect(&hover, &QVariantAnimation::valueChanged, this, [this] { update(); });
+}
+void Action::enterEvent(QEnterEvent *e)
+{
+    QPushButton::enterEvent(e);
+    hover.setDirection(QAbstractAnimation::Forward);
+    hover.start();
+}
+void Action::leaveEvent(QEvent *e)
+{
+    QPushButton::leaveEvent(e);
+    hover.setDirection(QAbstractAnimation::Backward);
+    hover.start();
+}
+void Action::paintEvent(QPaintEvent *)
+{
+    QPainter p(this);
+    p.setRenderHint(QPainter::Antialiasing);
+    p.translate(width() / 2, height() / 2);
+    const auto t = hover.currentValue().toDouble();
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(136, 190, 232, isDown() ? 64 : hasFocus() ? 44 : int(30 * t)));
+    p.drawEllipse(QPoint(0, 0), 19, 19);
+    const auto color = !isEnabled() ? QColor("#52687c") : symbol == Send || t > .45 ? blue : muted;
+    p.setPen(QPen(color, 2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    const auto scale = isDown() ? .87 : 1.0 + .09 * t;
+    p.scale(scale, scale);
+    switch (symbol) {
+    case Menu:
+        for (int y : {-6, 0, 6})
+            p.drawLine(-9, y, 9, y);
+        break;
+    case Search:
+        p.drawEllipse(QPoint(-2, -2), 7, 7);
+        p.drawLine(3, 3, 9, 9);
+        break;
+    case Send: {
+        p.translate(t, -t);
+        p.setBrush(color);
+        p.setPen(Qt::NoPen);
+        p.drawPolygon(QPolygonF{{-10, -10}, {12, 0}, {-10, 10}, {-8, 2}, {4, 0}, {-8, -2}});
+        break;
+    }
+    case Attach: {
+        p.rotate(42 + 10 * t);
+        QPainterPath path;
+        path.moveTo(-7, -5);
+        path.lineTo(-7, 5);
+        path.cubicTo(-7, 14, 7, 14, 7, 5);
+        path.lineTo(7, -7);
+        path.cubicTo(7, -13, -2, -13, -2, -7);
+        path.lineTo(-2, 5);
+        path.cubicTo(-2, 8, 3, 8, 3, 5);
+        path.lineTo(3, -5);
+        p.drawPath(path);
+        break;
+    }
+    case Down:
+    case Back:
+    case Next:
+        if (symbol != Down)
+            p.rotate(symbol == Back ? 90 : -90);
+        p.drawLine(-7, -3, 0, 4);
+        p.drawLine(0, 4, 7, -3);
+        break;
+    case Close:
+        p.rotate(12 * t);
+        p.drawLine(-6, -6, 6, 6);
+        p.drawLine(-6, 6, 6, -6);
+        break;
+    case Refresh:
+        p.rotate(75 * t);
+        p.drawArc(-8, -8, 16, 16, 0, 290 * 16);
+        p.drawLine(8, 0, 8, -6);
+        p.drawLine(8, 0, 2, 0);
+        break;
+    case Smile:
+        p.drawEllipse(QPoint(), 10, 10);
+        p.drawPoint(-3, -3);
+        p.drawPoint(3, -3);
+        p.drawArc(-5, -5, 10, 10, 210 * 16, 120 * 16);
+        break;
+    }
+}
+
+void Transcript::alignBottom()
+{
+    const int available = contentsRect().height();
+    int used = 0;
+    for (int n = 0; n < count() && used < available; ++n)
+        used += sizeHintForRow(n);
+    const int top = qMax(0, available - used - 10);
+    if (viewportMargins().top() != top)
+        setViewportMargins(0, top, 0, 0);
+}
+void Transcript::resizeEvent(QResizeEvent *event)
+{
+    QListWidget::resizeEvent(event);
+    QTimer::singleShot(0, this, &Transcript::alignBottom);
+}
+
+Editor::Editor()
+{
+    setPlaceholderText("输入消息…");
+    setTabChangesFocus(true);
+    setFixedHeight(44);
+    setObjectName("editor");
+    setAcceptDrops(true);
+    connect(document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged, this,
+            [this](QSizeF) {
+                int lines = 0;
+                for (auto block = document()->begin(); block.isValid() && lines < 7;
+                     block = block.next())
+                    lines += qMax(1, block.lineCount());
+                setFixedHeight(qBound(44, lines * fontMetrics().lineSpacing() + 22, 142));
+            });
+}
+void Editor::keyPressEvent(QKeyEvent *e)
+{
+    if ((e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter) && !e->modifiers()) {
+        if (submit)
+            submit();
+        return;
+    }
+    QPlainTextEdit::keyPressEvent(e);
+}
+bool Editor::canInsertFromMimeData(const QMimeData *data) const
+{
+    return data->hasImage() || data->hasUrls() || QPlainTextEdit::canInsertFromMimeData(data);
+}
+void Editor::insertFromMimeData(const QMimeData *data)
+{
+    if (attach && (data->hasImage() || (data->hasUrls() && !data->urls().empty() &&
+                                        data->urls().first().isLocalFile())))
+        attach(data);
+    else
+        QPlainTextEdit::insertFromMimeData(data);
+}
+
+Rows::Rows(QListWidget *v, bool history, Picture fetch)
+    : QStyledItemDelegate(v), view(v), messages(history), picture(std::move(fetch))
+{
+    v->setItemDelegate(this);
+    v->setMouseTracking(true);
+    v->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    v->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    v->verticalScrollBar()->setSingleStep(38);
+    v->setResizeMode(QListView::Adjust);
+}
+void Rows::avatar(QPainter &p, QRect box, const QModelIndex &i) const
+{
+    auto pix = picture(i.data(Avatar).toString());
+    const auto name = i.data(Name).toString();
+    p.save();
+    QPainterPath clip;
+    clip.addEllipse(box);
+    p.setClipPath(clip, Qt::IntersectClip);
+    if (!pix.isNull())
+        p.drawPixmap(box, pix);
+    else {
+        const QColor colors[] = {0x407caf, 0x4a8879, 0x8a64ac, 0xb05673, 0x566caf, 0x9e7247};
+        p.fillRect(box, colors[qHash(name) % 6]);
+        p.setFont(fontAt(17, true));
+        p.setPen(ink);
+        p.drawText(box, Qt::AlignCenter, name.left(1).toUpper());
+    }
+    p.restore();
+}
+QSize Rows::sizeHint(const QStyleOptionViewItem &, const QModelIndex &i) const
+{
+    const int w = view->viewport()->width();
+    return {w, messages ? bubble(nullptr, {0, 0, w, 0}, i) : 62};
+}
+void Rows::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex &i) const
+{
+    p->save();
+    p->setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+    p->setClipRect(opt.rect);
+    p->translate(opt.rect.topLeft());
+    const int w = opt.rect.width();
+    if (messages) {
+        bubble(p, {0, 0, w, 0}, i);
+        p->restore();
+        return;
+    }
+    const bool active = opt.state & QStyle::State_Selected;
+    if (active || (opt.state & QStyle::State_MouseOver))
+        p->fillRect(0, 0, w, 62, active ? QColor("#2b5278") : QColor("#202e3c"));
+    avatar(*p, {10, 8, 46, 46}, i);
+    auto line = [&](QString text, int y, int right, QFont f, QColor color) {
+        p->setFont(f);
+        p->setPen(color);
+        p->drawText(
+            67, y,
+            p->fontMetrics().elidedText(text.simplified(), Qt::ElideRight, qMax(0, right - 67)));
+    };
+    auto date = i.data(Time).toString();
+    const QColor secondary = active ? QColor("#dfedff") : muted;
+    p->setFont(fontAt(12));
+    p->setPen(secondary);
+    int right = w - 12 - p->fontMetrics().horizontalAdvance(date);
+    p->drawText(right, 23, date);
+    line(i.data(Name).toString(), 24, right - 7, fontAt(15, true), ink);
+    right = w - 12;
+    if (int n = i.data(Badge).toInt()) {
+        const auto text = n > 999 ? QString("999+") : QString::number(n);
+        const int bw = qMax(20, p->fontMetrics().horizontalAdvance(text) + 11);
+        p->setPen(Qt::NoPen);
+        p->setBrush(i.data(Muted).toBool() ? QColor("#54697b") : QColor("#338fcb"));
+        p->drawRoundedRect(right - bw, 33, bw, 20, 10, 10);
+        p->setPen(Qt::white);
+        p->drawText(QRect{right - bw, 33, bw, 20}, Qt::AlignCenter, text);
+        right -= bw + 6;
+    } else if (i.data(Pin).toBool()) {
+        p->save();
+        p->translate(right - 7, 43);
+        p->rotate(35);
+        p->setPen(QPen(secondary, 1.6));
+        p->drawLine(0, 1, 0, 7);
+        p->setBrush(secondary);
+        p->drawPolygon(QPolygon{{-3, -6}, {3, -6}, {2, -1}, {5, 1}, {-5, 1}, {-2, -1}});
+        p->restore();
+        right -= 20;
+    }
+    line(i.data(Preview).toString(), 48, right, fontAt(14),
+         i.data(Draft).toBool() ? QColor("#ffa292") : secondary);
+    p->restore();
+}
+
+int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i) const
+{
+    const bool out = i.data(Out).toBool(), joined = i.data(Joined).toBool();
+    const auto text = i.data(Preview).toString(), day = i.data(Day).toString();
+    const auto name = i.data(Sender).toString(), quote = i.data(Quote).toString();
+    const auto media = i.data(Media).toString(), stamp = i.data(Time).toString();
+    const int limit = qBound(128, r.width() - 112, 430);
+    const QFont normal = fontAt(15), small = fontAt(12), bold = fontAt(14, true);
+    const int flags = Qt::TextWordWrap | Qt::TextWrapAnywhere | Qt::AlignLeft | Qt::AlignTop;
+    QFontMetrics fm(normal);
+    const int tw = QFontMetrics(small).horizontalAdvance(stamp) + 10;
+    const auto bounds = fm.boundingRect({0, 0, limit - 24, 100000}, flags, text);
+    int w = qMin(limit, std::max({96, bounds.width() + 24 + tw,
+                                  QFontMetrics(bold).horizontalAdvance(name) + 26,
+                                  quote.isEmpty() ? 0 : 240, media.isEmpty() ? 0 : 228}));
+    const int y = (joined ? 2 : 8) + (day.isEmpty() ? 0 : 36);
+    const int x = out ? r.width() - w - 16 : (!i.data(Avatar).toString().isEmpty() ? 58 : 16);
+    int top = y + 8;
+    const int nameY = top;
+    if (!name.isEmpty())
+        top += 20;
+    const int quoteY = top;
+    if (!quote.isEmpty())
+        top += 31;
+    const int mediaY = top;
+    if (!media.isEmpty())
+        top += 150;
+    const int textH = text.isEmpty() ? 0 : bounds.height();
+    const bool extra = !textH || bounds.width() + tw + 24 > w;
+    const int h = top - y + textH + 8 + (extra ? 15 : 0);
+    if (!p)
+        return y + h;
+    if (!day.isEmpty()) {
+        p->setFont(small);
+        const int dw = p->fontMetrics().horizontalAdvance(day) + 26;
+        QRect pill((r.width() - dw) / 2, 9, dw, 24);
+        p->setPen(Qt::NoPen);
+        p->setBrush(QColor("#263a4e"));
+        p->drawRoundedRect(pill, 12, 12);
+        p->setPen(ink);
+        p->drawText(pill, Qt::AlignCenter, day);
+    }
+    if (!out && i.data(Last).toBool() && x == 58)
+        avatar(*p, {10, y + h - 36, 36, 36}, i);
+    p->setPen(Qt::NoPen);
+    p->setBrush(QColor(i.data(Hit).toBool() ? "#4c718e" : out ? "#2b5278" : "#1b2938"));
+    p->drawRoundedRect(x, y, w, h, 11, 11);
+    if (i.data(Last).toBool()) {
+        int edge = out ? x + w : x;
+        p->drawPolygon(QPolygon{{edge + (out ? -12 : 12), y + h},
+                                {edge + (out ? 5 : -5), y + h},
+                                {edge + (out ? -1 : 1), y + h - 13}});
+    }
+    if (!name.isEmpty()) {
+        p->setFont(bold);
+        p->setPen(blue);
+        p->drawText(x + 12, nameY + 14, p->fontMetrics().elidedText(name, Qt::ElideRight, w - 24));
+    }
+    if (!quote.isEmpty()) {
+        p->fillRect(x + 10, quoteY, w - 20, 26, QColor(99, 177, 240, 32));
+        p->fillRect(x + 10, quoteY, 3, 26, blue);
+        p->setFont(small);
+        p->setPen(blue);
+        p->drawText(x + 19, quoteY + 17,
+                    p->fontMetrics().elidedText(quote.simplified(), Qt::ElideRight, w - 32));
+    }
+    if (!media.isEmpty()) {
+        auto pix = picture(media);
+        QRect target(x + 8, mediaY, w - 16, 144);
+        if (pix.isNull()) {
+            p->setPen(muted);
+            p->drawText(target, Qt::AlignCenter, "图片加载中…");
+        } else {
+            auto size = pix.size().scaled(target.size(), Qt::KeepAspectRatio);
+            QRect image({}, size);
+            image.moveCenter(target.center());
+            p->drawPixmap(image, pix);
+        }
+    }
+    p->setFont(normal);
+    p->setPen(ink);
+    p->drawText(QRect{x + 12, top, w - 24, textH}, flags, text);
+    p->setFont(small);
+    p->setPen(i.data(Failed).toBool() ? QColor("#ffb4ab") : out ? QColor("#b1d7fb") : muted);
+    p->drawText(x + w - tw, y + h - 7, stamp);
+    return y + h;
+}

@@ -13,7 +13,7 @@
 
 namespace qq::ui {
 
-// Fetches assets off both the X11 and QQ protocol threads. The UI requests
+// Fetches assets off both the Qt GUI and QQ protocol threads. The UI requests
 // only images it is about to draw; results never go through the protocol pipe.
 class ImageLoader
 {
@@ -24,6 +24,7 @@ public:
         Thumbnail,
         AnimatedThumbnail,
         VideoThumbnail,
+        Video,
         Preview
     };
     enum class Priority { Normal, VisibleSender };

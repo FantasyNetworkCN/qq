@@ -241,7 +241,7 @@ std::string VoiceAudio::prepare(const std::string &url,
     if (bytes.empty()) throw std::runtime_error("语音下载失败");
     const std::string_view audio(reinterpret_cast<const char *>(bytes.data()), bytes.size());
     // Older voice attachments can contain native AMR rather than SILK
-    // despite using the same filename extension. Let libmpv decode AMR.
+    // despite using the same filename extension. Let Qt Multimedia decode AMR.
     if (audio.starts_with("#!AMR\n") || audio.starts_with("#!AMR-WB\n")) {
         return writeTemporaryAudio(bytes);
     }

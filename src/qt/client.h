@@ -1,0 +1,134 @@
+#pragma once
+#include "controls.h"
+#include "login/qqloginapi.h"
+#include "protocol/qqwtlogin.h"
+#include "ui/chat_history.h"
+#include "ui/chat_search.h"
+#include "ui/desktop_notify.h"
+#include "ui/file_downloader.h"
+#include "ui/image_loader.h"
+#include <QMediaPlayer>
+#include "ui/voice_audio.h"
+#include <QCache>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPointer>
+#include <QPropertyAnimation>
+#include <QSocketNotifier>
+#include <QStackedWidget>
+#include <QTimer>
+#include <map>
+
+class Client : public QWidget
+{
+  public:
+    explicit Client(QWidget *parent = nullptr);
+    ~Client() override;
+    void start(bool resume);
+    static constexpr int Relogin = 42;
+
+  private:
+    friend struct ClientTest;
+    using Id = std::uint64_t;
+    using Key = std::pair<Id, int>;
+    using State = QqLoginApi::State;
+    using Loader = qq::ui::ImageLoader;
+    using History = qq::ui::ChatHistory;
+    struct Message {
+        Id uiId = 0, sender = 0, seq = 0, serverId = 0, random = 0, clientSeq = 0, size = 0;
+        qint64 time = 0;
+        std::string text, senderUid, url, download, fileId, uuid, hash, md5, forward;
+        QString name, file, status;
+        bool outgoing = false, recalled = false, pending = false, failed = false;
+        qq::MediaKind kind = qq::MediaKind::NoMedia;
+        std::optional<qq::ReplyQuote> reply;
+        std::vector<qq::FaceSpan> faces;
+        std::size_t bytes() const;
+    };
+    struct Chat {
+        Key key;
+        QString name, preview, draft, attachment;
+        std::string uid;
+        Id sequence = 0;
+        qint64 time = 0;
+        int unread = 0, pin = -1, role = 0;
+        bool muted = false, rolesRequested = false;
+        qq::wtlogin::GroupStatus group;
+        History history;
+        std::vector<Message> messages;
+        std::optional<qq::ReplyQuote> reply;
+        std::vector<qq::MentionTarget> mentions;
+        QImage image;
+        bool isGroup() const
+        {
+            return key.second == 82;
+        }
+    };
+    QqLoginApi api;
+    Loader loader;
+    qq::ui::DesktopNotifier notifications;
+    qq::ui::FileDownloader downloads;
+    qq::ui::VoiceAudio voice;
+    QMediaPlayer *audio = nullptr;
+    QPointer<QDialog> video;
+    Id self = 0, serial = 0, activeVoice = 0, previewId = 0;
+    std::size_t stored = 0;
+    State state = State::Starting;
+    std::map<Key, Chat> chats;
+    std::map<Key, std::pair<std::string, QString>> contacts;
+    std::map<std::string, Id> byUid;
+    std::vector<Chat *> visible;
+    Chat *current = nullptr;
+    QCache<QString, QPixmap> images{12 * 1024};
+    QHash<quint64, std::string> media;
+    QHash<quint64, QPointer<QPlainTextEdit>> forwards;
+    qq::ui::ChatSearch find;
+    int folder = 0;
+    bool logged = false, rebuilding = false, toBottom = false;
+    QTimer refresh;
+    QStackedWidget *pages, *header;
+    QWidget *login, *mainPage, *signedOut, *panel, *composer, *drawer, *shade, *notice;
+    QLabel *qr, *stateText, *title, *subtitle, *avatar, *reason, *account, *counter, *lock, *hint,
+        *noticeText, *empty, *draftInfo;
+    QLineEdit *search, *query;
+    QPushButton *retry, *older;
+    Action *send, *jump;
+    Editor *editor;
+    QListWidget *list;
+    Transcript *messages;
+    QSet<quint64> downloading;
+    void showVideo(const QUrl &source, QByteArray data = {});
+    void playVoice();
+    void stopAudio();
+    Message *messageAt(QListWidgetItem *item);
+    QPropertyAnimation *slide;
+    std::vector<QPushButton *> tabs;
+    void buildUi();
+    void bind();
+    void bindMedia();
+    void watch(int fd, std::function<void()> fn);
+    void updateState(State, QString);
+    void toggleMenu(bool);
+    void setFolder(int);
+    void select(Chat *);
+    Chat &chat(Key);
+    void load(History::Trigger trigger = History::Trigger::Automatic);
+    void schedule(bool bottom = false);
+    void redraw();
+    void redrawList();
+    void redrawMessages();
+    void updateComposer();
+    void locate(int step);
+    void insert(Chat &, Message);
+    void submit();
+    void stage(const QMimeData *);
+    void messageMenu(QPoint);
+    void activate(const Message &);
+    void showImage(QPixmap);
+    void report(QString);
+    bool locked() const;
+    bool writable() const;
+    QPixmap picture(const QString &key);
+    void resizeEvent(QResizeEvent *) override;
+    bool eventFilter(QObject *, QEvent *) override;
+};

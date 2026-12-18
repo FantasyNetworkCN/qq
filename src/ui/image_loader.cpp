@@ -37,7 +37,7 @@ bool ImageLoader::start()
 void ImageLoader::request(Key key, const std::string &url, Priority priority)
 {
     if (key.id == 0 || eventFd_ < 0) return;
-    const std::size_t lane = key.kind == Kind::Preview ? 2
+    const std::size_t lane = (key.kind == Kind::Preview || key.kind == Kind::Video) ? 2
         : (key.kind == Kind::Thumbnail
            || key.kind == Kind::AnimatedThumbnail
            || key.kind == Kind::VideoThumbnail) ? 1 : 0;

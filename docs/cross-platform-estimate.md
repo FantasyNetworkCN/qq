@@ -1,6 +1,6 @@
 # 跨平台化（Windows / macOS / Linux）工作量评估
 
-日期：2026-12-03　基准：当前 `main`（单进程、无子进程、内置 VM 签名）
+日期：2026-12-03　原评估基准：2026-12-03 的 `main`（单进程、无子进程、内置 VM 签名）
 
 ## 结论先行
 
@@ -17,16 +17,12 @@
 | `src/protocol/*`（登录/消息/文件/头像） | ~7.9k | 高：纯 socket + OpenSSL + 自研 TEA/ECDH，仅少量 POSIX |
 | `src/login/qqloginapi.cpp` | 1.8k | 中：eventfd、`/proc`、文件路径 |
 | `src/security/*`（VM 签名） | 0.3k + ~3.5 MB 镜像 | **低**：Linux x86-64 ELF 镜像 + `mmap`/`dlsym`/TLS 补丁 |
-| `src/main.cpp`（X11 自绘 UI） | 6.6k | **低**：273 处 X11 调用、92 处 Pango/Xft |
-| `src/ui/x11composer.cpp` | 0.8k | 低：Pango/Xft 文本排版 |
-| `src/ui/image_picker.cpp` | 0.5k | 低：X11 + xdg-desktop-portal(DBus) |
-| `src/ui/video_player.cpp` | 0.2k | 中：libmpv + X11 `wid` |
+| `src/qt/`（Qt 6 Widgets + Multimedia） | ~2k | 界面与播放器使用 Qt，协议唤醒仍依赖 Linux |
 | `src/ui/desktop_notify.cpp` | 0.1k | 低：DBus Notifications |
-| `src/ui/voice_audio.cpp` | 0.4k | 中：libmpv/ffmpeg 解码 |
+| `src/ui/voice_audio.cpp` | 0.4k | 中：SILK 解码 |
 | 其余（gif/图片/下载/编码） | ~1.4k | 高 |
 
-外部依赖：OpenSSL、zlib、libpng、JPEG、ICU、Pango/Xft、DBus、json-c、libmpv、FFmpeg、libqrencode、giflib、X11。
-其中 Pango/Xft、DBus、X11 只在 Linux 存在，Windows/macOS 需要替换。
+外部依赖：Qt 6 Widgets、Qt Multimedia、OpenSSL、zlib、libpng、JPEG、ICU、DBus、json-c、FFmpeg、libqrencode。Windows/macOS 需要替换桌面通知和平台专用接口。
 
 ## 工作分解（人日）
 
@@ -34,7 +30,7 @@
 - A1 拆出 `libqqcore`：protocol / login / security / 文件与图片管线，UI 只依赖接口（2）
 - A2 平台抽象层：路径、线程、通知、文件对话框、剪贴板、播放器宿主窗口、单实例（1.5）
 - A3 CMake Presets + 依赖管理：Windows 用 vcpkg、macOS 用 Homebrew、Linux 用 pkg-config（3）
-- A4 清理 Linux 专有调用（eventfd、`/proc`、DBus、X11）到后端实现（1.5）
+- A4 清理 Linux 专有调用（eventfd、`/proc`、DBus）到后端实现（1.5）
 
 ### B. 签名（阻塞项，20–35）
 - B1 Windows x64 逆向：定位导出、VM 入口、配置/签名函数、页面集合、重定位（6–9）
@@ -59,8 +55,8 @@
 - D1 Windows Toast 通知 + 点击跳转（2）
 - D2 macOS UNUserNotification + 权限申请（2）
 - D3 原生文件选择/保存对话框（1）
-- D4 libmpv 嵌入：Windows `wid`（2）、macOS NSView（2）
-- D5 音频/语音跨平台验证（mpv/ffmpeg，SILK 路径）（2）
+- D4 Qt Multimedia 播放验证：Windows（2）、macOS（2）
+- D5 音频/语音跨平台验证（Qt Multimedia/FFmpeg，SILK 路径）（2）
 - D6 存储路径与 100 MiB 配额：`%APPDATA%` / `~/Library/Application Support` / XDG（1）
 
 ### E. 打包与 CI（12–17）
@@ -97,8 +93,8 @@
 1. **签名**：Windows/macOS 官方包的结构、VM 版本、TLS/线程模型都可能与 Linux 不同；
    逆向失败则登录不可用。必须先拿到官方安装包做验证。
 2. **macOS 公证**：需要 Apple Developer Program 账号与证书，流程不可绕。
-3. **UI 重写**：现有 6.6k 行是 X11 自绘，行为细节（选择、滚动、IME、拖放）容易回退。
-4. **依赖体积**：FFmpeg + libmpv + ICU 会让安装包达到 100–200 MB 量级。
+3. **UI 重写**：Qt 6 跨平台部署时，行为细节（选择、滚动、IME、拖放）容易回退。
+4. **依赖体积**：FFmpeg + Qt Multimedia + ICU 会让安装包达到 100–200 MB 量级。
 5. **单进程约束**：macOS 视频/通知必须 in-process；不能用 helper 进程规避。
 
 ## 建议路径
@@ -156,9 +152,8 @@ macOS 取消，不再评估 pkg/公证。目标改为：
 
 ### 已落地（本仓库）
 
-- `qq-qt`：Qt6 登录壳，`-DQQ_BUILD_QT=ON` 构建，已在 Linux 实机跑通（二维码窗口）
-- `qq_core`：protocol / login / security 抽成静态库，Qt 与 X11 两套 UI 共用
-- CMake 拆分：`QQ_BUILD_X11` / `QQ_BUILD_QT` 互斥可选；关掉 X11 后不再依赖 X11/Pango/DBus/mpv
+- `qq`：唯一客户端，使用 Qt 6 Widgets 和 Qt Multimedia。Linux 已接入扫码登录和聊天主界面。
+- `qq_core`：协议、登录与签名核心；`qq_widgets`：桌面界面和媒体组件。
 - Windows 脚手架：`cmake/toolchains/mingw-w64.cmake`、`CMakePresets.json`（windows-mingw-release）、
   `packaging/windows/qq.nsi`、`build_windows.sh`（PE 依赖递归补齐 + makensis）
 
@@ -166,10 +161,10 @@ macOS 取消，不再评估 pkg/公证。目标改为：
 
 1. Windows 依赖链：vcpkg（x64-mingw-static）装 OpenSSL/zlib/libpng/libjpeg-turbo/ICU/json-c/FFmpeg/libqrencode，
    Qt6 MinGW 套件（aqtinstall），先让 `qq-qt.exe` 交叉编译通过
-2. Qt UI 全量：会话列表、消息流、输入框/IME、图片/GIF/视频/文件、通知、托盘、拖放
+2. Qt UI 移植验证：会话列表、消息流、输入框/IME、图片/GIF/视频/文件、通知、托盘、拖放
 3. 签名兼容层：`__attribute__((sysv_abi))` 包 894 个外部符号里签名路径用到的子集，
    补 TLS/`dladdr`/线程，黄金向量回归
-4. Windows 平台能力：Toast 通知、原生文件对话框、libmpv `wid` 内嵌、剪贴板/拖放
+4. Windows 平台能力：Toast 通知、原生文件对话框、Qt Multimedia 播放、剪贴板/拖放
 5. 安装器与 CI：PE 依赖补齐、NSIS、GitHub Actions windows runner 构建与冒烟测试
 
 修订工作量（Linux + Windows，不含 macOS）：**约 60–80 人日**。
