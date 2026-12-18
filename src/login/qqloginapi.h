@@ -138,6 +138,7 @@ public:
                        int type, std::uint64_t sequence,
                        std::uint32_t random, std::int64_t time,
                        std::uint64_t clientSequence);
+    void watchGroup(std::uint64_t group);
     void loadGroupRoles(std::uint64_t groupUin);
     void shutdown();
     void readEvents();
@@ -161,6 +162,7 @@ public:
     ForwardMessageCallback onForwardMessage;
     ForwardDoneCallback onForwardDone;
     RecallCallback onRecall;
+    std::function<void(std::uint64_t, bool, std::uint64_t, std::uint64_t)> onGroupStatus;
     GroupRoleCallback onGroupRole;
     GroupRolesDoneCallback onGroupRolesDone;
     using FileProgressCallback = std::function<void(
@@ -281,6 +283,10 @@ private:
     };
     std::mutex recallMutex_;
     std::deque<RecallRequest> recallRequests_;
+    // Worker-owned state survives transport reconnects, not account changes.
+    std::unordered_set<std::uint64_t> mutedGroups_;
+    std::unordered_set<std::uint64_t> managedGroups_;
+    std::atomic<std::uint64_t> watchedGroup_{0};
     std::mutex groupRolesMutex_;
     std::deque<std::uint64_t> groupRoleRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;

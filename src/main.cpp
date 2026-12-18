@@ -1,4 +1,5 @@
 #include "qqloginapi.h"
+#include "qqwtlogin.h"
 #include "qqavatar.h"
 #include "qqsign.h"
 #include "ui/chat_history.h"
@@ -52,10 +53,10 @@ constexpr int kLoginWidth = 460;
 constexpr int kLoginHeight = 620;
 constexpr int kMainWidth = 1080;
 constexpr int kMainHeight = 720;
-constexpr int kSidebarWidth = 360;
-constexpr int kTopBarHeight = 76;
-constexpr int kChatRowStart = 176;
-constexpr int kChatRowHeight = 86;
+constexpr int kSidebarWidth = 336;
+constexpr int kTopBarHeight = 64;
+constexpr int kChatRowStart = 108;
+constexpr int kChatRowHeight = 70;
 constexpr int kMessageMaxWidth = 480;
 constexpr int kSendSide = 52;
 constexpr int kAttachSide = 44;
@@ -71,23 +72,23 @@ constexpr int kVoiceCardMaxWidth = 340;
 // Leave room under the application's 100 MiB budget for image caches and I/O.
 constexpr std::size_t kMessageCacheBytes = 48 * 1024 * 1024;
 
-// Material Design 3 dark scheme, seeded from the QQ blue accent.
-constexpr unsigned long kSurface = 0x0f141a;
+// Telegram-style night theme: dark canvas, blue selection and raised panels.
+constexpr unsigned long kSurface = 0x0e1621;
 constexpr unsigned long kSurfaceContainerLowest = 0x090d12;
-constexpr unsigned long kSurfaceContainerLow = 0x171c22;
-constexpr unsigned long kSurfaceContainer = 0x1b2026;
-constexpr unsigned long kSurfaceContainerHigh = 0x252a31;
-constexpr unsigned long kSurfaceContainerHighest = 0x30363d;
-constexpr unsigned long kPrimary = 0xa8c7fa;
-constexpr unsigned long kOnPrimary = 0x003258;
-constexpr unsigned long kPrimaryContainer = 0x004a77;
-constexpr unsigned long kOnPrimaryContainer = 0xcfe5ff;
-constexpr unsigned long kSecondaryContainer = 0x394857;
+constexpr unsigned long kSurfaceContainerLow = 0x17212b;
+constexpr unsigned long kSurfaceContainer = 0x17212b;
+constexpr unsigned long kSurfaceContainerHigh = 0x242f3d;
+constexpr unsigned long kSurfaceContainerHighest = 0x35495c;
+constexpr unsigned long kPrimary = 0x55ace8;
+constexpr unsigned long kOnPrimary = 0x082237;
+constexpr unsigned long kPrimaryContainer = 0x2b5278;
+constexpr unsigned long kOnPrimaryContainer = 0xe1f1ff;
+constexpr unsigned long kSecondaryContainer = 0x283d52;
 constexpr unsigned long kOnSecondaryContainer = 0xd4e4f7;
-constexpr unsigned long kOnSurface = 0xdfe2e8;
-constexpr unsigned long kOnSurfaceVariant = 0xc1c7ce;
+constexpr unsigned long kOnSurface = 0xf2f6fa;
+constexpr unsigned long kOnSurfaceVariant = 0xa2b6c9;
 constexpr unsigned long kOutline = 0x8b9198;
-constexpr unsigned long kOutlineVariant = 0x41474d;
+constexpr unsigned long kOutlineVariant = 0x243445;
 constexpr unsigned long kError = 0xffb4ab;
 constexpr unsigned long kPhotoBackdrop = 0x090d12;
 
@@ -221,7 +222,8 @@ struct ChatItem
     bool pinned = false;
     int pinnedRank = 0;
     int unreadCount = 0;
-    bool muted = false;
+    bool muted = false; // Notification preference, not a speaking restriction.
+    qq::wtlogin::GroupStatus groupStatus;
     std::string draft;
     std::uint64_t lastSequence = 0;
     ChatHistory history;
@@ -239,6 +241,8 @@ struct App
     Visual *visual = nullptr;
     Colormap colormap{};
     XftDraw *textDraw = nullptr;
+    XftFont *smallFont = nullptr;
+    XftColor accentColor{};
     XftFont *titleFont = nullptr;
     XftFont *bodyFont = nullptr;
     XftFont *emojiTitleFont = nullptr;
@@ -438,6 +442,7 @@ struct App
     std::vector<ChatItem> chats;
     int selectedChat = -1;
     int chatScroll = 0;
+    int filter = 0;
     bool searching = false;
     std::string searchQuery;
     std::vector<int> chatRows;
@@ -598,23 +603,23 @@ int visibleChatRows(const App &app)
 
 int composerLeft(const App &)
 {
-    return kSidebarWidth + 24;
+    return kSidebarWidth + 8;
 }
 
 int composerBottom(const App &app)
 {
-    return app.windowHeight - 24;
+    return app.windowHeight - 4;
 }
 
 int composerWidth(const App &app)
 {
-    return std::max(160, app.windowWidth - composerLeft(app) - kSendSide - 48);
+    return std::max(160, app.windowWidth - composerLeft(app) - kSendSide - 12);
 }
 
 qq::ui::ComposerBox sendButton(const App &app)
 {
-    return {app.windowWidth - 24 - kSendSide,
-            app.windowHeight - 24 - kSendSide, kSendSide, kSendSide};
+    return {app.windowWidth - 6 - kSendSide,
+            composerBottom(app) - kSendSide, kSendSide, kSendSide};
 }
 
 qq::ui::ComposerBox attachButton(App &app)
@@ -784,6 +789,19 @@ void ensureGroupRoles(App &app, std::size_t index)
     app.api.loadGroupRoles(groupUin);
 }
 
+bool groupReadOnly(const App &app)
+{
+    if (app.selectedChat < 0 || app.selectedChat >= static_cast<int>(app.chats.size())) return false;
+    const auto &chat = app.chats[app.selectedChat];
+    if (chat.type != 82 || !chat.groupStatus.allMuted) return false;
+    int role = 0;
+    if (const auto group = app.groupPermissions.find(chat.uin); group != app.groupPermissions.end()) {
+        const auto self = group->second.find(app.selfUin);
+        if (self != group->second.end()) role = self->second;
+    }
+    return chat.groupStatus.readOnly(app.selfUin, role);
+}
+
 std::string lowerAscii(std::string value)
 {
     std::transform(value.begin(), value.end(), value.begin(),
@@ -857,7 +875,7 @@ qq::ui::ComposerBox mentionPopupBox(App &app, int rows)
 
 void refreshMentionPicker(App &app)
 {
-    if (app.searching || app.selectedChat < 0
+    if (groupReadOnly(app) || app.searching || app.selectedChat < 0
         || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()
         || app.chats[app.selectedChat].type != 82
         || !app.composer.focused()) {
@@ -970,6 +988,7 @@ bool handleMentionClick(App &app, const XButtonEvent &mouse)
 
 bool handleAvatarMenuClick(App &app, const XButtonEvent &mouse)
 {
+    if (groupReadOnly(app)) return false;
     if (app.avatarMenu.open) {
         if (mouse.button == Button1
             && app.avatarMenu.bounds.contains(mouse.x, mouse.y)) {
@@ -1024,6 +1043,7 @@ ChatItem::Message *messageByUiId(App &app, std::uint64_t uiId)
 
 void startReply(App &app, const ChatItem::Message &source)
 {
+    if (groupReadOnly(app)) return;
     app.pendingReply.active = true;
     app.pendingReply.quote.sequence = source.sequence;
     app.pendingReply.quote.sender = source.fromUin;
@@ -2045,7 +2065,10 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
         XDestroyImage(scaledImage);
         return;
     }
-    fillCircle(app, centerX, centerY, radius, kPrimaryContainer);
+    constexpr unsigned long colors[] = {
+        0x387daf, 0x967042, 0x487d73, 0x8464a7, 0xa0516b, 0x566ba9};
+    const auto color = colors[std::hash<std::string>{}(fallback) % std::size(colors)];
+    fillCircle(app, centerX, centerY, radius, color);
     std::string initial = "Q";
     if (!fallback.empty()) {
         std::size_t length = 0;
@@ -2056,8 +2079,8 @@ void drawAvatar(App &app, AvatarImage *avatar, int centerX, int centerY,
     XftTextExtentsUtf8(app.display, app.titleFont,
                        reinterpret_cast<const FcChar8 *>(initial.c_str()),
                        static_cast<int>(initial.size()), &extents);
-    drawText(app, app.titleFont, app.onPrimaryContainerColor,
-             centerX - extents.xOff / 2, centerY + 7, initial);
+    drawText(app, app.titleFont, app.buttonColor,
+             centerX - extents.xOff / 2, centerY + 6, initial);
 }
 
 void renderLogin(App &app)
@@ -2066,33 +2089,24 @@ void renderLogin(App &app)
     const int height = app.windowHeight;
     const int cardWidth = std::min(kLoginWidth - 64, std::max(0, width - 64));
     const int cardHeight = std::min(kLoginHeight - 64, std::max(0, height - 64));
-    const int cardX = (width - cardWidth) / 2;
     const int cardY = (height - cardHeight) / 2;
     const int centerX = width / 2;
 
     XSetForeground(app.display, app.gc, rgb(kSurface));
     XFillRectangle(app.display, app.canvas, app.gc, 0, 0, width, height);
 
-    // Soft tonal shapes give the sign-in surface the depth of an MD3 hero card.
-    fillCircle(app, width + 34, 26, 150, 0x15212b);
-    fillCircle(app, -42, height - 18, 132, 0x171e26);
-    fillRoundedRect(app, cardX, cardY, cardWidth, cardHeight,
-                    32, kSurfaceContainerLow);
-    strokeRoundedRect(app, cardX, cardY, cardWidth, cardHeight,
-                      32, kOutlineVariant);
-
-    fillCircle(app, centerX, cardY + 46, 27, kPrimaryContainer);
-    drawQqMark(app, centerX, cardY + 46, kOnPrimaryContainer);
+    fillCircle(app, centerX, cardY + 46, 30, kPrimary);
+    drawQqMark(app, centerX, cardY + 46, kOnPrimary);
     drawText(app, app.titleFont, app.textColor,
-             centerX - textWidth(app, app.titleFont, "QQ") / 2,
-             cardY + 99, "QQ");
-    const std::string subtitle = "使用手机 QQ 扫描二维码登录";
+             centerX - textWidth(app, app.titleFont, "登录 QQ") / 2,
+             cardY + 103, "登录 QQ");
+    const std::string subtitle = "打开手机 QQ，使用扫一扫";
     drawText(app, app.bodyFont, app.mutedColor,
              centerX - textWidth(app, app.bodyFont, subtitle) / 2,
              cardY + 123, subtitle);
 
-    fillRoundedRect(app, centerX - 162, cardY + 144, 324, 324, 24,
-                    kSurfaceContainerHighest);
+    fillRoundedRect(app, centerX - 162, cardY + 144, 324, 324, 16,
+                    app.qrImage ? 0xffffff : kSurfaceContainerHigh);
 
     if (app.qrImage) {
         fillRoundedRect(app, centerX - 150, cardY + 156, 300, 300, 12, 0xffffff);
@@ -2101,7 +2115,8 @@ void renderLogin(App &app)
     } else {
         fillCircle(app, centerX, cardY + 290, 26, kSurfaceContainerHigh);
         drawRefreshIcon(app, centerX, cardY + 290, kPrimary);
-        const std::string loading = "正在加载二维码…";
+        const std::string loading = app.connection == QqLoginApi::State::Failed
+            ? "请刷新二维码" : "正在加载二维码…";
         drawText(app, app.bodyFont, app.mutedColor,
                  centerX - textWidth(app, app.bodyFont, loading) / 2,
                  cardY + 338, loading);
@@ -2115,7 +2130,7 @@ void renderLogin(App &app)
 
     const auto refresh = refreshButton(app);
     fillRoundedRect(app, refresh.x, refresh.y, refresh.width, refresh.height,
-                    22, kPrimary);
+                    10, kPrimary);
     drawRefreshIcon(app, refresh.x + 27, refresh.y + 22, kOnPrimary);
     drawText(app, app.bodyFont, app.onPrimaryColor,
              refresh.x + 48, refresh.y + 27, "刷新二维码");
@@ -2543,11 +2558,11 @@ bool canRecallMessage(const App &app, const ChatItem &chat,
 
 std::vector<std::pair<std::string, MessageMenuAction>>
 messageMenuEntries(const ChatItem::Message &message, bool selected,
-                   bool canRecall)
+                   bool canRecall, bool canReply)
 {
     std::vector<std::pair<std::string, MessageMenuAction>> entries{
     };
-    if (!message.recalled) {
+    if (canReply && !message.recalled) {
         entries.push_back({"回复", MessageMenuAction::Reply});
     }
     if (canRecall) {
@@ -2714,7 +2729,7 @@ void drawMessageContextMenu(App &app)
     if (message == chat.messages.end()) return;
     const auto entries = messageMenuEntries(
         *message, app.selectedMessageId == message->uiId,
-        canRecallMessage(app, chat, *message));
+        canRecallMessage(app, chat, *message), !groupReadOnly(app));
     fillRoundedRect(app, app.messageMenu.bounds.x, app.messageMenu.bounds.y,
                     app.messageMenu.bounds.width,
                     app.messageMenu.bounds.height,
@@ -2733,7 +2748,7 @@ void drawMessageContextMenu(App &app)
 
 qq::ui::ComposerBox connectionAction(const App &app)
 {
-    if (app.connection == QqLoginApi::State::Offline) return {244, 88, 88, 44};
+    if (app.connection == QqLoginApi::State::Offline) return {kSidebarWidth - 78, 10, 64, 44};
     return {app.windowWidth / 2 - 88, app.windowHeight / 2 + 42, 176, 44};
 }
 
@@ -2753,6 +2768,357 @@ void drawSignOutDialog(App &app)
     const auto button = connectionAction(app);
     fillRoundedRect(app, button.x, button.y, button.width, button.height, 22, kPrimary);
     line(app.bodyFont, app.onPrimaryColor, 69, "重新扫码登录");
+}
+
+constexpr qq::ui::ComposerBox searchBox{62, 10, kSidebarWidth - 76, 44};
+constexpr int kFilterHeight = 44;
+constexpr int kFilterY = kChatRowStart - kFilterHeight;
+
+void drawSidebar(App &app)
+{
+    const bool online = app.connection == QqLoginApi::State::Succeeded;
+    const bool retry = app.connection == QqLoginApi::State::Offline;
+    const bool pending = app.connection == QqLoginApi::State::Reconnecting;
+    drawAvatar(app, avatarFor(app, app.selfUin, 166), 31, 32, 20, "Q");
+    fillCircle(app, 46, 46, 7, kSurfaceContainerLow);
+    fillCircle(app, 46, 46, 5, online ? 0x54d984 : pending ? kPrimary : kError);
+    if (online) {
+        fillRoundedRect(app, searchBox.x, searchBox.y, searchBox.width, searchBox.height,
+                        22, kSurfaceContainerHigh);
+        drawSearchIcon(app, 84, 32, kOnSurfaceVariant);
+        if (app.searching) {
+            strokeRoundedRect(app, searchBox.x, searchBox.y, searchBox.width, 44, 22, kPrimary);
+            drawText(app, app.bodyFont, app.textColor, 104, 37,
+                     ellipsizeText(app, app.bodyFont, app.searchQuery + "│", kSidebarWidth - 165));
+            drawText(app, app.titleFont, app.mutedColor, kSidebarWidth - 42, 38, "×");
+        } else {
+            drawText(app, app.bodyFont, app.mutedColor, 104, 37, "搜索会话");
+            drawText(app, app.smallFont, app.mutedColor, kSidebarWidth - 73, 36, "Ctrl+K");
+        }
+    } else {
+        drawText(app, app.bodyFont, retry ? app.errorColor : app.accentColor, 64, 37,
+                 ellipsizeText(app, app.bodyFont, app.status, retry ? 185 : 250));
+        if (retry) {
+            const auto button = connectionAction(app);
+            fillRoundedRect(app, button.x, button.y, button.width, button.height, 22, kPrimary);
+            drawText(app, app.bodyFont, app.onPrimaryColor, button.x + 17, 37, "重试");
+        }
+    }
+    app.chatRows.clear();
+    const auto query = lowerAscii(app.searchQuery);
+    int unread = 0;
+    for (int i = 0; i < static_cast<int>(app.chats.size()); ++i) {
+        const auto &chat = app.chats[i];
+        if (chat.unreadCount) ++unread;
+        if (!app.searching && ((app.filter == 1 && !chat.unreadCount)
+            || (app.filter == 2 && chat.type != 82) || (app.filter == 3 && chat.type != 166))) continue;
+        if (query.empty() || lowerAscii(chat.name).find(query) != std::string::npos
+            || std::to_string(chat.uin).find(query) != std::string::npos) app.chatRows.push_back(i);
+    }
+    const int count = static_cast<int>(app.chatRows.size());
+    app.chatScroll = std::clamp(app.chatScroll, 0, std::max(0, count - visibleChatRows(app)));
+    if (app.searching) {
+        drawText(app, app.bodyFont, app.accentColor, 18, kFilterY + 28,
+                 "搜索结果  ·  " + std::to_string(count));
+    } else {
+        const std::string tabs[] = {"全部", "未读", "群聊", "私聊"};
+        for (int i = 0; i < 4; ++i) {
+            const bool active = app.filter == i;
+            const int center = (2 * i + 1) * kSidebarWidth / 8;
+            const bool badge = i == 1 && unread > 0;
+            const int left = center - textWidth(app, app.bodyFont, tabs[i]) / 2 - (badge ? 13 : 0);
+            drawText(app, app.bodyFont, active ? app.accentColor : app.mutedColor,
+                     left, kFilterY + 27, tabs[i]);
+            if (badge) {
+                const auto label = unread > 99 ? "99+" : std::to_string(unread);
+                const int w = std::max(20, textWidth(app, app.smallFont, label) + 8);
+                fillRoundedRect(app, center + 7, kFilterY + 12, w, 20, 10,
+                                active ? kPrimary : kSurfaceContainerHighest);
+                drawText(app, app.smallFont, app.buttonColor,
+                         center + 7 + (w - textWidth(app, app.smallFont, label)) / 2, kFilterY + 26, label);
+            }
+            if (active) fillRoundedRect(app, center - 22, kChatRowStart - 3, 44, 3, 1, kPrimary);
+        }
+    }
+    if (!count) {
+        const auto message = ellipsizeText(app, app.bodyFont, app.searching ? "未找到匹配的会话"
+            : app.filter == 1 ? "暂无未读消息" : app.filter ? "暂无会话" : app.syncMessage,
+            kSidebarWidth - 32);
+        drawText(app, app.bodyFont, app.mutedColor,
+                 (kSidebarWidth - textWidth(app, app.bodyFont, message)) / 2, kChatRowStart + 50, message);
+    }
+    const int end = std::min(count, app.chatScroll + visibleChatRows(app));
+    for (int pos = app.chatScroll; pos < end; ++pos) {
+        const int index = app.chatRows[pos];
+        const auto &chat = app.chats[index];
+        const int y = kChatRowStart + (pos - app.chatScroll) * kChatRowHeight;
+        const bool active = index == app.selectedChat;
+        auto &secondary = active ? app.onPrimaryContainerColor : app.mutedColor;
+        if (active) {
+            XSetForeground(app.display, app.gc, 0x2b5278);
+            XFillRectangle(app.display, app.canvas, app.gc, 0, y, kSidebarWidth - 1, kChatRowHeight);
+        }
+        drawAvatar(app, avatarFor(app, chat.uin, chat.type), 36, y + 35, 25, chat.name);
+        const auto time = formatChatTime(chat.lastActivity);
+        const int right = kSidebarWidth - 14;
+        const int timeX = right - textWidth(app, app.smallFont, time);
+        drawText(app, app.smallFont, secondary, timeX, y + 25, time);
+        drawText(app, app.titleFont, app.textColor, 73, y + 27,
+                 ellipsizeText(app, app.titleFont, chat.name, timeX - 81));
+        int edge = right;
+        if (chat.unreadCount) {
+            const auto label = chat.unreadCount > 999 ? "999+" : std::to_string(chat.unreadCount);
+            const int w = std::max(22, textWidth(app, app.smallFont, label) + 12);
+            fillRoundedRect(app, right - w, y + 37, w, 22, 11, chat.muted ? 0x53697e : 0x2789ca);
+            drawText(app, app.smallFont, app.buttonColor,
+                     right - (w + textWidth(app, app.smallFont, label)) / 2, y + 52, label);
+            edge -= w + 8;
+        } else if (chat.pinned) {
+            drawPinIcon(app, right - 8, y + 48, active ? kOnPrimaryContainer : kOnSurfaceVariant);
+            edge -= 22;
+        }
+        const bool draft = !active && !chat.draft.empty();
+        const auto preview = draft ? "草稿：" + chat.draft : chat.preview.empty() ? "暂无消息" : chat.preview;
+        drawText(app, app.bodyFont, draft ? app.errorColor : secondary, 73, y + 53,
+                 ellipsizeText(app, app.bodyFont, preview, edge - 73));
+    }
+}
+
+void drawComposer(App &app)
+{
+    const int width = app.windowWidth;
+    for (int tileIndex = 0; tileIndex < attachmentCount(app); ++tileIndex) {
+        const auto bounds = attachmentBox(app, tileIndex);
+        const bool isFile =
+            tileIndex >= static_cast<int>(app.attachments.size());
+        const int itemIndex = isFile
+            ? tileIndex - static_cast<int>(app.attachments.size())
+            : tileIndex;
+        app.attachmentTiles.push_back({bounds, isFile, itemIndex});
+        fillRoundedRect(app, bounds.x, bounds.y, bounds.width, bounds.height,
+                        12, kSurfaceContainerHigh);
+        if (!isFile) {
+            if (auto *image =
+                    app.thumbnails.get(app.attachments[itemIndex].previewId)) {
+                drawFittedPhoto(app, *image,
+                                {bounds.x + 2, bounds.y + 2,
+                                 bounds.width - 4, bounds.height - 4});
+            }
+        } else {
+            const auto &pending = app.fileAttachments[itemIndex];
+            if (pending.stage >= 5) {
+                fillCircle(app, bounds.x + bounds.width / 2,
+                           bounds.y + bounds.height / 2, 15, kError);
+                drawText(app, app.bodyFont, app.textColor, bounds.x + 20,
+                         bounds.y + 33, "!");
+            } else {
+            fillRoundedRect(app, bounds.x + 5, bounds.y + 5,
+                            bounds.width - 10, bounds.height - 10,
+                            10, kSurfaceContainerHighest);
+            const auto dot = pending.file.name.find_last_of('.');
+            std::string extension = dot == std::string::npos
+                ? "FILE" : pending.file.name.substr(dot + 1);
+            if (extension.size() > 4) extension.resize(4);
+            std::transform(extension.begin(), extension.end(), extension.begin(),
+                           [](unsigned char c) {
+                               return static_cast<char>(std::toupper(c));
+                           });
+            drawText(app, app.bodyFont, app.textColor,
+                     bounds.x + 7
+                         + (bounds.width - 14
+                            - textWidth(app, app.bodyFont, extension)) / 2,
+                     bounds.y + 24, extension);
+            std::string detail = formatFileSize(pending.file.size);
+            if (pending.stage == 1) detail = "校验中";
+            else if (pending.stage == 2) detail = "准备上传";
+            else if (pending.stage == 3) {
+                detail = formatDownloadSpeed(pending.speed);
+                if (pending.total != 0) {
+                    detail += " "
+                        + std::to_string(static_cast<int>(
+                              100.0 * pending.bytes / pending.total))
+                        + "%";
+                }
+            } else if (pending.stage >= 5) {
+                detail = "失败 · 点击重试";
+            }
+            drawText(app, app.bodyFont, app.mutedColor,
+                     bounds.x + 7
+                         + (bounds.width - 14
+                            - textWidth(app, app.bodyFont, detail)) / 2,
+                     bounds.y + 43,
+                     ellipsizeText(app, app.bodyFont, detail, bounds.width - 14));
+            }
+            if (pending.stage >= 1 && pending.stage <= 3) {
+                const double progress = pending.total == 0
+                    ? 0.0
+                    : std::clamp(
+                        static_cast<double>(pending.bytes)
+                            / static_cast<double>(pending.total),
+                        0.0, 1.0);
+                fillRoundedRect(app, bounds.x + 7, bounds.y + bounds.height - 5,
+                                bounds.width - 14, 3, 2,
+                                kSurfaceContainerLowest);
+                if (progress > 0) {
+                    fillRoundedRect(
+                        app, bounds.x + 7, bounds.y + bounds.height - 5,
+                        std::max(2, static_cast<int>(
+                            (bounds.width - 14) * progress)),
+                        3, 2, kPrimary);
+                }
+            }
+        }
+        const bool removable = !isFile
+            || app.fileAttachments[itemIndex].stage == 0
+            || app.fileAttachments[itemIndex].stage >= 5;
+        if (app.attachmentHover == tileIndex && removable) {
+            const auto remove = attachmentRemoveBox(app, tileIndex);
+            fillCircle(app, remove.x + remove.width / 2,
+                       remove.y + remove.height / 2, 9, kError);
+            XSetForeground(app.display, app.gc, kSurface);
+            XSetLineAttributes(app.display, app.gc, 2, LineSolid,
+                               CapRound, JoinRound);
+            XDrawLine(app.display, app.canvas, app.gc,
+                      remove.x + 5, remove.y + 5,
+                      remove.x + 13, remove.y + 13);
+            XDrawLine(app.display, app.canvas, app.gc,
+                      remove.x + 5, remove.y + 13,
+                      remove.x + 13, remove.y + 5);
+            XSetLineAttributes(app.display, app.gc, 0, LineSolid,
+                               CapButt, JoinMiter);
+        }
+    }
+    const auto failedFile = failedAttachment(app);
+    if (failedFile != app.fileAttachments.end()) {
+        const int left = composerLeft(app);
+        const int width = std::min(composerWidth(app), 520);
+        const int y = std::max(kTopBarHeight + 6,
+            composerBottom(app) - composerInputHeight(app)
+                - replyRowHeight(app) - 92);
+        fillRoundedRect(app, left, y, width, 28, 10, 0x4b2528);
+        drawText(
+            app, app.bodyFont, app.errorColor, left + 10, y + 19,
+            ellipsizeText(app, app.bodyFont,
+                          "文件发送失败 · " + failedFile->error,
+                          width - 20));
+    }
+
+    if (app.mentionOpen) {
+        const auto popup = mentionPopupBox(
+            app, static_cast<int>(app.mentionRows.size()));
+        fillRoundedRect(app, popup.x, popup.y, popup.width, popup.height,
+                        16, kSurfaceContainerHighest);
+        strokeRoundedRect(app, popup.x, popup.y, popup.width, popup.height,
+                          16, kOutlineVariant);
+        if (app.mentionRows.empty()) {
+            drawText(app, app.bodyFont, app.mutedColor, popup.x + 18,
+                     popup.y + 29, "正在加载群成员…");
+        } else {
+            for (int index = 0;
+                 index < static_cast<int>(app.mentionRows.size()); ++index) {
+                auto &row = app.mentionRows[index];
+                row.bounds = {
+                    popup.x + 4, popup.y + 4 + index * 46,
+                    popup.width - 8, 42};
+                if (index == app.mentionSelected) {
+                    fillRoundedRect(app, row.bounds.x, row.bounds.y,
+                                    row.bounds.width, row.bounds.height,
+                                    12, kSecondaryContainer);
+                }
+                AvatarImage *avatar = avatarFor(app, row.uin, 166, true);
+                drawAvatar(app, avatar, row.bounds.x + 23,
+                           row.bounds.y + 21, 14, row.name);
+                drawText(app, app.bodyFont, app.textColor,
+                         row.bounds.x + 46, row.bounds.y + 19,
+                         ellipsizeText(app, app.bodyFont, row.name,
+                                       row.bounds.width - 120));
+                const auto member = app.groupMembers.find(
+                    app.chats[app.selectedChat].uin);
+                int permission = 0;
+                if (member != app.groupMembers.end()) {
+                    const auto found = member->second.find(row.uin);
+                    if (found != member->second.end()) {
+                        permission = found->second.permission;
+                    }
+                }
+                const std::string detail = permission == 1 ? "群主"
+                    : permission == 2 ? "管理员" : std::to_string(row.uin);
+                drawText(app, app.bodyFont, app.mutedColor,
+                         row.bounds.x + row.bounds.width
+                             - textWidth(app, app.bodyFont, detail) - 12,
+                         row.bounds.y + 26, detail);
+            }
+        }
+    }
+
+    const int conversationWidth = composerWidth(app);
+    const int composerHeight = app.composer.preferredHeight(conversationWidth);
+    const qq::ui::ComposerBox box{composerLeft(app),
+                                  composerBottom(app) - composerHeight,
+                                  conversationWidth, composerHeight};
+    XSetForeground(app.display, app.gc, kSurfaceContainer);
+    XFillRectangle(app.display, app.canvas, app.gc, kSidebarWidth, box.y - 4,
+                   std::max(0, width - kSidebarWidth), box.height + 8);
+    const auto attach = attachButton(app);
+    drawPaperclipIcon(app, attach.x + attach.width / 2,
+                      box.y + box.height / 2, kOnSurfaceVariant);
+    const auto send = sendButton(app);
+    const bool canSend = app.connection == QqLoginApi::State::Succeeded
+        && (app.composer.text().find_first_not_of(" \t\n") != std::string::npos
+            || !app.attachments.empty() || hasReadyFiles(app));
+    fillCircle(app, send.x + send.width / 2, send.y + send.height / 2,
+               send.width / 2 - 5, canSend ? kPrimary : kSurfaceContainer);
+    drawSendIcon(app, send.x + send.width / 2, send.y + send.height / 2,
+                 canSend ? kOnPrimary : kOnSurfaceVariant);
+    const qq::ui::ComposerBox textBox{
+        box.x + kAttachSide, box.y, box.width - kAttachSide, box.height};
+    app.composer.draw(textBox, app.canvas, app.textDraw, app.gc,
+                      app.textColor, app.mutedColor, !app.searching);
+    if (app.pendingReply.active) {
+        const auto reply = replyBannerBox(app);
+        fillRoundedRect(app, reply.x, reply.y, reply.width, reply.height,
+                        14, kSurfaceContainerHigh);
+        XSetForeground(app.display, app.gc, rgb(kPrimary));
+        XFillRectangle(app.display, app.canvas, app.gc,
+                       reply.x + 10, reply.y + 8, 3, reply.height - 16);
+        const std::string sender = app.pendingReply.senderName.empty()
+            ? "原消息" : app.pendingReply.senderName;
+        drawText(app, app.titleFont, app.textColor,
+                 reply.x + 22, reply.y + 20,
+                 ellipsizeText(app, app.titleFont, sender,
+                               reply.width - 80));
+        const std::string preview = app.pendingReply.quote.text.empty()
+            ? "[消息内容不可用]" : app.pendingReply.quote.text;
+        drawText(app, app.bodyFont, app.mutedColor,
+                 reply.x + 22, reply.y + 38,
+                 ellipsizeText(app, app.bodyFont, preview,
+                               reply.width - 80));
+        const auto cancel = replyCancelBox(app);
+        fillCircle(app, cancel.x + cancel.width / 2,
+                   cancel.y + cancel.height / 2, 14,
+                   kSurfaceContainerHighest);
+        XSetForeground(app.display, app.gc, kOnSurfaceVariant);
+        XSetLineAttributes(app.display, app.gc, 2, LineSolid,
+                           CapRound, JoinRound);
+        XDrawLine(app.display, app.canvas, app.gc,
+                  cancel.x + 10, cancel.y + 10,
+                  cancel.x + 18, cancel.y + 18);
+        XDrawLine(app.display, app.canvas, app.gc,
+                  cancel.x + 18, cancel.y + 10,
+                  cancel.x + 10, cancel.y + 18);
+        XSetLineAttributes(app.display, app.gc, 0, LineSolid,
+                           CapButt, JoinMiter);
+    }
+    if (app.fileDragActive) {
+        const std::string hint = app.fileDropPending
+            ? "正在读取文件…" : "松开以添加文件";
+        const int hintWidth = textWidth(app, app.bodyFont, hint) + 40;
+        const int hintX = kSidebarWidth + (width - kSidebarWidth - hintWidth) / 2;
+        fillRoundedRect(app, hintX, kTopBarHeight + 18, hintWidth, 38, 19,
+                        kPrimaryContainer);
+        drawText(app, app.bodyFont, app.onPrimaryContainerColor,
+                 hintX + 20, kTopBarHeight + 43, hint);
+    }
 }
 
 void renderMain(App &app)
@@ -2790,133 +3156,7 @@ void renderMain(App &app)
     XFillRectangle(app.display, app.canvas, app.gc,
                    kSidebarWidth - 1, 0, 1, height);
 
-    auto *selfAvatar = avatarFor(app, app.selfUin, 166);
-    drawAvatar(app, selfAvatar, 44, 38, 24, "Q");
-    drawText(app, app.titleFont, app.textColor, 82, 34, "消息");
-    const bool connected = app.connection == QqLoginApi::State::Succeeded;
-    const bool retry = app.connection == QqLoginApi::State::Offline;
-    const bool reconnecting = app.connection == QqLoginApi::State::Reconnecting;
-    const unsigned long dot = connected ? 0x6dd58c : reconnecting ? kPrimary : kError;
-    fillCircle(app, 61, 55, 8, kSurfaceContainerLow);
-    fillCircle(app, 61, 55, 5, dot);
-    drawText(app, app.bodyFont, connected ? app.successColor : reconnecting ? app.mutedColor : app.errorColor,
-             82, 57, std::string(connected ? "在线" : reconnecting ? "连接中" : "已离线")
-                 + "  ·  " + app.accountUin);
-
-    fillRoundedRect(app, 20, 84, kSidebarWidth - 40, 52, 26,
-                    connected ? kSurfaceContainerHigh : kSecondaryContainer);
-    if (connected) {
-        drawSearchIcon(app, 45, 110, kOnSurfaceVariant);
-        if (app.searching) {
-            strokeRoundedRect(app, 20, 84, kSidebarWidth - 40, 52, 26, kPrimary);
-            drawText(app, app.bodyFont, app.textColor, 68, 115,
-                     ellipsizeText(app, app.bodyFont, app.searchQuery + "│", 218));
-            drawText(app, app.bodyFont, app.mutedColor, 304, 115, "×");
-        } else {
-            drawText(app, app.bodyFont, app.mutedColor, 68, 115, "搜索会话");
-            drawText(app, app.bodyFont, app.mutedColor, 270, 115, "Ctrl+K");
-        }
-    } else {
-        drawText(app, app.bodyFont, app.textColor, 38, 115,
-                 ellipsizeText(app, app.bodyFont, app.status, retry ? 198 : 280));
-        if (retry) {
-            const auto button = connectionAction(app);
-            fillRoundedRect(app, button.x, button.y, button.width, button.height, 22, kPrimary);
-            const std::string label = "重试";
-            drawText(app, app.bodyFont, app.onPrimaryColor,
-                     button.x + (button.width - textWidth(app, app.bodyFont, label)) / 2, 115, label);
-        }
-    }
-
-    app.chatRows.clear();
-    const auto query = lowerAscii(app.searchQuery);
-    for (int i = 0; i < static_cast<int>(app.chats.size()); ++i) {
-        const auto &chat = app.chats[i];
-        if (query.empty() || lowerAscii(chat.name).find(query) != std::string::npos
-            || std::to_string(chat.uin).find(query) != std::string::npos) {
-            app.chatRows.push_back(i);
-        }
-    }
-    const int count = static_cast<int>(app.chatRows.size());
-    app.chatScroll = std::clamp(app.chatScroll, 0, std::max(0, count - visibleChatRows(app)));
-    drawText(app, app.bodyFont, app.mutedColor, 22, 165,
-             app.searching ? "搜索结果" : "最近会话");
-    const std::string chatCount = std::to_string(count);
-    const int countWidth = textWidth(app, app.bodyFont, chatCount) + 20;
-    const int countX = kSidebarWidth - 20 - countWidth;
-    fillRoundedRect(app, countX, 149, countWidth, 22, 11,
-                    kSurfaceContainerHigh);
-    drawText(app, app.bodyFont, app.mutedColor,
-             countX + 10, 164, chatCount);
-
-    if (app.chatRows.empty()) {
-        const auto message = ellipsizeText(app, app.bodyFont,
-                                          app.searching ? "未找到匹配的会话" : app.syncMessage,
-                                          kSidebarWidth - 48);
-        drawText(app, app.bodyFont, app.mutedColor, 24, 220, message);
-    } else {
-        const int rows = visibleChatRows(app);
-        const int end = std::min(count, app.chatScroll + rows);
-        for (int position = app.chatScroll; position < end; ++position) {
-            const int index = app.chatRows[position];
-            const int row = position - app.chatScroll;
-            const int y = kChatRowStart + row * kChatRowHeight;
-            if (index == app.selectedChat) {
-                fillRoundedRect(app, 12, y + 2, kSidebarWidth - 24,
-                                kChatRowHeight - 4, 18, kSecondaryContainer);
-            }
-            const auto &chat = app.chats[index];
-            const std::string time = formatChatTime(chat.lastActivity);
-            const int timeWidth = textWidth(app, app.bodyFont, time);
-            drawAvatar(app, avatarFor(app, chat.uin, chat.type),
-                       48, y + 43, 26, chat.name);
-            const int titleWidth =
-                kSidebarWidth - 88 - 28
-                - (time.empty() ? 0 : timeWidth + 14)
-                - (chat.pinned ? 16 : 0);
-            drawText(app, app.titleFont, app.textColor, 88, y + 34,
-                     ellipsizeText(app, app.titleFont, chat.name, titleWidth));
-            if (!time.empty()) {
-                drawText(app, app.bodyFont, app.mutedColor,
-                         kSidebarWidth - 22 - timeWidth, y + 31, time);
-            }
-            if (chat.pinned) {
-                const int pinX = time.empty()
-                    ? kSidebarWidth - 34 : kSidebarWidth - 34 - timeWidth;
-                drawPinIcon(app, pinX, y + 28, kPrimary);
-            }
-            const bool hasUnread = chat.unreadCount > 0;
-            const std::string unreadText =
-                hasUnread ? std::to_string(chat.unreadCount) : std::string{};
-            const int badgeWidth = hasUnread
-                ? std::max(24, textWidth(app, app.bodyFont, unreadText) + 16)
-                : 0;
-            const int badgeX = kSidebarWidth - 22 - badgeWidth;
-            const int previewWidth = (hasUnread ? badgeX - 8 : kSidebarWidth - 22)
-                - 88;
-            const std::string preview = chat.preview.empty()
-                ? (chat.type == 82 ? "暂无群消息" : "暂无消息")
-                : chat.preview;
-            drawText(app, app.bodyFont, app.mutedColor, 88, y + 63,
-                     ellipsizeText(app, app.bodyFont, preview, previewWidth));
-            if (hasUnread) {
-                fillRoundedRect(app, badgeX, y + 47, badgeWidth, 24, 12,
-                                chat.muted ? kOutlineVariant : kPrimary);
-                drawText(app, app.bodyFont,
-                         chat.muted ? app.textColor : app.onPrimaryColor,
-                         badgeX + (badgeWidth
-                             - textWidth(app, app.bodyFont, unreadText)) / 2,
-                         y + 64, unreadText);
-            }
-            if (index != app.selectedChat && position + 1 < end) {
-                XSetForeground(app.display, app.gc, rgb(kOutlineVariant));
-                XDrawLine(app.display, app.canvas, app.gc,
-                          88, y + kChatRowHeight - 1, kSidebarWidth - 22,
-                          y + kChatRowHeight - 1);
-            }
-        }
-    }
-
+    drawSidebar(app);
     XSetForeground(app.display, app.gc, rgb(kSurfaceContainer));
     XFillRectangle(app.display, app.canvas, app.gc,
                    kSidebarWidth, 0, width - kSidebarWidth, kTopBarHeight);
@@ -2929,20 +3169,27 @@ void renderMain(App &app)
                 && static_cast<std::size_t>(app.selectedChat) < app.chats.size()
             ? &app.chats[app.selectedChat]
             : nullptr;
+    const bool readOnly = groupReadOnly(app);
+    const bool groupSelected = selected && selected->type == 82;
+    app.api.watchGroup(groupSelected ? selected->uin : 0);
     constexpr const char *historyRetry = "历史消息加载失败，向上滚动或点击会话重试";
     if (selected) {
         const std::string headerName = topBarChatName(*selected);
         drawAvatar(app, avatarFor(app, selected->uin, selected->type),
-                   kSidebarWidth + 44, 38, 20, headerName);
-        drawText(app, app.titleFont, app.textColor, kSidebarWidth + 76, 34,
+                   kSidebarWidth + 36, 32, 20, headerName);
+        drawText(app, app.titleFont, app.textColor, kSidebarWidth + 68, 27,
                  ellipsizeText(app, app.titleFont, headerName,
                                width - kSidebarWidth - 104));
-        const std::string kind = selected->type == 82 ? "群聊" : "好友";
-        drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 76, 57,
-                 selected->pinned ? "置顶 · " + kind : kind);
+        std::string detail = groupSelected ? "群聊" : "好友";
+        if (groupSelected && selected->groupStatus.members) {
+            detail = std::to_string(selected->groupStatus.members) + " 位成员";
+        }
+        if (selected->groupStatus.allMuted) detail += "  ·  全员禁言";
+        if (selected->pinned) detail += "  ·  已置顶";
+        drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 68, 49, detail);
     } else {
-        drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 34, "会话");
-        drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 28, 57,
+        drawText(app, app.titleFont, app.textColor, kSidebarWidth + 28, 27, "会话");
+        drawText(app, app.bodyFont, app.mutedColor, kSidebarWidth + 28, 49,
                  ellipsizeText(app, app.bodyFont, app.syncMessage,
                                width - kSidebarWidth - 80));
     }
@@ -2995,6 +3242,8 @@ void renderMain(App &app)
                 std::vector<MessageLine> lines;
                 std::string sender;
                 int statusHeight = 0;
+                int timeHeight = 0;
+                bool joined = false;
                 int mediaColumns = 1;
                 int mediaRows = 1;
                 int mediaTile = kPhotoCardSide;
@@ -3006,11 +3255,11 @@ void renderMain(App &app)
             const int conversationWidth = composerWidth(app);
             const int composerHeight =
                 app.composer.preferredHeight(conversationWidth);
-            const int messageBottom =
+            const int messageBottom = readOnly ? height - 74 :
                 composerBottom(app) - composerHeight
                 - replyRowHeight(app)
                 - attachmentRowHeight(app) - 18;
-            const int availableHeight = messageBottom - 112;
+            const int availableHeight = messageBottom - 104;
             const int maximumBubbleWidth = messageMaximumWidth(app);
             const int wrapWidth = std::max(120, maximumBubbleWidth - 40);
             std::vector<BubbleLayout> bubbles;
@@ -3056,7 +3305,7 @@ void renderMain(App &app)
                     }
                     bubble.lines = wrapMessageText(app, caption, wrapWidth);
                 }
-                if (!iterator->outgoing) {
+                if (!iterator->outgoing && groupSelected) {
                     bubble.sender = iterator->senderName;
                     if (bubble.sender.empty()) {
                         const auto contact =
@@ -3087,7 +3336,18 @@ void renderMain(App &app)
                     maximumLineWidth = std::max(maximumLineWidth, lineWidth);
                 }
                 bubble.width =
-                    std::clamp(maximumLineWidth + 40, 140, maximumBubbleWidth);
+                    std::clamp(maximumLineWidth + 40, 96, maximumBubbleWidth);
+                if (!bubble.sender.empty()) {
+                    bubble.width = std::max(bubble.width, std::min(maximumBubbleWidth,
+                        textWidth(app, app.bodyFont, bubble.sender) + 28));
+                }
+                if (iterator->time > 0 && !visual && !bubble.lines.empty()) {
+                    int lastWidth = 0;
+                    for (const auto &run : bubble.lines.back()) lastWidth += run.width;
+                    if (lastWidth + 76 <= maximumBubbleWidth) {
+                        bubble.width = std::max(bubble.width, lastWidth + 76);
+                    } else bubble.timeHeight = 15;
+                }
                 const int mediaHeight =
                     (bubble.photo ? bubble.mediaGridHeight
                                   : bubble.media ? bubble.media->height
@@ -3103,7 +3363,7 @@ void renderMain(App &app)
                     + (bubble.lines.empty() ? 0 : visual ? 10 : 22)
                     + mediaHeight + (iterator->reply ? kQuoteHeight : 0)
                     + (bubble.sender.empty() ? 0 : 18)
-                    + bubble.statusHeight;
+                    + bubble.statusHeight + bubble.timeHeight;
                 const int consumed = bubble.height + 10;
                 if (!bubbles.empty()
                     && usedHeight + consumed > availableHeight) {
@@ -3117,6 +3377,20 @@ void renderMain(App &app)
                 messageEnd - selected->messages.begin()) - bubbles.size();
             std::reverse(bubbles.begin(), bubbles.end());
 
+            // Join adjacent posts only within this visible page so the first
+            // visible bubble always identifies its sender.
+            for (std::size_t i = 1; i < bubbles.size(); ++i) {
+                auto &current = bubbles[i];
+                const auto &previous = *bubbles[i - 1].message;
+                const auto &message = *current.message;
+                if (current.sender.empty() || previous.recalled || current.recalled
+                    || previous.outgoing || message.fromUin == 0 || message.fromUin != previous.fromUin
+                    || message.time < previous.time || message.time - previous.time > 300) continue;
+                current.joined = true;
+                current.sender.clear();
+                current.height -= 18;
+                usedHeight -= 24;
+            }
             if (selected->history.firstVisible <= 2) {
                 const char *status = nullptr;
                 switch (selected->history.state) {
@@ -3131,10 +3405,11 @@ void renderMain(App &app)
                               - textWidth(app, app.bodyFont, status)) / 2, 92, status);
                 }
             }
-            int y = 112;
+            int y = std::max(104, messageBottom - usedHeight);
             const auto animationNow = Clock::now();
             for (const auto &bubble : bubbles) {
                 const auto &message = *bubble.message;
+                if (bubble.joined) y -= 6;
                 if (message.recalled) {
                     const std::string text = message.text.empty()
                         ? "消息已撤回" : message.text;
@@ -3171,10 +3446,10 @@ void renderMain(App &app)
                 const int bodyHeight =
                     bubble.height - senderHeight - bubble.statusHeight;
                 const int bubbleX = incoming
-                    ? kSidebarWidth + 56
-                    : width - 56 - bubble.width;
+                    ? kSidebarWidth + (groupSelected ? 60 : 18)
+                    : width - 18 - bubble.width;
                 const int bubbleY = y + senderHeight;
-                if (incoming) {
+                if (incoming && groupSelected && !bubble.joined) {
                     AvatarImage *avatar =
                         avatarFor(app, message.fromUin, 166, selected->type == 82);
                     drawAvatar(app, avatar, kSidebarWidth + 28,
@@ -3200,39 +3475,18 @@ void renderMain(App &app)
                                 ? std::to_string(message.fromUin)
                                 : bubble.sender});
                     }
-                    if (!bubble.sender.empty()) {
-                        drawText(app, app.bodyFont, app.mutedColor,
-                                 bubbleX, y + 14, bubble.sender);
-                    }
-                } else {
-                    drawAvatar(app, selfAvatar, width - 28,
-                               bubbleY + 24, 18, "我");
-                    if (selected->type == 82 && app.selfUin != 0) {
-                        std::string selfName = "我";
-                        std::string selfUid;
-                        if (const auto group =
-                                app.groupMembers.find(selected->uin);
-                            group != app.groupMembers.end()) {
-                            const auto self =
-                                group->second.find(app.selfUin);
-                            if (self != group->second.end()) {
-                                selfUid = self->second.uid;
-                                if (!self->second.name.empty()) {
-                                    selfName = self->second.name;
-                                }
-                            }
-                        }
-                        app.avatarHits.push_back({
-                            {width - 46, bubbleY + 6, 36, 36},
-                            app.selfUin, selfUid, selfName});
-                    }
                 }
                 const auto bubbleColor =
                     bubble.recalled ? kSurfaceContainer
-                    : incoming ? kSurfaceContainerHigh : kPrimaryContainer;
-                fillRoundedRectRadii(app, bubbleX, bubbleY, bubble.width,
-                                     bodyHeight, incoming ? 6 : 18,
-                                     incoming ? 18 : 6, 18, 18, bubbleColor);
+                    : incoming ? 0x1c2b3b : kPrimaryContainer;
+                fillRoundedRectRadii(app, bubbleX, y, bubble.width,
+                                     bodyHeight + senderHeight, 13, 13,
+                                     incoming ? 13 : 4, incoming ? 4 : 13, bubbleColor);
+                if (!bubble.sender.empty()) {
+                    drawText(app, app.bodyFont, app.accentColor,
+                             bubbleX + 13, y + 20,
+                             ellipsizeText(app, app.bodyFont, bubble.sender, bubble.width - 26));
+                }
                 const int contentY = bubbleY + (message.reply ? kQuoteHeight : 0);
                 if (message.reply) {
                     const auto &quote = *message.reply;
@@ -3676,7 +3930,7 @@ void renderMain(App &app)
                     }
                 }
                 for (const auto &line : bubble.lines) {
-                    int textX = bubbleX + 18;
+                    int textX = bubbleX + 13;
                     for (const auto &run : line) {
                         const qq::ui::ComposerBox runBounds{
                             textX, textY - 15, run.width, 21};
@@ -3717,6 +3971,17 @@ void renderMain(App &app)
                     }
                     textY += 21;
                 }
+                if (message.time > 0 && !bubble.lines.empty() && !bubble.photo && !bubble.media
+                    && !bubble.voice && !bubble.file && !bubble.forward) {
+                    const auto epoch = static_cast<std::time_t>(message.time);
+                    std::tm local{};
+                    localtime_r(&epoch, &local);
+                    char stamp[8]{};
+                    std::strftime(stamp, sizeof(stamp), "%H:%M", &local);
+                    drawText(app, app.smallFont, incoming ? app.mutedColor : app.onPrimaryContainerColor,
+                             bubbleX + bubble.width - textWidth(app, app.smallFont, stamp) - 10,
+                             bubbleY + bodyHeight - 9, stamp);
+                }
                 if (!incoming && message.statusVisible
                     && (message.pending || message.failed)) {
                     const std::string status =
@@ -3755,241 +4020,21 @@ void renderMain(App &app)
                  centerY + 30, empty);
     }
 
-    for (int tileIndex = 0; tileIndex < attachmentCount(app); ++tileIndex) {
-        const auto bounds = attachmentBox(app, tileIndex);
-        const bool isFile =
-            tileIndex >= static_cast<int>(app.attachments.size());
-        const int itemIndex = isFile
-            ? tileIndex - static_cast<int>(app.attachments.size())
-            : tileIndex;
-        app.attachmentTiles.push_back({bounds, isFile, itemIndex});
-        fillRoundedRect(app, bounds.x, bounds.y, bounds.width, bounds.height,
-                        12, kSurfaceContainerHigh);
-        if (!isFile) {
-            if (auto *image =
-                    app.thumbnails.get(app.attachments[itemIndex].previewId)) {
-                drawFittedPhoto(app, *image,
-                                {bounds.x + 2, bounds.y + 2,
-                                 bounds.width - 4, bounds.height - 4});
-            }
-        } else {
-            const auto &pending = app.fileAttachments[itemIndex];
-            if (pending.stage >= 5) {
-                fillCircle(app, bounds.x + bounds.width / 2,
-                           bounds.y + bounds.height / 2, 15, kError);
-                drawText(app, app.bodyFont, app.textColor, bounds.x + 20,
-                         bounds.y + 33, "!");
-            } else {
-            fillRoundedRect(app, bounds.x + 5, bounds.y + 5,
-                            bounds.width - 10, bounds.height - 10,
-                            10, kSurfaceContainerHighest);
-            const auto dot = pending.file.name.find_last_of('.');
-            std::string extension = dot == std::string::npos
-                ? "FILE" : pending.file.name.substr(dot + 1);
-            if (extension.size() > 4) extension.resize(4);
-            std::transform(extension.begin(), extension.end(), extension.begin(),
-                           [](unsigned char c) {
-                               return static_cast<char>(std::toupper(c));
-                           });
-            drawText(app, app.bodyFont, app.textColor,
-                     bounds.x + 7
-                         + (bounds.width - 14
-                            - textWidth(app, app.bodyFont, extension)) / 2,
-                     bounds.y + 24, extension);
-            std::string detail = formatFileSize(pending.file.size);
-            if (pending.stage == 1) detail = "校验中";
-            else if (pending.stage == 2) detail = "准备上传";
-            else if (pending.stage == 3) {
-                detail = formatDownloadSpeed(pending.speed);
-                if (pending.total != 0) {
-                    detail += " "
-                        + std::to_string(static_cast<int>(
-                              100.0 * pending.bytes / pending.total))
-                        + "%";
-                }
-            } else if (pending.stage >= 5) {
-                detail = "失败 · 点击重试";
-            }
-            drawText(app, app.bodyFont, app.mutedColor,
-                     bounds.x + 7
-                         + (bounds.width - 14
-                            - textWidth(app, app.bodyFont, detail)) / 2,
-                     bounds.y + 43,
-                     ellipsizeText(app, app.bodyFont, detail, bounds.width - 14));
-            }
-            if (pending.stage >= 1 && pending.stage <= 3) {
-                const double progress = pending.total == 0
-                    ? 0.0
-                    : std::clamp(
-                        static_cast<double>(pending.bytes)
-                            / static_cast<double>(pending.total),
-                        0.0, 1.0);
-                fillRoundedRect(app, bounds.x + 7, bounds.y + bounds.height - 5,
-                                bounds.width - 14, 3, 2,
-                                kSurfaceContainerLowest);
-                if (progress > 0) {
-                    fillRoundedRect(
-                        app, bounds.x + 7, bounds.y + bounds.height - 5,
-                        std::max(2, static_cast<int>(
-                            (bounds.width - 14) * progress)),
-                        3, 2, kPrimary);
-                }
-            }
-        }
-        const bool removable = !isFile
-            || app.fileAttachments[itemIndex].stage == 0
-            || app.fileAttachments[itemIndex].stage >= 5;
-        if (app.attachmentHover == tileIndex && removable) {
-            const auto remove = attachmentRemoveBox(app, tileIndex);
-            fillCircle(app, remove.x + remove.width / 2,
-                       remove.y + remove.height / 2, 9, kError);
-            XSetForeground(app.display, app.gc, kSurface);
-            XSetLineAttributes(app.display, app.gc, 2, LineSolid,
-                               CapRound, JoinRound);
-            XDrawLine(app.display, app.canvas, app.gc,
-                      remove.x + 5, remove.y + 5,
-                      remove.x + 13, remove.y + 13);
-            XDrawLine(app.display, app.canvas, app.gc,
-                      remove.x + 5, remove.y + 13,
-                      remove.x + 13, remove.y + 5);
-            XSetLineAttributes(app.display, app.gc, 0, LineSolid,
-                               CapButt, JoinMiter);
-        }
-    }
-    const auto failedFile = failedAttachment(app);
-    if (failedFile != app.fileAttachments.end()) {
-        const int left = composerLeft(app);
-        const int width = std::min(composerWidth(app), 520);
-        const int y = std::max(kTopBarHeight + 6,
-            composerBottom(app) - composerInputHeight(app)
-                - replyRowHeight(app) - 92);
-        fillRoundedRect(app, left, y, width, 28, 10, 0x4b2528);
-        drawText(
-            app, app.bodyFont, app.errorColor, left + 10, y + 19,
-            ellipsizeText(app, app.bodyFont,
-                          "文件发送失败 · " + failedFile->error,
-                          width - 20));
-    }
-
-    if (app.mentionOpen) {
-        const auto popup = mentionPopupBox(
-            app, static_cast<int>(app.mentionRows.size()));
-        fillRoundedRect(app, popup.x, popup.y, popup.width, popup.height,
-                        16, kSurfaceContainerHighest);
-        strokeRoundedRect(app, popup.x, popup.y, popup.width, popup.height,
-                          16, kOutlineVariant);
-        if (app.mentionRows.empty()) {
-            drawText(app, app.bodyFont, app.mutedColor, popup.x + 18,
-                     popup.y + 29, "正在加载群成员…");
-        } else {
-            for (int index = 0;
-                 index < static_cast<int>(app.mentionRows.size()); ++index) {
-                auto &row = app.mentionRows[index];
-                row.bounds = {
-                    popup.x + 4, popup.y + 4 + index * 46,
-                    popup.width - 8, 42};
-                if (index == app.mentionSelected) {
-                    fillRoundedRect(app, row.bounds.x, row.bounds.y,
-                                    row.bounds.width, row.bounds.height,
-                                    12, kSecondaryContainer);
-                }
-                AvatarImage *avatar = avatarFor(app, row.uin, 166, true);
-                drawAvatar(app, avatar, row.bounds.x + 23,
-                           row.bounds.y + 21, 14, row.name);
-                drawText(app, app.bodyFont, app.textColor,
-                         row.bounds.x + 46, row.bounds.y + 19,
-                         ellipsizeText(app, app.bodyFont, row.name,
-                                       row.bounds.width - 120));
-                const auto member = app.groupMembers.find(
-                    app.chats[app.selectedChat].uin);
-                int permission = 0;
-                if (member != app.groupMembers.end()) {
-                    const auto found = member->second.find(row.uin);
-                    if (found != member->second.end()) {
-                        permission = found->second.permission;
-                    }
-                }
-                const std::string detail = permission == 1 ? "群主"
-                    : permission == 2 ? "管理员" : std::to_string(row.uin);
-                drawText(app, app.bodyFont, app.mutedColor,
-                         row.bounds.x + row.bounds.width
-                             - textWidth(app, app.bodyFont, detail) - 12,
-                         row.bounds.y + 26, detail);
-            }
-        }
-    }
-
-    const int conversationWidth = composerWidth(app);
-    const int composerHeight = app.composer.preferredHeight(conversationWidth);
-    const qq::ui::ComposerBox box{composerLeft(app),
-                                  composerBottom(app) - composerHeight,
-                                  conversationWidth, composerHeight};
-    fillRoundedRect(app, box.x, box.y, box.width, box.height, 22,
-                    app.composer.focused() ? kSurfaceContainerHigh
-                                           : kSurfaceContainer);
-    if (!app.searching && app.composer.focused()) {
-        strokeRoundedRect(app, box.x, box.y, box.width, box.height,
-                          22, kPrimary, 1);
-    }
-    const auto attach = attachButton(app);
-    drawPaperclipIcon(app, attach.x + attach.width / 2,
-                      box.y + box.height / 2, kOnSurfaceVariant);
-    const auto send = sendButton(app);
-    const bool canSend = connected && selected
-        && (app.composer.text().find_first_not_of(" \t\n") != std::string::npos
-            || !app.attachments.empty() || hasReadyFiles(app));
-    fillCircle(app, send.x + send.width / 2, send.y + send.height / 2,
-               send.width / 2, canSend ? kPrimary : kSurfaceContainerHigh);
-    drawSendIcon(app, send.x + send.width / 2, send.y + send.height / 2,
-                 canSend ? kOnPrimary : kOnSurfaceVariant);
-    const qq::ui::ComposerBox textBox{
-        box.x + kAttachSide, box.y, box.width - kAttachSide, box.height};
-    app.composer.draw(textBox, app.canvas, app.textDraw, app.gc,
-                      app.textColor, app.mutedColor, !app.searching);
-    if (app.pendingReply.active) {
-        const auto reply = replyBannerBox(app);
-        fillRoundedRect(app, reply.x, reply.y, reply.width, reply.height,
-                        14, kSurfaceContainerHigh);
-        XSetForeground(app.display, app.gc, rgb(kPrimary));
-        XFillRectangle(app.display, app.canvas, app.gc,
-                       reply.x + 10, reply.y + 8, 3, reply.height - 16);
-        const std::string sender = app.pendingReply.senderName.empty()
-            ? "原消息" : app.pendingReply.senderName;
-        drawText(app, app.titleFont, app.textColor,
-                 reply.x + 22, reply.y + 20,
-                 ellipsizeText(app, app.titleFont, sender,
-                               reply.width - 80));
-        const std::string preview = app.pendingReply.quote.text.empty()
-            ? "[消息内容不可用]" : app.pendingReply.quote.text;
-        drawText(app, app.bodyFont, app.mutedColor,
-                 reply.x + 22, reply.y + 38,
-                 ellipsizeText(app, app.bodyFont, preview,
-                               reply.width - 80));
-        const auto cancel = replyCancelBox(app);
-        fillCircle(app, cancel.x + cancel.width / 2,
-                   cancel.y + cancel.height / 2, 14,
-                   kSurfaceContainerHighest);
+    if (readOnly) {
+        XSetForeground(app.display, app.gc, kSurfaceContainer);
+        XFillRectangle(app.display, app.canvas, app.gc, kSidebarWidth, height - 56,
+                       std::max(0, width - kSidebarWidth), 56);
+        const std::string label = "本群已开启全员禁言";
+        const int x = (width + kSidebarWidth - textWidth(app, app.bodyFont, label)) / 2 + 12;
+        const int y = height - 28;
         XSetForeground(app.display, app.gc, kOnSurfaceVariant);
-        XSetLineAttributes(app.display, app.gc, 2, LineSolid,
-                           CapRound, JoinRound);
-        XDrawLine(app.display, app.canvas, app.gc,
-                  cancel.x + 10, cancel.y + 10,
-                  cancel.x + 18, cancel.y + 18);
-        XDrawLine(app.display, app.canvas, app.gc,
-                  cancel.x + 18, cancel.y + 10,
-                  cancel.x + 10, cancel.y + 18);
-        XSetLineAttributes(app.display, app.gc, 0, LineSolid,
-                           CapButt, JoinMiter);
-    }
-    if (app.fileDragActive) {
-        const std::string hint = app.fileDropPending
-            ? "正在读取文件…" : "松开以添加文件";
-        const int hintWidth = textWidth(app, app.bodyFont, hint) + 40;
-        const int hintX = kSidebarWidth + (width - kSidebarWidth - hintWidth) / 2;
-        fillRoundedRect(app, hintX, kTopBarHeight + 18, hintWidth, 38, 19,
-                        kPrimaryContainer);
-        drawText(app, app.bodyFont, app.onPrimaryContainerColor,
-                 hintX + 20, kTopBarHeight + 43, hint);
+        XSetLineAttributes(app.display, app.gc, 2, LineSolid, CapRound, JoinRound);
+        XDrawArc(app.display, app.canvas, app.gc, x - 22, y - 9, 10, 12, 0, 180 * 64);
+        XDrawRectangle(app.display, app.canvas, app.gc, x - 24, y - 3, 14, 11);
+        XSetLineAttributes(app.display, app.gc, 0, LineSolid, CapButt, JoinMiter);
+        drawText(app, app.bodyFont, app.mutedColor, x, y + 5, label);
+    } else if (selected) {
+        drawComposer(app);
     }
     drawMessageContextMenu(app);
     if (app.avatarMenu.open) {
@@ -4772,7 +4817,7 @@ void openMessageMenu(App &app, const App::MessageHit &hit,
     const auto &chat = app.chats[app.selectedChat];
     ensureGroupRoles(app, static_cast<std::size_t>(app.selectedChat));
     const auto entries = messageMenuEntries(
-        *message, true, canRecallMessage(app, chat, *message));
+        *message, true, canRecallMessage(app, chat, *message), !groupReadOnly(app));
     const int width = 180;
     const int height = 12 + static_cast<int>(entries.size()) * 42;
     const int x = std::clamp(
@@ -4803,7 +4848,7 @@ bool handleMessageMenuClick(App &app, const XButtonEvent &mouse)
     const auto &chat = app.chats[app.selectedChat];
     const auto entries = messageMenuEntries(
         *message, app.selectedMessageId == message->uiId,
-        canRecallMessage(app, chat, *message));
+        canRecallMessage(app, chat, *message), !groupReadOnly(app));
     for (int index = 0; index < static_cast<int>(entries.size()); ++index) {
         if (!messageMenuItemBox(app, index).contains(mouse.x, mouse.y)) {
             continue;
@@ -5037,14 +5082,14 @@ void selectChat(App &app, int index)
         app.chats[index].draft.clear();
     }
     app.chats[index].unreadCount = 0;
-    app.composer.setFocused(true);
+    app.composer.setFocused(!groupReadOnly(app));
     ensureHistoryLoaded(app, static_cast<std::size_t>(index), ChatHistory::Trigger::Reselect);
     ensureGroupRoles(app, static_cast<std::size_t>(index));
 }
 
 void sendComposer(App &app)
 {
-    if (app.connection != QqLoginApi::State::Succeeded) return;
+    if (app.connection != QqLoginApi::State::Succeeded || groupReadOnly(app)) return;
     if (app.selectedChat < 0
         || static_cast<std::size_t>(app.selectedChat) >= app.chats.size()) {
         return;
@@ -5155,6 +5200,7 @@ void sendComposer(App &app)
 
 void stagePickedImages(App &app, std::vector<qq::ui::PickedImage> images)
 {
+    if (groupReadOnly(app)) return;
     for (auto &image : images) {
         if (attachmentCount(app) >= 8) break;
         auto thumbnail = makeMediaImage(app, image.bytes);
@@ -5170,6 +5216,7 @@ void stagePickedImages(App &app, std::vector<qq::ui::PickedImage> images)
 
 void stagePickedFiles(App &app, std::vector<qq::ui::PickedFile> files)
 {
+    if (groupReadOnly(app)) return;
     std::vector<qq::ui::PickedImage> images;
     std::vector<qq::ui::PickedFile> ordinaryFiles;
     for (auto &file : files) {
@@ -5244,6 +5291,7 @@ void sendXdndFinished(App &app, Window source, bool accepted)
 
 bool handleFileDropEvent(App &app, const XEvent &event)
 {
+    if (groupReadOnly(app)) return false;
     if (app.page != Page::Main) return false;
     const Atom xdndEnter = XInternAtom(app.display, "XdndEnter", False);
     const Atom xdndPosition = XInternAtom(app.display, "XdndPosition", False);
@@ -5421,6 +5469,11 @@ void showMainPage(App &app, const std::string &loginPayload)
     const int y = std::max(0, (DisplayHeight(app.display, screen) - kMainHeight) / 2);
     app.windowWidth = kMainWidth;
     app.windowHeight = kMainHeight;
+    XSizeHints hints{};
+    hints.flags = PMinSize;
+    hints.min_width = 800;
+    hints.min_height = 480;
+    XSetWMNormalHints(app.display, app.window, &hints);
     XMoveResizeWindow(app.display, app.window, x, y, kMainWidth, kMainHeight);
     setWindowTitle(app, "QQ");
     render(app);
@@ -5503,10 +5556,12 @@ bool initX11(App &app)
     app.gc = XCreateGC(app.display, app.window, 0, nullptr);
     XSetGraphicsExposures(app.display, app.gc, False);
     app.textDraw = XftDrawCreate(app.display, app.canvas, app.visual, app.colormap);
-    app.titleFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=18:weight=bold");
+    app.smallFont = XftFontOpenName(app.display, screen, "sans:size=9");
+    if (!app.smallFont) return false;
+    app.titleFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=12:weight=bold");
     app.bodyFont = XftFontOpenName(app.display, screen, "Noto Sans CJK SC:size=11");
     if (!app.titleFont) {
-        app.titleFont = XftFontOpenName(app.display, screen, "sans:size=18:weight=bold");
+        app.titleFont = XftFontOpenName(app.display, screen, "sans:size=12:weight=bold");
     }
     if (!app.bodyFont) {
         app.bodyFont = XftFontOpenName(app.display, screen, "sans:size=11");
@@ -5523,11 +5578,12 @@ bool initX11(App &app)
         app.emojiBodyFont =
             XftFontOpenName(app.display, screen, "Noto Emoji:size=12");
     }
-    XftColorAllocName(app.display, app.visual, app.colormap, "#dfe2e8", &app.textColor);
-    XftColorAllocName(app.display, app.visual, app.colormap, "#c1c7ce", &app.mutedColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#68bfff", &app.accentColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#f2f6fa", &app.textColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#a2b6c9", &app.mutedColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#ffffff", &app.buttonColor);
-    XftColorAllocName(app.display, app.visual, app.colormap, "#003258", &app.onPrimaryColor);
-    XftColorAllocName(app.display, app.visual, app.colormap, "#cfe5ff",
+    XftColorAllocName(app.display, app.visual, app.colormap, "#082237", &app.onPrimaryColor);
+    XftColorAllocName(app.display, app.visual, app.colormap, "#e1f1ff",
                       &app.onPrimaryContainerColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#6dd58c", &app.successColor);
     XftColorAllocName(app.display, app.visual, app.colormap, "#ffb4ab", &app.errorColor);
@@ -5535,6 +5591,11 @@ bool initX11(App &app)
     app.wmDeleteWindow =
         XInternAtom(app.display, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(app.display, app.window, &app.wmDeleteWindow, 1);
+    XSizeHints loginHints{};
+    loginHints.flags = PMinSize;
+    loginHints.min_width = 380;
+    loginHints.min_height = kLoginHeight;
+    XSetWMNormalHints(app.display, app.window, &loginHints);
     XMapWindow(app.display, app.window);
     return true;
 }
@@ -5622,7 +5683,7 @@ static int runClient(bool resume)
         app.syncMessage = message.empty()
             ? "已同步 " + std::to_string(count) + " 项资料"
             : message + "，" + std::to_string(count) + " 项资料";
-        if (!app.searching && app.selectedChat >= 0) {
+        if (!app.searching && !app.filter && app.selectedChat >= 0) {
             const int rows = visibleChatRows(app);
             if (app.selectedChat < app.chatScroll) {
                 app.chatScroll = app.selectedChat;
@@ -6152,10 +6213,38 @@ static int runClient(bool resume)
         }
         app.mainDirty = true;
     };
+    app.api.onGroupStatus = [&app](std::uint64_t group, bool muted,
+                                   std::uint64_t members, std::uint64_t owner) {
+        const auto chat = findChat(app, group, 82);
+        if (chat == app.chats.end()) return;
+        const bool wasLocked = groupReadOnly(app);
+        const bool newlyMuted = muted && !chat->groupStatus.allMuted;
+        chat->groupStatus = {muted, members, owner};
+        if (chat - app.chats.begin() != app.selectedChat) return;
+        if (muted && owner != app.selfUin) {
+            if (newlyMuted) app.groupRolesLoaded.erase(group);
+            ensureGroupRoles(app, app.selectedChat);
+        }
+        if (groupReadOnly(app)) {
+            app.avatarMenu.open = false;
+            app.mentionOpen = false;
+            app.fileDragActive = false;
+            if (!app.searching) app.composer.setFocused(false);
+        } else if (wasLocked) {
+            app.composer.setFocused(true);
+        }
+        app.mainDirty = true;
+    };
     app.api.onGroupRole = [&app](
         std::uint64_t groupUin, std::uint64_t uin,
         const std::string &uid, const std::string &name, int permission) {
+        const bool self = uin == app.selfUin && app.selectedChat >= 0
+            && app.chats[app.selectedChat].uin == groupUin;
+        const bool wasLocked = self && groupReadOnly(app);
         app.groupPermissions[groupUin][uin] = permission;
+        if (self && wasLocked != groupReadOnly(app) && !app.searching) {
+            app.composer.setFocused(!groupReadOnly(app));
+        }
         if (!uid.empty()) app.uidToUin[uid] = uin;
         auto &member = app.groupMembers[groupUin][uin];
         member.uid = uid;
@@ -6453,10 +6542,17 @@ static int runClient(bool resume)
                 const bool keyPress = event.type == KeyPress;
                 const auto key = keyPress ? XLookupKeysym(&event.xkey, 0) : NoSymbol;
                 const bool click = event.type == ButtonPress && event.xbutton.button == Button1;
-                const bool searchClick = click && qq::ui::ComposerBox{20, 84, 320, 52}
+                if (click && !app.searching && event.xbutton.x >= 0 && event.xbutton.x < kSidebarWidth
+                    && event.xbutton.y >= kFilterY && event.xbutton.y < kChatRowStart) {
+                    app.filter = event.xbutton.x * 4 / kSidebarWidth;
+                    app.chatScroll = 0;
+                    render(app);
+                    continue;
+                }
+                const bool searchClick = click && searchBox
                     .contains(event.xbutton.x, event.xbutton.y);
                 if ((keyPress && key == XK_k && (event.xkey.state & ControlMask)) || searchClick) {
-                    app.searching = !(searchClick && app.searching && event.xbutton.x >= 290);
+                    app.searching = !(searchClick && app.searching && event.xbutton.x >= searchBox.x + searchBox.width - 44);
                     if (!app.searching) app.searchQuery.clear();
                     app.chatScroll = 0;
                     app.composer.setFocused(true);
@@ -6467,6 +6563,7 @@ static int runClient(bool resume)
                     if (XFilterEvent(&event, None)) continue;
                     if (key == XK_Escape || key == XK_Return || key == XK_KP_Enter) {
                         if (key != XK_Escape && !app.chatRows.empty()) {
+                            app.filter = 0;
                             selectChat(app, app.chatRows[app.chatScroll]);
                         }
                         app.searching = false;
@@ -6506,6 +6603,7 @@ static int runClient(bool resume)
                     continue;
                 }
                 if (key == XK_v || key == XK_V) {
+                    if (groupReadOnly(app)) continue;
                     if (auto image = qq::ui::clipboardImage()) {
                         std::vector<qq::ui::PickedImage> images;
                         images.push_back(std::move(*image));
@@ -6546,7 +6644,7 @@ static int runClient(bool resume)
                     }
                     continue;
                 }
-                if (app.pendingReply.active && mouse.button == Button1
+                if (!groupReadOnly(app) && app.pendingReply.active && mouse.button == Button1
                     && replyCancelBox(app).contains(mouse.x, mouse.y)) {
                     app.pendingReply = {};
                     render(app);
@@ -6579,6 +6677,8 @@ static int runClient(bool resume)
                     render(app);
                     continue;
                 }
+                if (groupReadOnly(app) && mouse.x >= kSidebarWidth
+                    && mouse.button != Button4 && mouse.button != Button5) continue;
                 const int hoveredAttachment =
                     attachmentAt(app, mouse.x, mouse.y);
                 bool hoveredAttachmentRemovable =
@@ -6611,7 +6711,7 @@ static int runClient(bool resume)
                     if (fileIndex >= 0
                         && fileIndex
                             < static_cast<int>(app.fileAttachments.size())
-                        && app.connection == QqLoginApi::State::Succeeded
+                        && !groupReadOnly(app) && app.connection == QqLoginApi::State::Succeeded
                         && app.fileAttachments[fileIndex].stage >= 5) {
                         auto &file = app.fileAttachments[fileIndex];
                         const auto chat = findChat(app, file.chatUin, file.chatType);
@@ -6635,7 +6735,7 @@ static int runClient(bool resume)
                     render(app);
                     continue;
                 }
-                if (app.composer.buttonPress(mouse)) {
+                if (!groupReadOnly(app) && app.composer.buttonPress(mouse)) {
                     render(app);
                     continue;
                 }
@@ -6674,6 +6774,7 @@ static int runClient(bool resume)
                             && static_cast<std::size_t>(index) < app.chatRows.size()) {
                             selectChat(app, app.chatRows[index]);
                             if (app.searching) {
+                                app.filter = 0;
                                 app.searching = false;
                                 app.searchQuery.clear();
                                 app.chatScroll = std::max(0, app.selectedChat - row);
@@ -6737,6 +6838,7 @@ static int runClient(bool resume)
                     if (XLookupKeysym(&event.xkey, 0) == XK_Escape) running = false;
                     continue;
                 }
+                if (groupReadOnly(app)) continue;
                 if (app.mentionOpen) {
                     const KeySym key = XLookupKeysym(&event.xkey, 0);
                     if (key == XK_Escape) {
@@ -6805,6 +6907,7 @@ static int runClient(bool resume)
         (void)side;
         XFreePixmap(app.display, mask);
     }
+    if (app.smallFont) XftFontClose(app.display, app.smallFont);
     if (app.titleFont) XftFontClose(app.display, app.titleFont);
     if (app.bodyFont) XftFontClose(app.display, app.bodyFont);
     if (app.emojiTitleFont) XftFontClose(app.display, app.emojiTitleFont);

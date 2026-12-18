@@ -12,12 +12,12 @@
 namespace qq::ui {
 namespace {
 constexpr auto units = PANGO_SCALE;
-constexpr int selectionColor = 0x004a77;
+constexpr int selectionColor = 0x30618a;
 constexpr int inactiveSelectionColor = 0x2b3948;
-constexpr int menuSelectionColor = 0x394857;
-constexpr int accentColor = 0xa8c7fa;
-constexpr int menuSurfaceColor = 0x252a31;
-constexpr int menuOutlineColor = 0x41474d;
+constexpr int menuSelectionColor = 0x2b5278;
+constexpr int accentColor = 0x55ace8;
+constexpr int menuSurfaceColor = 0x242f3d;
+constexpr int menuOutlineColor = 0x35495c;
 constexpr auto pasteTimeout = std::chrono::seconds(3);
 constexpr std::array menuLabels{
     "撤销          Ctrl+Z", "重做          Ctrl+Y", "剪切          Ctrl+X",

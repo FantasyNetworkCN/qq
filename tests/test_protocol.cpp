@@ -458,6 +458,31 @@ void testLoginRequest()
                   "missing QR authorization ticket was accepted");
 }
 
+void testGroupStatus()
+{
+    using qq::wtlogin::Session;
+    auto response = [](std::uint64_t mute, int result = 0) {
+        qq::BinaryWriter info, item, body, envelope;
+        writeProtoUInt(info, 1, 99);
+        writeProtoUInt(info, 6, 345);
+        writeProtoUInt(info, 45, mute);
+        writeProtoUInt(info, 46, 123); // Individual restrictions are not a group-wide mute.
+        writeProtoUInt(item, 1, 1234);
+        writeProtoUInt(item, 2, result);
+        writeProtoMessage(item, 3, info.data());
+        writeProtoMessage(body, 1, item.data());
+        writeProtoMessage(envelope, 4, body.data());
+        return envelope.take();
+    };
+    const auto muted = Session::parseGroupStatus(response(0xffffffff), 1234);
+    require(muted.allMuted && muted.members == 345 && muted.readOnly(100, 0), "missing group mute");
+    require(!muted.readOnly(99, 0) && !muted.readOnly(100, 1) && !muted.readOnly(101, 2),
+            "group manager blocked");
+    require(!Session::parseGroupStatus(response(0), 1234).readOnly(100, 0), "unmute ignored");
+    requireThrows([&] { Session::parseGroupStatus(response(1), 999); }, "wrong group accepted");
+    requireThrows([&] { Session::parseGroupStatus(response(0, 1), 1234); }, "error accepted as unmute");
+}
+
 void testConnectionLifecycle()
 {
     const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -1840,6 +1865,7 @@ int main(int argc, char **argv)
             std::cout << "native signing tests passed\n";
             return 0;
         }
+        testGroupStatus();
         testConnectionLifecycle();
         testHash();
         testTea();

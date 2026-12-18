@@ -3649,6 +3649,41 @@ std::vector<ChatGroup> Session::fetchChatGroups()
     return parseGroupListPayload(response.payload);
 }
 
+GroupStatus Session::parseGroupStatus(const Bytes &response, std::uint64_t group)
+{
+    if (readProtoUIntAt(response, std::array{3}).value_or(0) != 0) {
+        throw std::runtime_error("group status request rejected");
+    }
+    for (const auto &body : readProtoMessages(response, 4)) {
+        for (const auto &item : readProtoMessages(body, 1)) {
+            if (readProtoUIntAt(item, std::array{1}) != group
+                || readProtoUIntAt(item, std::array{2}).value_or(0) != 0) continue;
+            for (const auto &info : readProtoMessages(item, 3)) {
+                GroupStatus status;
+                status.members = readProtoUIntAt(info, std::array{6}).value_or(0);
+                status.owner = readProtoUIntAt(info, std::array{1}).value_or(0);
+                const auto mute = readProtoUIntAt(info, std::array{45});
+                if (!mute && !status.members && !status.owner) continue;
+                status.allMuted = mute.value_or(0) != 0;
+                return status;
+            }
+        }
+    }
+    throw std::runtime_error("missing group status");
+}
+
+GroupStatus Session::fetchGroupStatus(std::uint64_t group)
+{
+    BinaryWriter flags, item, body;
+    for (int field : {1, 6, 45}) writeProtoUInt(flags, field, 1);
+    writeProtoUInt(item, 1, group);
+    writeProtoMessage(item, 2, flags.data());
+    writeProtoUInt(body, 1, appInfo_.appId);
+    writeProtoMessage(body, 2, item.data());
+    return parseGroupStatus(requestService("OidbSvcTrpcTcp.0x88d_0",
+                            buildOidbEnvelope(0x88d, 0, body.data())), group);
+}
+
 std::vector<GroupMemberRole> Session::fetchGroupMemberRoles(
     std::uint64_t groupUin)
 {

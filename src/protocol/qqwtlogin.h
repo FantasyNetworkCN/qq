@@ -230,6 +230,18 @@ struct ChatGroup
     std::string name;
 };
 
+struct GroupStatus
+{
+    bool allMuted = false;
+    std::uint64_t members = 0;
+    std::uint64_t owner = 0;
+
+    bool readOnly(std::uint64_t self, int role) const
+    {
+        return allMuted && !(owner && owner == self) && role != 1 && role != 2;
+    }
+};
+
 struct GroupMemberRole
 {
     std::uint64_t uin = 0;
@@ -264,6 +276,9 @@ public:
     bool registerOnline(std::string &message);
     std::vector<ChatContact> fetchChatContacts();
     std::vector<ChatGroup> fetchChatGroups();
+    GroupStatus fetchGroupStatus(std::uint64_t group);
+    static GroupStatus parseGroupStatus(const std::vector<std::uint8_t> &response,
+                                        std::uint64_t group);
     std::vector<GroupMemberRole> fetchGroupMemberRoles(
         std::uint64_t groupUin);
     std::vector<std::uint8_t> requestService(

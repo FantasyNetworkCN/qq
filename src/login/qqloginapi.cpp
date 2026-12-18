@@ -522,6 +522,11 @@ void QqLoginApi::recallMessage(
     wakeWorker();
 }
 
+void QqLoginApi::watchGroup(std::uint64_t group)
+{
+    if (watchedGroup_.exchange(group) != group) wakeWorker();
+}
+
 void QqLoginApi::loadGroupRoles(std::uint64_t groupUin)
 {
     if (groupUin == 0) return;
@@ -801,6 +806,11 @@ void QqLoginApi::readEvents()
                 }
             } catch (const std::exception &) {
             }
+        } else if (kind == "group_status" && fields.size() == 5) {
+            if (onGroupStatus) {
+                onGroupStatus(std::stoull(std::string(fields[1])), fields[2] == "1",
+                              std::stoull(std::string(fields[3])), std::stoull(std::string(fields[4])));
+            }
         } else if (kind == "group_role" && fields.size() >= 6) {
             try {
                 if (onGroupRole) {
@@ -1003,6 +1013,8 @@ void QqLoginApi::workerLoop(bool resume)
 void QqLoginApi::enterOnline(std::uint64_t uin)
 {
     emittedPinned_.clear();
+    mutedGroups_.clear();
+    managedGroups_.clear();
     std::string onlineMessage;
     if (!session_->registerOnline(onlineMessage)) {
         throw std::runtime_error(
@@ -1139,6 +1151,14 @@ void QqLoginApi::messageLoop()
     };
     std::optional<PendingFile> pendingFile;
     disconnected_ = false;
+    const auto requireWritable = [&](const OutgoingMessage &message) {
+        if (message.type == 82 && mutedGroups_.contains(message.uin)
+            && !managedGroups_.contains(message.uin)) {
+            throw std::runtime_error("本群已开启全员禁言");
+        }
+    };
+    std::uint64_t lastGroup = 0;
+    auto nextGroupCheck = Clock::time_point::min();
     auto nextHeartbeat = Clock::now() + std::chrono::seconds(30);
     while (session_->isOpen() && !stopRequested_ && !restartRequested_ && !cancelRequested_) {
         if (Clock::now() >= nextHeartbeat) {
@@ -1153,6 +1173,23 @@ void QqLoginApi::messageLoop()
         }
         eventfd_t wakeCount{};
         while (::eventfd_read(workerWakeFd_, &wakeCount) < 0 && errno == EINTR) {}
+        const auto group = watchedGroup_.load();
+        if (group && (group != lastGroup || Clock::now() >= nextGroupCheck)) {
+            nextGroupCheck = Clock::now() + std::chrono::seconds(30);
+            try {
+                const auto status = session_->fetchGroupStatus(group);
+                if (status.allMuted && status.owner != session_->state().uin) mutedGroups_.insert(group);
+                else mutedGroups_.erase(group);
+                emitEvent("group_status\t" + std::to_string(group) + "\t"
+                          + (status.allMuted ? "1" : "0") + "\t"
+                          + std::to_string(status.members) + "\t" + std::to_string(status.owner));
+            } catch (const std::exception &) {
+                if (!session_->isOpen()) break;
+                // A failed refresh must not clear a previously confirmed mute.
+                if (std::getenv("QQ_PROTOCOL_DEBUG")) std::fprintf(stderr, "group status unavailable\n");
+            }
+        }
+        lastGroup = group;
         if (pendingFile
             && pendingFile->future.wait_for(std::chrono::milliseconds(0))
                    == std::future_status::ready) {
@@ -1209,6 +1246,7 @@ void QqLoginApi::messageLoop()
                 }
                 const auto file = pendingFile->future.get();
                 pendingFile->stage = "提交文件消息";
+                requireWritable(pendingFile->message);
                 const auto sent = session_->finishFileUpload(
                     pendingFile->message.uin, pendingFile->message.uid, file);
                 emitEvent("file_sent\t" + std::to_string(localId) + "\t"
@@ -1241,6 +1279,7 @@ void QqLoginApi::messageLoop()
                 == std::future_status::ready) {
             try {
                 const auto upload = pendingBatch->future.get();
+                requireWritable(pendingBatch->message);
                 const auto uploadedAt = Clock::now();
                 const std::uint64_t sequence =
                     session_->sendPreparedBatchMessage(
@@ -1293,6 +1332,7 @@ void QqLoginApi::messageLoop()
         }
         if (hasOutgoing) {
             try {
+                requireWritable(outgoing);
                 std::uint64_t sentSequence = 0;
                 if (outgoing.fileMessage) {
                     const auto localId = outgoing.localId;
@@ -1381,7 +1421,10 @@ void QqLoginApi::messageLoop()
                                  static_cast<unsigned long long>(outgoing.uin),
                                  outgoing.type, error.what());
                 }
-                if (outgoing.imageMessage || outgoing.batchMessage) {
+                if (outgoing.fileMessage) {
+                    emitEvent("file_progress\t" + std::to_string(outgoing.localId)
+                              + "\t0\t0\t0\t5\t" + encodeText(error.what()));
+                } else if (outgoing.imageMessage || outgoing.batchMessage) {
                     emitEvent("image_send_error\t"
                               + std::to_string(outgoing.uin) + "\t"
                               + std::to_string(outgoing.type) + "\t"
@@ -1599,6 +1642,10 @@ void QqLoginApi::messageLoop()
                 const auto roles =
                     session_->fetchGroupMemberRoles(groupRolesUin);
                 for (const auto &role : roles) {
+                    if (role.uin == session_->state().uin) {
+                        if (role.permission == 1 || role.permission == 2) managedGroups_.insert(groupRolesUin);
+                        else managedGroups_.erase(groupRolesUin);
+                    }
                     emitEvent(
                         "group_role\t"
                         + std::to_string(groupRolesUin) + "\t"
