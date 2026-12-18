@@ -655,6 +655,12 @@ void testServiceRequest()
 
 void testSendMessagePayload()
 {
+    const auto mixed=qq::wtlogin::buildSendTextRequest(123456789,"u_peer","好[表情]",1,2,false,{}, {},{{3,14}});
+    const auto packet=parseProto(mixed);
+    const auto content=parseProto(protoField(packet,3,2).data);
+    const auto elements=parseProto(protoField(content,1,2).data);
+    require(elements.size()==2 && protoField(parseProto(protoField(parseProto(elements[1].data),2,2).data),1,0).value==14,"QQ face encoded as placeholder");
+    requireThrows([]{qq::wtlogin::buildSendTextRequest(1,"u_peer","test",1,2,false,{}, {},{{1,14}});},"invalid face offset accepted");
     const auto direct = qq::wtlogin::buildSendTextRequest(
         123456789, "u_peer", "hello QQ", 9876543210ULL, 0x12345678U);
     const auto directFields = parseProto(direct);

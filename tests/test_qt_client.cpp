@@ -1,8 +1,11 @@
 #include "qt/client.h"
 #include <QApplication>
 #include <QClipboard>
+#include <QCursor>
 #include <QDialog>
+#include <QDir>
 #include <QFile>
+#include <QMenu>
 #include <QMimeData>
 #include <QScrollBar>
 #include <QSignalSpy>
@@ -146,6 +149,19 @@ struct ClientTest {
         check(c.messages->viewport()->geometry().bottom() <= c.messages->height() - 10,
               "no composer gutter");
         capture("portrait");
+        QTimer::singleShot(0, &c, [] {
+            if (auto menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                QTest::keyClick(menu, Qt::Key_Down);
+                QTest::keyClick(menu, Qt::Key_Return);
+            }
+        });
+        c.messageMenu(photo.center());
+        check(QApplication::clipboard()->image().size() == portrait.size(),
+              "copied placeholder instead of image");
+        c.clipboardRequest = 99;
+        QApplication::clipboard()->setText("newer copy");
+        c.finishImageCopy(99, {});
+        check(QApplication::clipboard()->text() == "newer copy", "old image overwrote clipboard");
         c.messages->scrollToTop();
         QTest::qWait(40);
         capture("voice");
@@ -193,6 +209,10 @@ struct ClientTest {
         auto preview = c.gallery.data();
         auto full = preview ? preview->findChild<QMovie *>() : nullptr;
         check(full && QSignalSpy(full, &QMovie::frameChanged).wait(650), "preview did not animate");
+        QTest::keyClick(preview, Qt::Key_C, Qt::ControlModifier);
+        check(QApplication::clipboard()->mimeData()->data("image/gif") == gif &&
+                  QApplication::clipboard()->mimeData()->hasImage(),
+              "viewer copy lost animation");
         auto previous = preview->findChild<QPushButton *>("previousMedia");
         auto next = preview->findChild<QPushButton *>("nextMedia");
         check(previous && next && previous->isEnabled() && !next->isEnabled(), "gallery boundary");
@@ -455,6 +475,66 @@ struct ClientTest {
         c.jumpToReply({999, 42, {}, {}, {}});
         check(!c.pendingReplyJump && c.hint->text().contains("未找到"),
               "missing quote silently ignored");
+        QTemporaryDir profile;
+        check(profile.isValid(), "temporary sticker source");
+        const auto originals = profile.path() + "/personal_emoji/Ori";
+        const auto collection = profile.path() + "/marketface/123456";
+        QDir().mkpath(originals);
+        QDir().mkpath(collection);
+        check(portrait.save(collection + "/sample_aio.png"), "pack fixture");
+        QFile motion(originals + "/animated.jpg");
+        check(motion.open(QIODevice::WriteOnly) && motion.write(gif) == gif.size(),
+              "animated favorite");
+        motion.close();
+        c.picker->populate(profile.path());
+        c.activateWindow();
+        QTest::qWait(40);
+        const auto local = c.smile->rect().center();
+        const auto global = c.smile->mapToGlobal(local);
+        if (QGuiApplication::platformName() == "xcb") {
+            QCursor::setPos(c.mapToGlobal(QPoint(100, 100)));
+            QTest::qWait(60);
+            QCursor::setPos(global);
+        } else {
+            QEnterEvent enter(local, c.smile->mapTo(&c, local), global);
+            QApplication::sendEvent(c.smile, &enter);
+        }
+        QTest::qWait(410);
+        check(c.picker->isVisible() && !c.picker->docked, "hover did not open picker");
+        check(c.picker->strip->count() == 4 && c.picker->grid->count() >= 190,
+              "wrong pack order or missing faces");
+        capture("hover");
+        QTest::mouseClick(c.smile, Qt::LeftButton);
+        QTest::qWait(320);
+        check(c.picker->docked && c.picker->isVisible() &&
+                  c.picker->x() >= c.panel->geometry().right(),
+              "not docked on right");
+        capture("docked");
+        c.picker->search->setText("微笑");
+        check(c.picker->grid->count() > 0, "face search");
+        c.editor->clear();
+        QTest::qWait(40);
+        auto tile = c.picker->grid->visualItemRect(c.picker->grid->item(0));
+        QTest::mouseClick(c.picker->grid->viewport(), Qt::LeftButton, {}, tile.center());
+        check(c.editor->toPlainText().contains("微笑"), "face not inserted");
+        c.submit();
+        auto chosen = std::find_if(c.current->messages.begin(), c.current->messages.end(),
+                                   [&](const auto &m) { return m.uiId == c.serial; });
+        check(chosen != c.current->messages.end() && !chosen->faces.empty() &&
+                  chosen->faces.front().id == 14,
+              "face not encoded");
+        c.picker->showPack(0);
+        check(c.picker->grid->count() == 1, "recent face missing");
+        c.picker->showPack(2);
+        check(c.picker->grid->count() == 1, "favorite missing");
+        c.picker->pick(c.picker->grid->item(0));
+        check(c.current->attachment == motion.fileName(), "favorite not staged");
+        c.submit();
+        check(c.movies.contains("m" + QString::number(c.serial)), "animated jpg lost GIF data");
+        c.picker->showPack(3);
+        check(c.picker->grid->count() == 1, "pack item missing");
+        QTest::mouseClick(c.smile, Qt::LeftButton);
+        check(!c.picker->isVisible(), "click did not close panel");
         api.onState(State::SignedOut, "账号已被强制下线");
         check(c.pages->currentWidget() == c.signedOut && !c.writable(), "signout not terminal");
         capture("signedout");
@@ -463,6 +543,10 @@ struct ClientTest {
 int main(int argc, char **argv)
 {
     qputenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent");
+    QTemporaryDir home;
+    if (!home.isValid())
+        return 1;
+    qputenv("HOME", home.path().toUtf8());
     QApplication app(argc, argv);
     try {
         ClientTest::run();

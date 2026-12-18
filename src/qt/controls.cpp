@@ -1,7 +1,10 @@
 #include "controls.h"
+#include "stickers.h"
 #include "transfers.h"
 #include <QAbstractTextDocumentLayout>
+#include <QApplication>
 #include <QBuffer>
+#include <QClipboard>
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QPainterPath>
@@ -22,6 +25,20 @@ QFont fontAt(int px, bool bold = false)
     return f;
 }
 } // namespace
+
+bool copyPicture(const QImage &image, const QByteArray &encoded)
+{
+    if (image.isNull())
+        return false;
+    auto data = new QMimeData;
+    if (encoded.startsWith("GIF8"))
+        data->setData("image/gif", encoded);
+    if (encoded.startsWith("RIFF") && encoded.mid(8, 4) == "WEBP")
+        data->setData("image/webp", encoded);
+    data->setImageData(image);
+    QApplication::clipboard()->setMimeData(data);
+    return true;
+}
 
 QMovie *makeMovie(const QByteArray &data, QObject *parent)
 {
@@ -597,8 +614,20 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit,
     if (voice)
         drawVoice(*p, voiceRect, i);
     p->setPen(ink);
-    if (!body.isEmpty())
+    if (!body.isEmpty()) {
         layout.draw(p, QPointF(x + 12, top));
+        const auto faces = i.data(Faces).toMap();
+        for (auto it = faces.begin(); it != faces.end(); ++it) {
+            const auto pos = it.key().toInt();
+            auto line = layout.lineForTextPosition(pos);
+            if (!line.isValid())
+                continue;
+            const auto icon = QPixmap(Stickers::facePath(it.value().toInt()));
+            p->drawPixmap(QRect(x + 12 + qRound(line.cursorToX(pos)),
+                                top + qRound(line.y() + (line.height() - 17) / 2), 17, 17),
+                          icon);
+        }
+    }
     p->setFont(small);
     if (photo) {
         const int right = qMax(x + w - 5, tw + 6);

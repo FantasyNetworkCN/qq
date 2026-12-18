@@ -27,6 +27,7 @@ find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia MultimediaWidgets)
 pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1)
 
 # Runtime resources are packaged under resources/ next to the executable.
+configure_file(resources/qq-faces/names.json resources/qq-faces/names.json COPYONLY)
 file(GLOB face_icons CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/resources/qq-faces/*.png")
 foreach(face_icon IN LISTS face_icons)
     get_filename_component(face_name "${face_icon}" NAME)
@@ -94,6 +95,7 @@ target_link_libraries(qq_core PUBLIC
 add_library(qq_widgets STATIC
         src/qt/client.cpp
         src/qt/controls.cpp
+        src/qt/stickers.cpp
         src/qt/media_viewer.cpp
         src/qt/transfers.cpp
         src/ui/desktop_notify.cpp

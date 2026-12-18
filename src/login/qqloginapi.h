@@ -107,7 +107,8 @@ public:
     void sendMessage(std::uint64_t uin, const std::string &uid,
                      const std::string &text, int type = 166,
                      std::optional<qq::ReplyQuote> reply = std::nullopt,
-                     std::vector<qq::MentionTarget> mentions = {});
+                     std::vector<qq::MentionTarget> mentions = {},
+                     std::vector<qq::FaceSpan> faces = {});
     void sendImage(std::uint64_t uin, const std::string &uid,
                    std::vector<std::uint8_t> image, int type,
                    std::uint32_t width, std::uint32_t height,
@@ -211,6 +212,7 @@ private:
         std::string text;
         int type = 166;
         std::vector<qq::MentionTarget> mentions;
+        std::vector<qq::FaceSpan> faces;
         std::vector<std::uint8_t> image;
         std::uint32_t width = 0;
         std::uint32_t height = 0;

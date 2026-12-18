@@ -7,6 +7,7 @@
 #include <QStyledItemDelegate>
 #include <QVariantAnimation>
 
+bool copyPicture(const QImage &image, const QByteArray &encoded = {});
 QMovie *makeMovie(const QByteArray &data, QObject *parent = nullptr);
 
 class Action final : public QPushButton
@@ -107,7 +108,8 @@ class Rows final : public QStyledItemDelegate
         Voice,
         Video,
         Group,
-        File
+        File,
+        Faces
     };
     void setPlayback(quint64 id, bool loading, bool playing, qint64 position, qint64 duration);
     QRect hitBox(const QModelIndex &index) const;

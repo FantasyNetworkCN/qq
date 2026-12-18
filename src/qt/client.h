@@ -3,6 +3,7 @@
 #include "login/qqloginapi.h"
 #include "media_viewer.h"
 #include "protocol/qqwtlogin.h"
+#include "stickers.h"
 #include "transfers.h"
 #include "ui/chat_history.h"
 #include "ui/chat_search.h"
@@ -65,6 +66,7 @@ class Client : public QWidget
     struct Chat {
         Key key;
         QString name, preview, draft, attachment;
+        QHash<QString, int> faceTokens;
         std::string uid;
         Id sequence = 0;
         qint64 time = 0;
@@ -118,6 +120,11 @@ class Client : public QWidget
     QPushButton *retry, *older;
     Action *send, *jump;
     Editor *editor;
+    QWidget *sidebar;
+    Stickers *picker = nullptr;
+    Action *smile;
+    QTimer hoverOpen, hoverClose;
+    void setPicker(bool show, bool dock);
     QListWidget *list;
     Transcript *messages;
     Rows *messageRows;
@@ -181,6 +188,9 @@ class Client : public QWidget
     void insert(Chat &, Message);
     void submit();
     void stage(const QMimeData *);
+    Id clipboardRequest = 0;
+    void copyMessageImage(const Message &m);
+    void finishImageCopy(Id id, const QByteArray &bytes);
     void messageMenu(QPoint);
     void activate(const Message &);
     void report(QString);

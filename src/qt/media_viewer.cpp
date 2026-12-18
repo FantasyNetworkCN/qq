@@ -208,6 +208,15 @@ void MediaViewer::image(const QPixmap &pix, const QByteArray &bytes)
     layout->setContentsMargins(0, 0, 0, 0);
     auto photo = new PhotoPane(pix, bytes);
     layout->addWidget(photo, 1);
+    auto copy = new QAction("复制图片", photo);
+    copy->setShortcut(QKeySequence::Copy);
+    photo->addAction(copy);
+    photo->setContextMenuPolicy(Qt::ActionsContextMenu);
+    connect(copy, &QAction::triggered, photo,
+            [pix, encoded = QByteArray(bytes.constData(), bytes.size())] {
+                copyPicture(pix.toImage(), encoded);
+                QToolTip::showText(QCursor::pos(), "图片已复制");
+            });
     auto zoom = new QPushButton("查看原始尺寸");
     zoom->setCheckable(true);
     layout->addWidget(zoom, 0, Qt::AlignHCenter);

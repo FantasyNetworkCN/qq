@@ -65,6 +65,7 @@ Client::Client(QWidget *parent)
           case Kind::Video:
               // Authenticated URLs require the protocol transport to strip the private cookie.
               return qq::avatar::fetchMediaBytes(url, 32 * 1024 * 1024);
+          case Kind::Clipboard:
           case Kind::AnimatedThumbnail:
               return qq::avatar::fetchMediaPng(url, true);
           case Kind::VideoThumbnail:
@@ -74,6 +75,8 @@ Client::Client(QWidget *parent)
           }
       })
 {
+    connect(QApplication::clipboard(), &QClipboard::dataChanged, this,
+            [this] { clipboardRequest = 0; });
     buildUi();
     bind();
     bindMedia();
@@ -116,6 +119,10 @@ void Client::start(bool resume)
                 }
                 const auto bytes = QByteArray::fromRawData(
                     reinterpret_cast<const char *>(result.bytes.data()), result.bytes.size());
+                if (kind == Kind::Clipboard) {
+                    finishImageCopy(id, bytes);
+                    continue;
+                }
                 if (kind == Kind::Preview) {
                     if (gallery && id == previewId && logged) {
                         auto pix = QPixmap::fromImage(QImage::fromData(bytes));
@@ -296,8 +303,9 @@ void Client::buildUi()
     auto splitter = new QSplitter;
     splitter->setChildrenCollapsible(false);
     splitter->setHandleWidth(1);
-    box(mainPage)->addWidget(splitter);
+    box(mainPage, true)->addWidget(splitter);
     auto side = new QWidget;
+    sidebar = side;
     side->setMinimumWidth(266);
     side->setMaximumWidth(500);
     splitter->addWidget(side);
@@ -517,36 +525,55 @@ void Client::buildUi()
     input->layout()->addWidget(editor);
     editor->submit = [this] { submit(); };
     editor->attach = [this](auto data) { stage(data); };
-    auto smile = new Action(Action::Smile, "选择表情");
+    smile = new Action(Action::Smile, "悬停预览，点击展开表情");
     input->layout()->addWidget(smile);
-    connect(smile, &QPushButton::clicked, this, [this, smile] {
-        auto popup = new QFrame(this, Qt::Popup);
-        popup->setAttribute(Qt::WA_DeleteOnClose);
-        popup->setStyleSheet("QFrame {background:#202e3c;border-radius:12px;} QPushButton "
-                             "{font-size:22px;padding:0;} QPushButton:hover {background:#36526c;}");
-        auto grid = new QGridLayout(popup);
-        grid->setSpacing(2);
-        int n = 0;
-        for (const auto &emoji :
-             QStringLiteral(
-                 "😀 😄 😂 🥲 😊 😍 😎 🥳 🤔 😅 😭 😤 🙏 👍 👏 🤝 🎉 🔥 ❤️ ✨ 🐧 🐱 ☕ 🌙")
-                 .split(' ')) {
-            auto b = button(emoji);
-            b->setFixedSize(40, 40);
-            grid->addWidget(b, n / 6, n % 6);
-            ++n;
-            connect(b, &QPushButton::clicked, popup, [this, popup, emoji] {
-                if (logged && current && !locked())
-                    editor->insertPlainText(emoji);
-                popup->close();
-                editor->setFocus();
-            });
-        }
-        popup->adjustSize();
-        popup->move(
-            smile->mapToGlobal(QPoint{smile->width() - popup->width(), -popup->height() - 6}));
-        popup->show();
+    picker = new Stickers(mainPage);
+    picker->dismiss = [this] { setPicker(false, false); };
+    picker->choose = [this](QString value, int face) {
+        if (!logged || !current || locked())
+            return false;
+        if (face >= 0) {
+            auto token = "[" + Stickers::faceName(face) + "]";
+            current->faceTokens[token] = face;
+            editor->insertPlainText(token);
+        } else if (QDir::isAbsolutePath(value)) {
+            if (!current->image.isNull() || !current->attachment.isEmpty()) {
+                report("请先发送或取消现有附件");
+                return false;
+            }
+            QImageReader reader(value);
+            reader.setDecideFormatFromContent(true);
+            const auto size = reader.size();
+            if (!size.isValid() || qint64(size.width()) * size.height() > 8000000 ||
+                QFileInfo(value).size() > 8 * 1024 * 1024) {
+                report("该表情已失效或尺寸过大");
+                return false;
+            }
+            current->attachment = value;
+            current->asFile = false;
+            updateComposer();
+        } else
+            editor->insertPlainText(value);
+        editor->setFocus();
+        if (!picker->docked)
+            setPicker(false, false);
+        return true;
+    };
+    hoverOpen.setSingleShot(true);
+    hoverClose.setSingleShot(true);
+    connect(&hoverOpen, &QTimer::timeout, this, [this] {
+        if (!picker->docked && smile->isVisible())
+            setPicker(true, false);
     });
+    connect(&hoverClose, &QTimer::timeout, this, [this] {
+        if (!picker->docked && !picker->underMouse() && !smile->underMouse() &&
+            !QApplication::activeModalWidget())
+            picker->hide();
+    });
+    smile->installEventFilter(this);
+    picker->installEventFilter(this);
+    connect(smile, &QPushButton::clicked, this,
+            [this] { setPicker(!picker->docked, !picker->docked); });
     send = new Action(Action::Send, "发送 (Enter)");
     input->layout()->addWidget(send);
     connect(send, &QPushButton::clicked, this, &Client::submit);
@@ -625,7 +652,9 @@ void Client::buildUi()
             this->close();
             return;
         }
-        if (drawer->isVisible())
+        if (picker->isVisible())
+            setPicker(false, false);
+        else if (drawer->isVisible())
             toggleMenu(false);
         else if (header->currentIndex())
             close->click();
@@ -643,12 +672,54 @@ void Client::buildUi()
     });
 }
 
+void Client::setPicker(bool show, bool dock)
+{
+    hoverOpen.stop();
+    hoverClose.stop();
+    if (show && (!logged || !current || locked()))
+        return;
+    auto *layout = static_cast<QBoxLayout *>(mainPage->layout());
+    if (picker->docked && !dock) {
+        layout->removeWidget(picker);
+        picker->setMaximumHeight(QWIDGETSIZE_MAX);
+        panel->setMinimumWidth(440);
+        sidebar->setMinimumWidth(266);
+    }
+    picker->docked = dock;
+    smile->setProperty("transferring", dock);
+    smile->update();
+    if (!show) {
+        picker->hide();
+        if (!locked())
+            editor->setFocus();
+        return;
+    }
+    if (dock) {
+        sidebar->setMinimumWidth(200);
+        panel->setMinimumWidth(300);
+        picker->setFixedWidth(qBound(250, width() - 720, 296));
+        picker->setMinimumHeight(0);
+        picker->setMaximumHeight(QWIDGETSIZE_MAX);
+        layout->addWidget(picker);
+    } else {
+        picker->setFixedSize(346, qMin(425, mainPage->height() - 90));
+        const auto anchor = smile->mapTo(mainPage, QPoint(0, 0));
+        picker->move(
+            qBound(6, anchor.x() + 88 - picker->width(), mainPage->width() - picker->width() - 6),
+            qMax(4, anchor.y() - picker->height() - 6));
+    }
+    picker->show();
+    picker->raise();
+}
+
 void Client::toggleMenu(bool show)
 {
     if (!logged || (!show && !drawer->isVisible()))
         return;
     slide->stop();
     if (show) {
+        if (picker->isVisible() && !picker->docked)
+            setPicker(false, false);
         shade->setGeometry(mainPage->rect());
         shade->show();
         shade->raise();
@@ -665,6 +736,12 @@ void Client::toggleMenu(bool show)
 void Client::resizeEvent(QResizeEvent *e)
 {
     QWidget::resizeEvent(e);
+    if (picker && picker->isVisible()) {
+        if (picker->docked)
+            picker->setFixedWidth(qBound(250, width() - 720, 296));
+        else
+            setPicker(true, false);
+    }
     if (drawer->isVisible()) {
         shade->setGeometry(mainPage->rect());
         drawer->setFixedHeight(mainPage->height());
@@ -672,6 +749,20 @@ void Client::resizeEvent(QResizeEvent *e)
 }
 bool Client::eventFilter(QObject *o, QEvent *e)
 {
+    if (picker && !picker->docked && (o == smile || o == picker)) {
+        if (e->type() == QEvent::Enter) {
+            hoverClose.stop();
+            if (o == smile && !picker->isVisible())
+                hoverOpen.start(180);
+        }
+        if (e->type() == QEvent::Leave) {
+            hoverOpen.stop();
+            hoverClose.start(260);
+        }
+    }
+    if (picker && !picker->docked && picker->isVisible() && o == messages->viewport() &&
+        e->type() == QEvent::MouseButtonPress)
+        picker->hide();
     if (e->type() == QEvent::MouseButtonPress) {
         if (o == shade) {
             toggleMenu(false);
@@ -778,7 +869,9 @@ void Client::updateState(State next, QString text)
     state = next;
     stateText->setText(text);
     if (next == State::SignedOut) {
+        setPicker(false, false);
         logged = false;
+        clipboardRequest = 0;
         pendingReplyJump.reset();
         resolving.clear();
         for (auto id : std::as_const(downloading))
@@ -836,6 +929,7 @@ void Client::bind()
     };
     api.onLogin = [this](const auto &payload) {
         self = str(payload).section('\t', 0, 0).section('=', 1).toULongLong();
+        picker->setAccount(self, str(payload).section('\t', 2, 2).section('=', 1));
         qr->clear();
         logged = true;
         pages->setCurrentWidget(mainPage);
@@ -1098,6 +1192,8 @@ void Client::select(Chat *c)
     if (!c)
         return;
     if (current != c) {
+        if (!picker->docked)
+            picker->hide();
         pendingReplyJump.reset();
         pressedQuote = 0;
         messageRows->highlight(0);
@@ -1239,6 +1335,8 @@ void Client::updateComposer()
         p.end();
         avatar->setPixmap(round);
     }
+    if (locked() && picker->isVisible())
+        setPicker(false, false);
     lock->setVisible(locked());
     composer->setVisible(!locked());
     replyRow->setVisible(c.reply.has_value());
@@ -1323,6 +1421,27 @@ void Client::redrawMessages()
         if (m.reply)
             row->setData(Rows::Quote, QVariant::fromValue(describeReply(*m.reply)));
         auto text = str(m.text);
+        if (!m.faces.empty()) {
+            QVariantMap icons;
+            QString rendered;
+            std::size_t offset = 0;
+            for (const auto &face : m.faces) {
+                if (face.offset < offset || face.offset >= m.text.size() ||
+                    !std::string_view(m.text).substr(face.offset).starts_with(qq::facePlaceholder))
+                    continue;
+                if (!QFileInfo::exists(Stickers::facePath(face.id)))
+                    continue;
+                rendered += QString::fromUtf8(m.text.data() + offset, face.offset - offset);
+                icons[QString::number(rendered.size())] = face.id;
+                rendered += QChar(0x3000);
+                offset = face.offset + qq::facePlaceholder.size();
+            }
+            rendered += QString::fromUtf8(m.text.data() + offset, m.text.size() - offset);
+            if (!icons.isEmpty()) {
+                text = rendered;
+                row->setData(Rows::Faces, icons);
+            }
+        }
         if (m.kind == qq::MediaKind::Voice) {
             row->setData(Rows::Voice, m.voiceSeconds);
             if (text == "[语音]")
@@ -1440,7 +1559,43 @@ void Client::submit()
         return;
     auto &c = *current;
     const auto [id, type] = c.key;
-    const auto text = editor->toPlainText().toStdString();
+    auto text = editor->toPlainText().toStdString();
+    std::vector<qq::FaceSpan> faces;
+    if (text.size() > 65536) {
+        report("消息太长，请分段发送");
+        return;
+    }
+    if (!c.faceTokens.isEmpty()) {
+        const auto input = editor->toPlainText();
+        std::string converted;
+        int last = 0;
+        for (int pos = 0; pos < input.size(); ++pos) {
+            if (input[pos] != '[')
+                continue;
+            int end = input.mid(pos, 41).indexOf(']');
+            if (end < 0)
+                continue;
+            end += pos;
+            auto it = c.faceTokens.constFind(input.mid(pos, end - pos + 1));
+            if (it == c.faceTokens.cend())
+                continue;
+            converted += input.mid(last, pos - last).toStdString();
+            faces.push_back({converted.size(), std::uint32_t(it.value())});
+            converted += qq::facePlaceholder;
+            last = end + 1;
+            pos = end;
+        }
+        converted += input.mid(last).toStdString();
+        text = std::move(converted);
+    }
+    if (faces.size() > 256) {
+        report("单条消息最多 256 个表情");
+        return;
+    }
+    if (!faces.empty() && (!c.attachment.isEmpty() || !c.image.isNull())) {
+        report("请将 QQ 黄豆和附件分开发送");
+        return;
+    }
     std::erase_if(c.mentions, [&](const auto &mention) {
         return text.find("@" + mention.name) == std::string::npos;
     });
@@ -1472,6 +1627,7 @@ void Client::submit()
     if (!c.asFile && !c.attachment.isEmpty() && QFileInfo(c.attachment).size() <= 8 * 1024 * 1024) {
         QImageReader reader(c.attachment);
         reader.setAutoTransform(true);
+        reader.setDecideFormatFromContent(true);
         if (reader.canRead() && reader.format() == "gif") {
             QFile file(c.attachment);
             if (file.open(QIODevice::ReadOnly))
@@ -1523,7 +1679,9 @@ void Client::submit()
         publishTransfer(m.uiId);
         api.sendFile(id, c.uid, c.attachment.toStdString(), type, m.uiId);
     } else
-        api.sendMessage(id, c.uid, text, type, c.reply, c.mentions);
+        api.sendMessage(id, c.uid, text, type, c.reply, c.mentions, faces);
+    m.faces = std::move(faces);
+    c.faceTokens.clear();
     insert(c, std::move(m));
     c.attachment.clear();
     c.image = {};
@@ -1707,6 +1865,39 @@ void Client::continueReplyJump()
                                      : "网络断开，暂时无法查找原消息");
 }
 
+void Client::copyMessageImage(const Message &m)
+{
+    clipboardRequest = 0;
+    if (!logged || m.recalled)
+        return;
+    const auto key = "m" + QString::number(m.uiId);
+    auto movie = movies.object(key);
+    const auto buffer = movie ? qobject_cast<QBuffer *>(movie->device()) : nullptr;
+    const auto &url = m.download.empty() ? m.url : m.download;
+    if (buffer || url.empty() || m.url == "local" || loader.eventFd() < 0) {
+        const bool ok = copyPicture(picture(key).toImage(), buffer ? buffer->data() : QByteArray{});
+        report(ok ? "图片已复制" : "图片不可用，请重新加载后再试");
+        return;
+    }
+    clipboardRequest = m.uiId;
+    loader.request({Kind::Clipboard, m.uiId}, url);
+    report("正在复制图片…");
+}
+void Client::finishImageCopy(Id id, const QByteArray &bytes)
+{
+    if (!logged || !id || id != clipboardRequest)
+        return;
+    clipboardRequest = 0;
+    auto image = QImage::fromData(bytes);
+    if (image.isNull()) {
+        auto cached = images.object("m" + QString::number(id));
+        report(cached && copyPicture(cached->toImage()) ? "原图不可用，已复制预览图"
+                                                        : "图片加载失败，未修改剪贴板");
+    } else {
+        copyPicture(image, QByteArray(bytes.constData(), bytes.size()));
+        report("图片已复制");
+    }
+}
 void Client::messageMenu(QPoint point)
 {
     if (!current)
@@ -1720,7 +1911,11 @@ void Client::messageMenu(QPoint point)
     const auto m = *found;
     auto source = current;
     QMenu menu(this);
-    auto copy = menu.addAction("复制");
+    const bool photo = m.kind == qq::MediaKind::Image || m.kind == qq::MediaKind::Sticker;
+    auto copy = menu.addAction(photo ? "复制图片" : "复制");
+    auto caption = photo && !m.text.empty() && m.text != "[图片]" && m.text != "[动画表情]"
+                       ? menu.addAction("复制文字")
+                       : nullptr;
     auto reply = writable() && !m.recalled && !m.pending && !m.failed && (m.seq || m.serverId)
                      ? menu.addAction("回复")
                      : nullptr;
@@ -1743,7 +1938,9 @@ void Client::messageMenu(QPoint point)
     auto action = menu.exec(messages->viewport()->mapToGlobal(point));
     if (!action || !logged || current != source)
         return;
-    if (action == copy)
+    if (action == copy && photo)
+        copyMessageImage(m);
+    else if (action == copy || action == caption)
         QApplication::clipboard()->setText(str(m.text));
     else if (action == reply && writable()) {
         beginReply(m);

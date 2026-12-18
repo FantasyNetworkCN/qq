@@ -287,11 +287,13 @@ public:
                                   const std::string &peerUid,
                                   const std::string &text,
                                   const std::optional<ReplyQuote> &reply = std::nullopt,
-                                  const std::vector<MentionTarget> &mentions = {});
+                                  const std::vector<MentionTarget> &mentions = {},
+                                  const std::vector<FaceSpan> &faces = {});
     std::uint64_t sendGroupTextMessage(std::uint64_t groupUin,
                                        const std::string &text,
                                        const std::optional<ReplyQuote> &reply = std::nullopt,
-                                       const std::vector<MentionTarget> &mentions = {});
+                                       const std::vector<MentionTarget> &mentions = {},
+                                       const std::vector<FaceSpan> &faces = {});
     void recallMessage(std::uint64_t chatUin, const std::string &peerUid,
                        int type, std::uint64_t sequence,
                        std::uint32_t random, std::int64_t time,
@@ -381,7 +383,8 @@ std::vector<std::uint8_t> buildSendTextRequest(
     const std::string &text, std::uint64_t clientSequence,
     std::uint32_t random, bool group = false,
     const std::optional<ReplyQuote> &reply = std::nullopt,
-    const std::vector<MentionTarget> &mentions = {});
+    const std::vector<MentionTarget> &mentions = {},
+    const std::vector<FaceSpan> &faces = {});
 std::vector<std::uint8_t> buildGroupHistoryRequest(
     std::uint64_t groupUin, std::uint64_t endSequence, std::uint32_t count);
 HistoryPage parseGroupHistoryResponse(const std::vector<std::uint8_t> &response,

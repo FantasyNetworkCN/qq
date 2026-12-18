@@ -2298,14 +2298,37 @@ Bytes buildSendTextPayload(std::uint64_t peerUin, const std::string &peerUid,
                            const std::string &text, std::uint64_t clientSequence,
                            std::uint32_t random, bool group,
                            const std::optional<ReplyQuote> &reply = std::nullopt,
-                           const std::vector<MentionTarget> &mentions = {})
+                           const std::vector<MentionTarget> &mentions = {},
+                           const std::vector<FaceSpan> &faces = {})
 {
     if (peerUin == 0 || text.empty() || (!group && peerUid.empty())) {
         throw std::invalid_argument("invalid QQ text message payload");
     }
     BinaryWriter richText;
     appendReplyElement(richText, reply);
-    appendTextWithMentions(richText, text, mentions);
+    // FaceSpan offsets are UTF-8 byte positions, just like the receive path.
+    std::size_t cursor = 0;
+    for (const auto &span : faces) {
+        if (span.offset < cursor || span.offset > text.size()
+            || !std::string_view(text).substr(span.offset).starts_with(facePlaceholder)) {
+            throw std::invalid_argument("invalid QQ face offset");
+        }
+        appendTextWithMentions(richText, text.substr(cursor, span.offset - cursor), mentions);
+        BinaryWriter face, element;
+        writeProtoUInt(face, 1, span.id);
+        if (span.id < 260) {
+            writeProtoMessage(element, 2, face.data());
+        } else {
+            BinaryWriter common;
+            writeProtoUInt(common, 1, 33);
+            writeProtoMessage(common, 2, face.data());
+            writeProtoUInt(common, 3, 1);
+            writeProtoMessage(element, 53, common.data());
+        }
+        writeProtoMessage(richText, 2, element.data());
+        cursor = span.offset + facePlaceholder.size();
+    }
+    appendTextWithMentions(richText, text.substr(cursor), mentions);
 
     BinaryWriter body;
     writeProtoMessage(body, 1, richText.data());
@@ -3290,10 +3313,11 @@ Bytes buildSendTextRequest(std::uint64_t peerUin, const std::string &peerUid,
                            const std::string &text, std::uint64_t clientSequence,
                            std::uint32_t random, bool group,
                            const std::optional<ReplyQuote> &reply,
-                           const std::vector<MentionTarget> &mentions)
+                           const std::vector<MentionTarget> &mentions,
+                           const std::vector<FaceSpan> &faces)
 {
     return buildSendTextPayload(peerUin, peerUid, text, clientSequence, random,
-                                group, reply, mentions);
+                                group, reply, mentions, faces);
 }
 
 Session::Session(AppInfo appInfo)
@@ -3788,7 +3812,8 @@ std::uint64_t Session::sendTextMessage(std::uint64_t peerUin,
                                        const std::string &peerUid,
                                        const std::string &text,
                                        const std::optional<ReplyQuote> &reply,
-                                       const std::vector<MentionTarget> &mentions)
+                                       const std::vector<MentionTarget> &mentions,
+                                       const std::vector<FaceSpan> &faces)
 {
     if (peerUin == 0 || peerUid.empty() || text.empty()) {
         throw std::invalid_argument("invalid QQ text message");
@@ -3802,7 +3827,7 @@ std::uint64_t Session::sendTextMessage(std::uint64_t peerUin,
         (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
     const Bytes payload =
         buildSendTextPayload(peerUin, peerUid, text, clientSequence, random,
-                             false, reply, mentions);
+                             false, reply, mentions, faces);
     const Bytes response =
         requestService("MessageSvc.PbSendMsg", payload);
     const auto fields = parseProtoFields(response);
@@ -3832,7 +3857,8 @@ std::uint64_t Session::sendTextMessage(std::uint64_t peerUin,
 std::uint64_t Session::sendGroupTextMessage(std::uint64_t groupUin,
                                             const std::string &text,
                                             const std::optional<ReplyQuote> &reply,
-                                            const std::vector<MentionTarget> &mentions)
+                                            const std::vector<MentionTarget> &mentions,
+                                            const std::vector<FaceSpan> &faces)
 {
     if (groupUin == 0 || text.empty()) {
         throw std::invalid_argument("invalid QQ group text message");
@@ -3846,7 +3872,7 @@ std::uint64_t Session::sendGroupTextMessage(std::uint64_t groupUin,
         (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
     const Bytes payload =
         buildSendTextPayload(groupUin, "", text, clientSequence, random, true,
-                             reply, mentions);
+                             reply, mentions, faces);
     const Bytes response = requestService("MessageSvc.PbSendMsg", payload);
     const auto fields = parseProtoFields(response);
     std::int32_t result = 0;

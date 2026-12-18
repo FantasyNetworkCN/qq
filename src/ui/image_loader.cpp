@@ -38,7 +38,7 @@ void ImageLoader::request(Key key, const std::string &url, Priority priority)
 {
     if (key.id == 0 || eventFd_ < 0) return;
     const std::size_t lane = (key.kind == Kind::Preview || key.kind == Kind::Video) ? 2
-        : (key.kind == Kind::Thumbnail
+        : (key.kind == Kind::Clipboard || key.kind == Kind::Thumbnail
            || key.kind == Kind::AnimatedThumbnail
            || key.kind == Kind::VideoThumbnail) ? 1 : 0;
     {
@@ -48,6 +48,13 @@ void ImageLoader::request(Key key, const std::string &url, Priority priority)
             || std::find(active_.begin(), active_.end(), key) != active_.end()
             || std::any_of(results_.begin(), results_.end(), matches)) return;
         auto &pending = requests_[lane];
+        if (key.kind == Kind::Clipboard) {
+            std::erase_if(pending, [](const Request &r) { return r.key.kind == Kind::Clipboard; });
+            if (pending.size() >= maxRequests[lane]) pending.pop_back();
+            pending.push_front({key, url, priority});
+            changed_.notify_all();
+            return;
+        }
         const auto existing = std::find_if(pending.begin(), pending.end(), matches);
         if (existing != pending.end()) {
             if (priority == Priority::VisibleSender && existing->priority != priority) {

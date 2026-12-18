@@ -25,6 +25,7 @@ public:
         AnimatedThumbnail,
         VideoThumbnail,
         Video,
+        Clipboard,
         Preview
     };
     enum class Priority { Normal, VisibleSender };

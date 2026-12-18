@@ -379,7 +379,8 @@ void QqLoginApi::cancel()
 void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
                              const std::string &text, int type,
                              std::optional<qq::ReplyQuote> reply,
-                             std::vector<qq::MentionTarget> mentions)
+                             std::vector<qq::MentionTarget> mentions,
+                             std::vector<qq::FaceSpan> faces)
 {
     if (uin == 0 || text.empty() || (type == 166 && uid.empty())) return;
     const std::lock_guard lock(outgoingMutex_);
@@ -390,6 +391,7 @@ void QqLoginApi::sendMessage(std::uint64_t uin, const std::string &uid,
     message.type = type;
     message.reply = std::move(reply);
     message.mentions = std::move(mentions);
+    message.faces = std::move(faces);
     outgoing_.push_back(std::move(message));
     wakeWorker();
 }
@@ -606,6 +608,10 @@ void QqLoginApi::readEvents()
                 if (fields.size() >= 3) {
                     payload += "\t";
                     payload += fields[2];
+                }
+                if (fields.size() >= 4) {
+                    payload += "\t";
+                    payload += fields[3];
                 }
                 onLogin(payload);
             }
@@ -1022,7 +1028,8 @@ void QqLoginApi::enterOnline(std::uint64_t uin)
     }
     saveSession();
     emitEvent("logged_in\tuin=" + std::to_string(uin)
-              + "\tdevice=" + cleanField(session_->state().deviceName));
+              + "\tdevice=" + cleanField(session_->state().deviceName)
+              + "\tuid=" + cleanField(session_->state().uid));
     syncContacts();
     int attempt = 0;
     for (;;) {
@@ -1394,11 +1401,11 @@ void QqLoginApi::messageLoop()
                 } else if (outgoing.type == 82) {
                     sentSequence = session_->sendGroupTextMessage(
                         outgoing.uin, outgoing.text, outgoing.reply,
-                        outgoing.mentions);
+                        outgoing.mentions, outgoing.faces);
                 } else {
                     sentSequence = session_->sendTextMessage(
                         outgoing.uin, outgoing.uid, outgoing.text,
-                        outgoing.reply, outgoing.mentions);
+                        outgoing.reply, outgoing.mentions, outgoing.faces);
                 }
                 if (!outgoing.fileMessage && !outgoing.imageMessage
                     && !outgoing.batchMessage) {
@@ -1413,6 +1420,7 @@ void QqLoginApi::messageLoop()
                     sent.text = outgoing.text;
                     sent.sequence = sentSequence;
                     sent.reply = outgoing.reply;
+                    sent.faces = outgoing.faces;
                     emitIncomingMessage(sent, false);
                 }
             } catch (const std::exception &error) {
