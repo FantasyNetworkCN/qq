@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QScrollBar>
 #include <QSignalSpy>
+#include <QSlider>
 #include <QTest>
 #include <QVideoWidget>
 #include <iostream>
@@ -164,7 +165,9 @@ struct ClientTest {
             "C05FVFNDQVBFMi4wAwEAAAAh+QQACQAAACwAAAAAIAAgAAACHoSPqcvtD6OctNqLs968+w+"
             "G4kiW5omm6sq27gubBQAh+QQACQAAACwAAAAAIAAgAIAAAP8AAAACHoSPqcvtD6OctNqLs968+w+"
             "G4kiW5omm6sq27gubBQA7");
-        push(14, "[动画表情]", qq::MediaKind::Image);
+        const auto portraitId = c.current->messages.back().uiId;
+        push(14, "不应进入媒体查看器", qq::MediaKind::NoMedia);
+        push(15, "[动画表情]", qq::MediaKind::Image);
         const auto gifId = c.current->messages.back().uiId;
         const auto gifKey = "m" + QString::number(gifId);
         c.storeImage(gifId, gif);
@@ -187,18 +190,76 @@ struct ClientTest {
         auto preview = c.findChild<QDialog *>();
         auto full = preview ? preview->findChild<QMovie *>() : nullptr;
         check(full && QSignalSpy(full, &QMovie::frameChanged).wait(650), "preview did not animate");
+        auto previous = preview->findChild<QPushButton *>("previousMedia");
+        auto next = preview->findChild<QPushButton *>("nextMedia");
+        check(previous && next && previous->isEnabled() && !next->isEnabled(), "gallery boundary");
+        QTest::keyClick(preview, Qt::Key_Left);
+        check(c.previewId == portraitId && !previous->isEnabled() &&
+                  !preview->findChild<QMovie *>(),
+              "left did not replace GIF with portrait");
+        QTest::keyClick(preview, Qt::Key_Left);
+        check(c.previewId == portraitId, "left wrapped at start");
+        QTest::keyClick(preview, Qt::Key_Right);
+        check(c.previewId == gifId && preview->findChild<QMovie *>(), "right did not restore GIF");
+        QTest::mouseClick(previous, Qt::LeftButton);
+        check(c.previewId == portraitId, "previous button failed");
+        QTest::mouseClick(next, Qt::LeftButton);
+        check(c.previewId == gifId, "next button failed");
+        api.onMessage(101, 166, 101, now + 16, "", "", "[视频]", false, true, qq::MediaKind::Video,
+                      "https://example.invalid/poster.jpg",
+                      "https://example.invalid/video.mp4#qqcookie=00", true, false, 16, {},
+                      std::nullopt, {}, 0, {}, {}, {}, {}, {}, {}, 0, 0, 0, 0);
+        auto videoId = c.current->messages.back().uiId;
+        QPixmap cover(320, 180);
+        cover.fill(QColor("#3b7991"));
+        if (qEnvironmentVariableIsSet("QQ_TEST_COVER"))
+            check(cover.load(qEnvironmentVariable("QQ_TEST_COVER")), "cannot read extracted frame");
+        c.images.insert("m" + QString::number(videoId), new QPixmap(cover), 225);
+        c.schedule(true);
+        QTest::qWait(50);
+        const auto last = model->index(c.messages->count() - 1, 0);
+        check(last.data(Rows::Video).toBool() && !last.data(Rows::Media).toString().isEmpty() &&
+                  last.data(Rows::Preview).toString().isEmpty(),
+              "video still rendered as placeholder text");
+        auto coverBox = c.messageRows->hitBox(last);
+        check(coverBox.width() > 200 && coverBox.height() > 100, "video preview size");
+        capture("video-bubble");
+        if (qEnvironmentVariableIsSet("QQ_TEST_SCREENSHOTS"))
+            preview->grab().save(qEnvironmentVariable("QQ_TEST_SCREENSHOTS") + "/gallery.png");
+        QTest::keyClick(preview, Qt::Key_Right);
+        check(c.previewId == videoId && !next->isEnabled(), "new video missing from gallery");
+        c.select(&c.chats.at({102, 82}));
+        QTest::keyClick(preview, Qt::Key_Left);
+        check(c.previewId == gifId, "gallery crossed into another conversation");
         preview->close();
+        check(!c.gallery && c.previewId == 0, "pending preview survived close");
         // Optional fixture for headless playback checks with a local video.
         if (qEnvironmentVariableIsSet("QQ_TEST_VIDEO")) {
             QFile clip(qEnvironmentVariable("QQ_TEST_VIDEO"));
             check(clip.open(QIODevice::ReadOnly), "cannot open video fixture");
-            c.showVideo({}, clip.readAll());
-            auto player = c.video->findChild<QMediaPlayer *>();
-            check(player && c.video->findChild<QVideoWidget *>(), "missing Qt video output");
+            c.select(&c.chats.at({101, 166}));
+            c.activate(c.current->messages.back());
+            c.gallery->video({}, clip.readAll());
+            auto player = c.gallery->findChild<QMediaPlayer *>();
+            check(player && c.gallery->findChild<QVideoWidget *>(), "missing Qt video output");
             for (int n = 0; n < 100 && !player->hasVideo(); ++n)
                 QTest::qWait(30);
             check(player->hasVideo() && player->error() == QMediaPlayer::NoError,
                   "video stream did not load");
+            auto slider = c.gallery->findChild<QSlider *>();
+            check(slider && slider->maximum() > 0, "video has no seek range");
+            slider->setValue(slider->maximum() / 2);
+            slider->sliderReleased();
+            check(player->position() > 0, "seeking failed");
+            auto fullscreen = c.gallery->findChild<QPushButton *>("fullscreen");
+            check(fullscreen, "missing fullscreen control");
+            fullscreen->click();
+            check(c.gallery->isFullScreen(), "fullscreen failed");
+            QTest::keyClick(c.gallery, Qt::Key_Escape);
+            check(c.gallery && !c.gallery->isFullScreen(), "Esc closed fullscreen viewer");
+            QPointer<QMediaPlayer> playing = player;
+            QTest::keyClick(c.gallery, Qt::Key_Left);
+            check(!playing && c.previewId == gifId, "video continued after switching");
         }
         api.onState(State::SignedOut, "账号已被强制下线");
         check(c.pages->currentWidget() == c.signedOut && !c.writable(), "signout not terminal");

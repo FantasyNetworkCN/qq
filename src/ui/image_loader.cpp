@@ -58,7 +58,7 @@ void ImageLoader::request(Key key, const std::string &url, Priority priority)
         }
         if (pending.size() >= maxRequests[lane]) {
             // Only the most recently opened preview is still useful.
-            if (key.kind != Kind::Preview && (priority != Priority::VisibleSender
+            if (lane != 2 && (priority != Priority::VisibleSender
                 || pending.back().priority == Priority::VisibleSender)) return;
             pending.pop_back();
         }

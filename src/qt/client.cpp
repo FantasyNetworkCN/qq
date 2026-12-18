@@ -1,7 +1,6 @@
 #include "client.h"
 #include "protocol/qqavatar.h"
 #include <QAudioOutput>
-#include <QVideoWidget>
 #include <QtWidgets>
 
 namespace
@@ -105,21 +104,30 @@ void Client::start(bool resume)
             for (auto &result : loader.takeResults()) {
                 const auto [kind, id] = result.key;
                 if (kind == Kind::Video) {
-                    if (id != previewId || !logged)
+                    if (!gallery || id != previewId || !logged)
                         continue;
                     if (result.bytes.empty())
-                        report("视频下载失败或超过 32 MiB 预览限制");
+                        gallery->loading("视频下载失败或超过 32 MiB 预览限制");
                     else
-                        showVideo({},
-                                  QByteArray(reinterpret_cast<const char *>(result.bytes.data()),
-                                             result.bytes.size()));
+                        gallery->video(
+                            {}, QByteArray(reinterpret_cast<const char *>(result.bytes.data()),
+                                           result.bytes.size()));
                     continue;
                 }
                 const auto bytes = QByteArray::fromRawData(
                     reinterpret_cast<const char *>(result.bytes.data()), result.bytes.size());
                 if (kind == Kind::Preview) {
-                    if (id == previewId && logged)
-                        showImage(QPixmap::fromImage(QImage::fromData(bytes)), bytes);
+                    if (gallery && id == previewId && logged) {
+                        auto pix = QPixmap::fromImage(QImage::fromData(bytes));
+                        if (pix.isNull()) {
+                            if (auto fallback = images.object("m" + QString::number(id)))
+                                pix = *fallback;
+                        }
+                        gallery->image(pix, bytes);
+                    }
+                } else if (kind == Kind::Thumbnail && bytes.isEmpty() &&
+                           videoSources.contains(id)) {
+                    loader.request({Kind::VideoThumbnail, id}, videoSources.value(id));
                 } else if (kind == Kind::UserAvatar || kind == Kind::GroupAvatar) {
                     auto pix = QPixmap::fromImage(QImage::fromData(bytes));
                     if (!pix.isNull())
@@ -157,27 +165,6 @@ void Client::start(bool resume)
     if (api.start(resume))
         watch(api.eventFd(), [this] { api.readEvents(); });
 }
-namespace
-{
-QMovie *makeMovie(const QByteArray &data, QObject *parent = nullptr)
-{
-    if (!data.startsWith("GIF8") && !(data.startsWith("RIFF") && data.mid(8, 4) == "WEBP"))
-        return nullptr;
-    auto buffer = new QBuffer;
-    // The loader releases its raw storage when this event finishes.
-    buffer->setData(QByteArray(data.constData(), data.size()));
-    buffer->open(QIODevice::ReadOnly);
-    auto movie = new QMovie(buffer, {}, parent);
-    buffer->setParent(movie);
-    movie->setCacheMode(QMovie::CacheNone);
-    if (!movie->isValid() || movie->frameCount() == 1) {
-        delete movie;
-        return nullptr;
-    }
-    return movie;
-}
-} // namespace
-
 void Client::storeImage(Id id, const QByteArray &data)
 {
     const auto key = "m" + QString::number(id);
@@ -240,7 +227,9 @@ QPixmap Client::picture(const QString &key)
         return *p;
     const auto id = key.mid(1).toULongLong();
     if (key.startsWith('m')) {
-        if (media.contains(id) && media.value(id) != "local")
+        if (videoSources.contains(id) && media.value(id) == videoSources.value(id))
+            loader.request({Kind::VideoThumbnail, id}, videoSources.value(id));
+        else if (media.contains(id) && media.value(id) != "local")
             loader.request(
                 {animatedIds.contains(id) ? Kind::AnimatedThumbnail : Kind::Thumbnail, id},
                 media.value(id));
@@ -375,10 +364,11 @@ void Client::buildUi()
     right->addWidget(header);
     auto normal = new QWidget;
     header->addWidget(normal);
-    auto h = box(normal, true, 6, 10);
+    auto h = box(normal, true, 6, 2);
     avatar = label();
     avatar->setFixedSize(40, 40);
     h->addWidget(avatar);
+    h->addSpacing(8);
     auto titles = new QVBoxLayout;
     titles->setSpacing(0);
     h->addLayout(titles, 1);
@@ -391,6 +381,39 @@ void Client::buildUi()
     }
     auto findButton = new Action(Action::Search, "搜索已加载的消息 (Ctrl+F)");
     h->addWidget(findButton);
+    auto mediaButton = new Action(Action::Gallery, "查看最近的图片和视频");
+    h->addWidget(mediaButton);
+    connect(mediaButton, &QPushButton::clicked, this, [this] {
+        if (!current)
+            return;
+        for (auto it = current->messages.rbegin(); it != current->messages.rend(); ++it) {
+            if (it->viewable()) {
+                openMedia(*it);
+                return;
+            }
+        }
+        report("当前会话尚未加载图片或视频");
+    });
+    auto more = new Action(Action::More, "会话操作");
+    h->addWidget(more);
+    connect(more, &QPushButton::clicked, this, [this, more, findButton] {
+        if (!current)
+            return;
+        QMenu menu(this);
+        auto copy = menu.addAction(current->isGroup() ? "复制群号" : "复制 QQ 号");
+        auto searchAction = menu.addAction("搜索聊天记录");
+        auto latest = menu.addAction("回到最新消息");
+        auto result = menu.exec(
+            more->mapToGlobal(QPoint(more->width() - menu.sizeHint().width(), more->height())));
+        if (!logged || !result)
+            return;
+        if (result == copy)
+            QApplication::clipboard()->setText(QString::number(current->key.first));
+        if (result == searchAction)
+            findButton->click();
+        if (result == latest)
+            messages->scrollToBottom();
+    });
     auto finder = new QWidget;
     header->addWidget(finder);
     auto f = box(finder, true, 6, 3);
@@ -436,7 +459,8 @@ void Client::buildUi()
     messages->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(messages, &QWidget::customContextMenuRequested, this, &Client::messageMenu);
     connect(messages, &QListWidget::itemDoubleClicked, this, [this](auto item) {
-        if (auto m = messageAt(item); m && m->kind != qq::MediaKind::Voice)
+        if (auto m = messageAt(item);
+            m && m->kind != qq::MediaKind::Voice && m->kind != qq::MediaKind::Video)
             activate(*m);
     });
     jump = new Action(Action::Down, "回到最新消息");
@@ -646,7 +670,8 @@ bool Client::eventFilter(QObject *o, QEvent *e)
         auto mouse = static_cast<QMouseEvent *>(e);
         const auto point = mouse->position().toPoint();
         auto index = messages->indexAt(point);
-        if (mouse->button() == Qt::LeftButton && index.data(Rows::Voice).isValid() &&
+        if (mouse->button() == Qt::LeftButton &&
+            (index.data(Rows::Voice).isValid() || index.data(Rows::Video).toBool()) &&
             messageRows->hitBox(index).contains(point)) {
             if (auto m = messageAt(messages->item(index.row())))
                 activate(*m);
@@ -934,6 +959,8 @@ void Client::bind()
                 m.reply.reset();
                 m.kind = qq::MediaKind::NoMedia;
                 m.forward.clear();
+                if (gallery && galleryKey == Key{id, type})
+                    navigateMedia(0, true);
                 break;
             }
         schedule();
@@ -962,6 +989,8 @@ void Client::insert(Chat &c, Message m)
     auto pos = std::upper_bound(c.messages.begin(), c.messages.end(), m.time,
                                 [](auto time, const auto &item) { return time < item.time; });
     c.messages.insert(pos, std::move(m));
+    if (gallery && galleryKey == c.key)
+        navigateMedia(0, true);
     schedule();
 }
 void Client::setFolder(int n)
@@ -1064,6 +1093,7 @@ void Client::redrawList()
         item->setData(Rows::Time, stamp(c->time));
         item->setData(Rows::Badge, c->unread);
         item->setData(Rows::Pin, c->pin >= 0);
+        item->setData(Rows::Group, c->isGroup());
         item->setData(Rows::Muted, c->muted);
         item->setData(Rows::Avatar, avatarKey(c->key.first, c->isGroup()));
         item->setData(Qt::AccessibleTextRole, c->name);
@@ -1146,6 +1176,7 @@ void Client::redrawMessages()
     media.clear();
     mediaRows.clear();
     animatedIds.clear();
+    videoSources.clear();
     if (!find.query.empty())
         find.find(items);
     counter->setText(find.query.empty() ? QString()
@@ -1187,9 +1218,20 @@ void Client::redrawMessages()
             if (text == "[语音]")
                 text.clear();
         }
-        if ((m.kind == qq::MediaKind::Image || m.kind == qq::MediaKind::Sticker) &&
-            (!m.url.empty() || !m.download.empty())) {
+        const bool isVideo = m.kind == qq::MediaKind::Video;
+        if (isVideo || ((m.kind == qq::MediaKind::Image || m.kind == qq::MediaKind::Sticker) &&
+                        (!m.url.empty() || !m.download.empty()))) {
             media[m.uiId] = m.url.empty() ? m.download : m.url;
+            if (isVideo) {
+                row->setData(Rows::Video, true);
+                if (text == "[视频]" || text == "视频")
+                    text.clear();
+                const auto &source = m.download.empty() ? m.url : m.download;
+                if (!source.empty())
+                    videoSources[m.uiId] = source;
+                else
+                    row->setData(Rows::ImageSize, QSize(0, 0));
+            }
             const auto key = "m" + QString::number(m.uiId);
             row->setData(Rows::Media, key);
             row->setData(Rows::Animated, m.animated || movies.contains(key));
@@ -1469,50 +1511,84 @@ void Client::bindMedia()
             viewer->appendPlainText(str(error));
     };
 }
-void Client::showImage(QPixmap pix, const QByteArray &data)
+void Client::openMedia(const Message &message)
 {
-    if (pix.isNull()) {
-        report("图片加载失败");
+    if (!gallery) {
+        gallery = new MediaViewer(this);
+        gallery->navigate = [this](int step) { navigateMedia(step); };
+        connect(gallery, &QDialog::finished, this, [this] {
+            previewId = 0;
+            gallery = nullptr;
+        });
+    }
+    galleryKey = current->key;
+    previewId = message.uiId;
+    navigateMedia(0);
+    if (gallery) {
+        gallery->show();
+        gallery->raise();
+        gallery->activateWindow();
+    }
+}
+
+void Client::navigateMedia(int step, bool refreshOnly)
+{
+    if (!gallery || !logged)
+        return;
+    const auto chat = chats.find(galleryKey);
+    if (chat == chats.end()) {
+        gallery->close();
         return;
     }
-    auto dialog = new QDialog(this);
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setWindowTitle("图片");
-    auto scroll = new QScrollArea;
-    scroll->setAlignment(Qt::AlignCenter);
-    auto image = label();
-    const auto available = screen()->availableSize() * .85;
-    const auto fit = pix.size().boundedTo(available);
-    auto movie = makeMovie(data, image);
-    if (movie)
-        image->setMovie(movie);
-    auto scale = [image, pix, movie](qreal factor) {
-        const auto size = pix.size() * factor;
-        if (movie)
-            movie->setScaledSize(size);
-        else
-            image->setPixmap(pix.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        image->resize(size);
-    };
-    scale(qMin(1., qMin(double(fit.width()) / pix.width(), double(fit.height()) / pix.height())));
-    if (movie)
-        movie->start();
-    scroll->setWidget(image);
-    auto layout = box(dialog);
-    layout->addWidget(scroll, 1);
-    auto zoom = button("查看原始尺寸");
-    zoom->setCheckable(true);
-    layout->addWidget(zoom);
-    connect(zoom, &QPushButton::toggled, dialog, [=](bool original) {
-        auto area = scroll->viewport()->size();
-        scale(original ? 1.
-                       : qMin(1., qMin(double(area.width()) / pix.width(),
-                                       double(area.height()) / pix.height())));
-        zoom->setText(original ? "适应窗口" : "查看原始尺寸");
-    });
-    dialog->resize(image->size().expandedTo({220, 140}) + QSize(6, 48));
-    dialog->show();
+    // Resolve by message identity on every navigation. History inserts and new
+    // messages may invalidate pointers or shift an index while the viewer is open.
+    using Media = qq::MediaKind;
+    std::vector<const Message *> entries;
+    int index = -1;
+    for (const auto &m : chat->second.messages) {
+        if (!m.viewable())
+            continue;
+        if (m.uiId == previewId)
+            index = int(entries.size());
+        entries.push_back(&m);
+    }
+    if (index < 0) {
+        gallery->close();
+        return;
+    }
+    index += step;
+    if (index < 0 || index >= int(entries.size()))
+        return;
+    const auto &m = *entries[index];
+    const bool video = m.kind == Media::Video;
+    gallery->setNavigation(index, int(entries.size()), video ? "视频" : "图片");
+    if (refreshOnly)
+        return;
+    previewId = m.uiId;
+    const auto key = "m" + QString::number(m.uiId);
+    auto movie = movies.object(key);
+    auto buffer = movie ? qobject_cast<QBuffer *>(movie->device()) : nullptr;
+    if (!video && (m.url == "local" || buffer)) {
+        gallery->image(picture(key), buffer ? buffer->data() : QByteArray{});
+        return;
+    }
+    const auto &url = m.download.empty() ? m.url : m.download;
+    const QUrl source(str(url));
+    if (!source.isValid() || source.scheme() != "https" || source.host().isEmpty()) {
+        gallery->loading(video ? "视频地址不可用" : "图片地址不可用");
+        return;
+    }
+    if (video && url.find("#qqcookie=") == std::string::npos) {
+        gallery->video(source);
+        return;
+    }
+    if (!video && images.contains(key) && !images.object(key)->isNull())
+        gallery->image(*images.object(key), {});
+    else
+        gallery->loading(video ? "正在加载视频…" : "正在加载图片…");
+    loader.request({video ? Kind::Video : Kind::Preview, m.uiId}, url);
 }
+
 void Client::updatePlayback()
 {
     messageRows->setPlayback(activeVoice, activeVoice && !audio,
@@ -1577,49 +1653,6 @@ void Client::playVoice()
     updatePlayback();
 }
 
-void Client::showVideo(const QUrl &source, QByteArray data)
-{
-    if (video)
-        video->close();
-    auto dialog = new QDialog(this);
-    video = dialog;
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->resize(700, 480);
-    dialog->setWindowTitle("视频");
-    auto layout = box(dialog);
-    auto surface = new QVideoWidget(dialog);
-    layout->addWidget(surface, 1);
-    auto pause = button("暂停");
-    layout->addWidget(pause);
-    auto player = new QMediaPlayer(dialog);
-    player->setAudioOutput(new QAudioOutput(player));
-    player->setVideoOutput(surface);
-    connect(player, &QMediaPlayer::playbackStateChanged, dialog, [pause](auto state) {
-        pause->setText(state == QMediaPlayer::PlayingState ? "暂停" : "播放");
-    });
-    connect(player, &QMediaPlayer::errorOccurred, dialog, [pause] {
-        pause->setText("视频播放失败");
-        pause->setEnabled(false);
-    });
-    connect(pause, &QPushButton::clicked, player, [player] {
-        if (player->playbackState() == QMediaPlayer::PlayingState)
-            player->pause();
-        else
-            player->play();
-    });
-    connect(dialog, &QDialog::finished, player, &QMediaPlayer::stop);
-    if (!data.isEmpty()) {
-        auto buffer = new QBuffer(player);
-        buffer->setData(data);
-        buffer->open(QIODevice::ReadOnly);
-        player->setSourceDevice(buffer);
-    } else {
-        player->setSource(source);
-    }
-    dialog->show();
-    player->play();
-}
-
 void Client::activate(const Message &m)
 {
     if (!logged || m.recalled || !current)
@@ -1637,16 +1670,8 @@ void Client::activate(const Message &m)
         dialog->show();
         forwards[m.uiId] = viewer;
         api.loadForwarded(m.uiId, m.forward, current->key.first, current->key.second, current->uid);
-    } else if (m.kind == Media::Image || m.kind == Media::Sticker) {
-        if (m.url == "local") {
-            const auto key = "m" + QString::number(m.uiId);
-            auto movie = movies.object(key);
-            auto buffer = movie ? qobject_cast<QBuffer *>(movie->device()) : nullptr;
-            showImage(picture(key), buffer ? buffer->data() : QByteArray{});
-            return;
-        }
-        previewId = m.uiId;
-        loader.request({Kind::Preview, m.uiId}, m.download.empty() ? m.url : m.download);
+    } else if (m.kind == Media::Image || m.kind == Media::Sticker || m.kind == Media::Video) {
+        openMedia(m);
     } else if (m.kind == Media::File) {
         if (downloads.eventFd() < 0) {
             report("无法启动下载");
@@ -1699,19 +1724,5 @@ void Client::activate(const Message &m)
             voice.request(m.uiId, m.url.empty() ? m.download : m.url);
         else
             recoverVoice(m);
-    } else if (m.kind == Media::Video) {
-        const auto &url = m.download.empty() ? m.url : m.download;
-        const QUrl source(str(url));
-        if (!source.isValid() || source.scheme() != "https" || source.host().isEmpty()) {
-            report("视频地址不可用");
-            return;
-        }
-        previewId = m.uiId;
-        if (url.find("#qqcookie=") != std::string::npos) {
-            report("正在加载视频…");
-            loader.request({Kind::Video, m.uiId}, url);
-        } else {
-            showVideo(source);
-        }
     }
 }

@@ -153,6 +153,33 @@ void testAnimatedThumbnailKey()
     require(results.size() == 2,
             "animated and static thumbnails with the same id were deduplicated");
 }
+void testLatestPreviewWins()
+{
+    std::promise<void> started, release;
+    auto ready = started.get_future();
+    auto resume = release.get_future();
+    ImageLoader loader([&](auto key, const auto &) -> ImageLoader::Bytes {
+        if (key.id == 1) {
+            started.set_value();
+            resume.wait_for(2s);
+        }
+        return {1};
+    });
+    require(loader.start(), "preview worker failed");
+    loader.request({Kind::Preview, 1});
+    require(ready.wait_for(2s) == std::future_status::ready, "preview did not start");
+    loader.request({Kind::Preview, 2});
+    loader.request({Kind::Video, 3});
+    release.set_value();
+    pollfd event{loader.eventFd(), POLLIN, 0};
+    std::vector<std::uint64_t> ids;
+    while (ids.size() < 2) {
+        require(::poll(&event, 1, 2000) == 1, "preview result missing");
+        for (auto &result : loader.takeResults())
+            ids.push_back(result.key.id);
+    }
+    require(ids == std::vector<std::uint64_t>{1, 3}, "stale preview displaced new video");
+}
 } // namespace
 
 int main()
@@ -161,6 +188,7 @@ int main()
         testBlockedFetch();
         testBlockedThumbnail();
         testAnimatedThumbnailKey();
+        testLatestPreviewWins();
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "image loader tests failed: " << error.what() << '\n';

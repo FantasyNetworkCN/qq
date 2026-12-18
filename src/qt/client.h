@@ -1,6 +1,7 @@
 #pragma once
 #include "controls.h"
 #include "login/qqloginapi.h"
+#include "media_viewer.h"
 #include "protocol/qqwtlogin.h"
 #include "ui/chat_history.h"
 #include "ui/chat_search.h"
@@ -51,6 +52,12 @@ class Client : public QWidget
         qq::MediaKind kind = qq::MediaKind::NoMedia;
         std::optional<qq::ReplyQuote> reply;
         std::vector<qq::FaceSpan> faces;
+        bool viewable() const
+        {
+            return !recalled && forward.empty() &&
+                   (kind == qq::MediaKind::Image || kind == qq::MediaKind::Sticker ||
+                    kind == qq::MediaKind::Video);
+        }
         std::size_t bytes() const;
     };
     struct Chat {
@@ -78,7 +85,8 @@ class Client : public QWidget
     qq::ui::FileDownloader downloads;
     qq::ui::VoiceAudio voice;
     QMediaPlayer *audio = nullptr;
-    QPointer<QDialog> video;
+    QPointer<MediaViewer> gallery;
+    Key galleryKey{};
     Id self = 0, serial = 0, activeVoice = 0, previewId = 0;
     std::size_t stored = 0;
     State state = State::Starting;
@@ -90,6 +98,7 @@ class Client : public QWidget
     QCache<QString, QPixmap> images{12 * 1024};
     QHash<quint64, std::string> media;
     QSet<quint64> animatedIds;
+    QHash<quint64, std::string> videoSources;
     QCache<QString, QMovie> movies{16 * 1024};
     QHash<QString, int> mediaRows;
     void storeImage(Id id, const QByteArray &data);
@@ -114,7 +123,8 @@ class Client : public QWidget
     void updatePlayback();
     void recoverVoice(const Message &m);
     QSet<quint64> downloading;
-    void showVideo(const QUrl &source, QByteArray data = {});
+    void openMedia(const Message &message);
+    void navigateMedia(int step, bool refreshOnly = false);
     void playVoice();
     void stopAudio();
     Message *messageAt(QListWidgetItem *item);
@@ -141,7 +151,6 @@ class Client : public QWidget
     void stage(const QMimeData *);
     void messageMenu(QPoint);
     void activate(const Message &);
-    void showImage(QPixmap, const QByteArray &data = {});
     void report(QString);
     bool locked() const;
     bool writable() const;

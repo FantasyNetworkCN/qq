@@ -1,15 +1,31 @@
 #pragma once
 #include <QListWidget>
+#include <QMovie>
 #include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QStyledItemDelegate>
 #include <QVariantAnimation>
 
+QMovie *makeMovie(const QByteArray &data, QObject *parent = nullptr);
+
 class Action final : public QPushButton
 {
   public:
-    enum Symbol { Menu, Search, Send, Attach, Down, Close, Back, Next, Refresh, Smile };
+    enum Symbol {
+        Menu,
+        Search,
+        Send,
+        Attach,
+        Down,
+        Close,
+        Back,
+        Next,
+        Refresh,
+        Smile,
+        Gallery,
+        More
+    };
     Action(Symbol symbol, const QString &name);
 
   private:
@@ -68,7 +84,9 @@ class Rows final : public QStyledItemDelegate
         Sent,
         ImageSize,
         Animated,
-        Voice
+        Voice,
+        Video,
+        Group
     };
     void setPlayback(quint64 id, bool loading, bool playing, qint64 position, qint64 duration);
     QRect hitBox(const QModelIndex &index) const;

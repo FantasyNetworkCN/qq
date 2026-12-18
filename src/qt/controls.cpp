@@ -1,5 +1,6 @@
 #include "controls.h"
 #include <QAbstractTextDocumentLayout>
+#include <QBuffer>
 #include <QKeyEvent>
 #include <QMimeData>
 #include <QPainterPath>
@@ -20,6 +21,24 @@ QFont fontAt(int px, bool bold = false)
     return f;
 }
 } // namespace
+
+QMovie *makeMovie(const QByteArray &data, QObject *parent)
+{
+    if (!data.startsWith("GIF8") && !(data.startsWith("RIFF") && data.mid(8, 4) == "WEBP"))
+        return nullptr;
+    auto buffer = new QBuffer;
+    // The loader releases its raw storage when this event finishes.
+    buffer->setData(QByteArray(data.constData(), data.size()));
+    buffer->open(QIODevice::ReadOnly);
+    auto movie = new QMovie(buffer, {}, parent);
+    buffer->setParent(movie);
+    movie->setCacheMode(QMovie::CacheNone);
+    if (!movie->isValid() || movie->frameCount() == 1) {
+        delete movie;
+        return nullptr;
+    }
+    return movie;
+}
 
 Action::Action(Symbol icon, const QString &name) : symbol(icon)
 {
@@ -107,6 +126,17 @@ void Action::paintEvent(QPaintEvent *)
         p.drawArc(-8, -8, 16, 16, 0, 290 * 16);
         p.drawLine(8, 0, 8, -6);
         p.drawLine(8, 0, 2, 0);
+        break;
+    case Gallery:
+        p.drawRoundedRect(-9, -8, 18, 16, 3, 3);
+        p.drawEllipse(QPoint(4, -3), 1, 1);
+        p.drawPolyline(QPolygon{{-8, 5}, {-3, -1}, {2, 4}, {5, 1}, {9, 5}});
+        break;
+    case More:
+        p.setBrush(color);
+        p.setPen(Qt::NoPen);
+        for (int y : {-6, 0, 6})
+            p.drawEllipse(QPoint(0, y), 2, 2);
         break;
     case Smile:
         p.drawEllipse(QPoint(), 10, 10);
@@ -221,12 +251,12 @@ void Rows::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex
     if (active || (opt.state & QStyle::State_MouseOver))
         p->fillRect(0, 0, w, 62, active ? QColor("#2b5278") : QColor("#202e3c"));
     avatar(*p, {10, 8, 46, 46}, i);
-    auto line = [&](QString text, int y, int right, QFont f, QColor color) {
+    auto line = [&](QString text, int y, int right, QFont f, QColor color, int left = 67) {
         p->setFont(f);
         p->setPen(color);
         p->drawText(
-            67, y,
-            p->fontMetrics().elidedText(text.simplified(), Qt::ElideRight, qMax(0, right - 67)));
+            left, y,
+            p->fontMetrics().elidedText(text.simplified(), Qt::ElideRight, qMax(0, right - left)));
     };
     auto date = i.data(Time).toString();
     const QColor secondary = active ? QColor("#dfedff") : muted;
@@ -234,7 +264,18 @@ void Rows::paint(QPainter *p, const QStyleOptionViewItem &opt, const QModelIndex
     p->setPen(secondary);
     int right = w - 12 - p->fontMetrics().horizontalAdvance(date);
     p->drawText(right, 23, date);
-    line(i.data(Name).toString(), 24, right - 7, fontAt(15, true), ink);
+    const bool group = i.data(Group).toBool();
+    if (group) {
+        p->save();
+        p->setPen(Qt::NoPen);
+        p->setBrush(ink);
+        p->drawEllipse(QPointF(73, 15), 2.6, 2.6);
+        p->drawEllipse(QPointF(79, 16), 2.1, 2.1);
+        p->drawRoundedRect(68, 19, 10, 5, 2, 2);
+        p->drawRoundedRect(79, 20, 4, 4, 1, 1);
+        p->restore();
+    }
+    line(i.data(Name).toString(), 24, right - 7, fontAt(14, true), ink, group ? 88 : 67);
     right = w - 12;
     if (int n = i.data(Badge).toInt()) {
         const auto text = n > 999 ? QString("999+") : QString::number(n);
@@ -320,6 +361,7 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
     const auto name = i.data(Sender).toString(), quote = i.data(Quote).toString();
     const auto media = i.data(Media).toString(), stamp = i.data(Time).toString();
     const bool voice = i.data(Voice).isValid();
+    const bool video = i.data(Video).toBool();
     const bool photo = !media.isEmpty() && text.isEmpty() && name.isEmpty() && quote.isEmpty();
     const int limit = qBound(128, r.width() - 112, 430);
     const QFont normal = fontAt(15), small = fontAt(12), bold = fontAt(14, true);
@@ -350,9 +392,11 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
     QSize imageSize;
     if (!media.isEmpty()) {
         const auto src = i.data(ImageSize).toSize();
-        const int maxSide = i.data(Animated).toBool() ? 240 : 360;
+        const int maxSide = video ? 390 : i.data(Animated).toBool() ? 240 : 360;
         const auto maxSize = QSize(qMin(limit - (photo ? 0 : 16), maxSide), maxSide);
-        imageSize = src.isEmpty() ? QSize(qMin(208, maxSize.width()), 156)
+        imageSize = src.isEmpty() ? (video ? QSize(320, 180).scaled(qMin(320, maxSize.width()), 180,
+                                                                    Qt::KeepAspectRatio)
+                                           : QSize(qMin(208, maxSize.width()), 156))
                                   : src.scaled(maxSize, Qt::KeepAspectRatio);
         imageSize.setWidth(qMax(1, imageSize.width()));
         imageSize.setHeight(qMax(1, imageSize.height()));
@@ -430,12 +474,27 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit) 
         if (pix.isNull()) {
             p->fillRect(image, QColor("#233649"));
             p->setPen(muted);
-            p->drawText(image, Qt::AlignCenter,
-                        i.data(ImageSize).isValid() ? "图片不可用" : "图片加载中…");
+            if (video) {
+                p->setFont(small);
+                p->drawText(image.adjusted(0, 68, 0, 0), Qt::AlignCenter,
+                            i.data(ImageSize).isValid() ? "点击播放" : "正在加载封面…");
+            } else {
+                p->drawText(image, Qt::AlignCenter,
+                            i.data(ImageSize).isValid() ? "图片不可用" : "图片加载中…");
+            }
         } else {
             QRect fitted({}, pix.size().scaled(image.size(), Qt::KeepAspectRatio));
             fitted.moveCenter(image.center());
             p->drawPixmap(fitted, pix);
+        }
+        if (video) {
+            const auto center = image.center();
+            p->setPen(Qt::NoPen);
+            p->setBrush(QColor(0, 0, 0, 145));
+            p->drawEllipse(center, 22, 22);
+            p->setBrush(Qt::white);
+            p->drawPolygon(
+                QPolygon{center + QPoint(-5, -9), center + QPoint(10, 0), center + QPoint(-5, 9)});
         }
         p->restore();
     }

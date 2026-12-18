@@ -94,6 +94,7 @@ target_link_libraries(qq_core PUBLIC
 add_library(qq_widgets STATIC
         src/qt/client.cpp
         src/qt/controls.cpp
+        src/qt/media_viewer.cpp
         src/ui/desktop_notify.cpp
         src/ui/voice_audio.cpp
 )
