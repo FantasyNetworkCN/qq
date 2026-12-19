@@ -94,6 +94,8 @@ class Rows final : public QStyledItemDelegate
         Avatar,
         Out,
         Sender,
+        RoleBadge,
+        SpecialTitle,
         Day,
         Quote,
         Media,

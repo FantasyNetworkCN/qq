@@ -564,17 +564,6 @@ void QqLoginApi::watchGroup(std::uint64_t group)
     if (watchedGroup_.exchange(group) != group) wakeWorker();
 }
 
-void QqLoginApi::loadGroupRoles(std::uint64_t groupUin)
-{
-    if (groupUin == 0) return;
-    const std::lock_guard lock(groupRolesMutex_);
-    if (std::find(groupRoleRequests_.begin(), groupRoleRequests_.end(),
-                  groupUin) == groupRoleRequests_.end()) {
-        groupRoleRequests_.push_back(groupUin);
-    }
-    wakeWorker();
-}
-
 void QqLoginApi::wakeWorker()
 {
     if (workerWakeFd_ < 0) return;
@@ -860,27 +849,12 @@ void QqLoginApi::readEvents()
                 onGroupStatus(std::stoull(std::string(fields[1])), fields[2] == "1",
                               std::stoull(std::string(fields[3])), std::stoull(std::string(fields[4])));
             }
-        } else if (kind == "group_role" && fields.size() >= 6) {
-            try {
-                if (onGroupRole) {
-                    onGroupRole(
-                        std::stoull(std::string(fields[1])),
-                        std::stoull(std::string(fields[2])),
-                        decodeText(std::string(fields[3])),
-                        decodeText(std::string(fields[4])),
-                        std::stoi(std::string(fields[5])));
-                }
-            } catch (const std::exception &) {
-            }
-        } else if (kind == "group_roles_done" && fields.size() >= 3) {
-            try {
-                if (onGroupRolesDone) {
-                    onGroupRolesDone(
-                        std::stoull(std::string(fields[1])),
-                        std::string(fields[2]));
-                }
-            } catch (const std::exception &) {
-            }
+        } else if (kind == "group_roles_reset" && fields.size() == 2) {
+            if (onGroupRolesReset) onGroupRolesReset(std::stoull(std::string(fields[1])));
+        } else if (kind == "group_role" && fields.size() == 6 && onGroupRole) {
+            onGroupRole(std::stoull(std::string(fields[1])), std::stoull(std::string(fields[2])),
+                        decodeText(std::string(fields[3])), std::stoi(std::string(fields[4])),
+                        decodeText(std::string(fields[5])));
         } else if (kind == "message_send_error" && fields.size() >= 5) {
             try {
                 onSendError(
@@ -1209,6 +1183,10 @@ void QqLoginApi::messageLoop()
     };
     std::uint64_t lastGroup = 0;
     auto nextGroupCheck = Clock::time_point::min();
+    auto nextRoles = Clock::time_point::min();
+    Bytes memberCookie;
+    std::vector<qq::wtlogin::GroupMemberRole> badges;
+    int memberPages = 0;
     auto nextNickname = Clock::time_point::min();
     auto nextHeartbeat = Clock::now() + std::chrono::seconds(30);
     while (session_->isOpen() && !stopRequested_ && !restartRequested_ && !cancelRequested_) {
@@ -1235,12 +1213,19 @@ void QqLoginApi::messageLoop()
             }
         }
         const auto group = watchedGroup_.load();
+        if (group != lastGroup) {
+            memberCookie.clear();
+            badges.clear();
+            memberPages = 0;
+            nextRoles = Clock::time_point::min();
+        }
         if (group && (group != lastGroup || Clock::now() >= nextGroupCheck)) {
             nextGroupCheck = Clock::now() + std::chrono::seconds(30);
             try {
                 const auto status = session_->fetchGroupStatus(group);
-                if (status.allMuted && status.owner != session_->state().uin) mutedGroups_.insert(group);
-                else mutedGroups_.erase(group);
+                if (status.allMuted && status.owner != session_->state().uin) {
+                    if (mutedGroups_.insert(group).second) nextRoles = Clock::time_point::min();
+                } else mutedGroups_.erase(group);
                 emitEvent("group_status\t" + std::to_string(group) + "\t"
                           + (status.allMuted ? "1" : "0") + "\t"
                           + std::to_string(status.members) + "\t" + std::to_string(status.owner));
@@ -1691,42 +1676,6 @@ void QqLoginApi::messageLoop()
             }
         }
 
-        std::uint64_t groupRolesUin = 0;
-        bool hasGroupRoles = false;
-        {
-            const std::lock_guard lock(groupRolesMutex_);
-            if (!groupRoleRequests_.empty()) {
-                groupRolesUin = groupRoleRequests_.front();
-                groupRoleRequests_.pop_front();
-                hasGroupRoles = true;
-            }
-        }
-        if (hasGroupRoles) {
-            try {
-                const auto roles =
-                    session_->fetchGroupMemberRoles(groupRolesUin);
-                for (const auto &role : roles) {
-                    if (role.uin == session_->state().uin) {
-                        if (role.permission == 1 || role.permission == 2) managedGroups_.insert(groupRolesUin);
-                        else managedGroups_.erase(groupRolesUin);
-                    }
-                    emitEvent(
-                        "group_role\t"
-                        + std::to_string(groupRolesUin) + "\t"
-                        + std::to_string(role.uin) + "\t"
-                        + encodeText(role.uid) + "\t"
-                        + encodeText(role.name) + "\t"
-                        + std::to_string(role.permission));
-                }
-                emitEvent("group_roles_done\t"
-                          + std::to_string(groupRolesUin) + "\t");
-            } catch (const std::exception &error) {
-                emitEvent("group_roles_done\t"
-                          + std::to_string(groupRolesUin) + "\t"
-                          + cleanField(error.what()));
-            }
-        }
-
         std::optional<VoiceUrlRequest> voice;
         {
             const std::lock_guard lock(voiceUrlMutex_);
@@ -1748,7 +1697,7 @@ void QqLoginApi::messageLoop()
         bool hasHistory = false;
         int idleWait =
             (pendingBatch || hasFileUrl || hasForward || hasRecall
-             || hasGroupRoles) ? 50 : 400;
+             || !memberCookie.empty()) ? 50 : 400;
         {
             const std::lock_guard lock(historyMutex_);
             if (!historyRequests_.empty()) {
@@ -1822,6 +1771,43 @@ void QqLoginApi::messageLoop()
             }
         }
 
+        // Fetch at most one page per iteration so large groups cannot starve chat traffic.
+        if (group && group == watchedGroup_.load() && !hasOutgoing && !hasHistory
+            && Clock::now() >= nextRoles && session_->isOpen()) {
+            try {
+                auto page = session_->fetchGroupMemberPage(group, memberCookie);
+                for (auto &role : page) {
+                    if (role.uin == session_->state().uin || role.permission == 1
+                        || role.permission == 2 || !role.title.empty()) {
+                        badges.push_back(std::move(role));
+                    }
+                }
+                if (++memberPages >= 100 && !memberCookie.empty())
+                    throw std::runtime_error("group member page limit");
+                if (memberCookie.empty()) {
+                    // Publish only complete snapshots. A failed refresh preserves known roles.
+                    managedGroups_.erase(group);
+                    emitEvent("group_roles_reset\t" + std::to_string(group));
+                    for (const auto &role : badges) {
+                        if (role.uin == session_->state().uin
+                            && (role.permission == 1 || role.permission == 2))
+                            managedGroups_.insert(group);
+                        emitEvent("group_role\t" + std::to_string(group) + "\t"
+                                  + std::to_string(role.uin) + "\t" + encodeText(role.name) + "\t"
+                                  + std::to_string(role.permission) + "\t" + encodeText(role.title));
+                    }
+                    memberPages = 0;
+                    badges.clear();
+                    nextRoles = Clock::now() + std::chrono::minutes(5);
+                }
+            } catch (const std::exception &) {
+                memberCookie.clear();
+                memberPages = 0;
+                badges.clear();
+                nextRoles = Clock::now() + std::chrono::seconds(30);
+                if (!session_->isOpen()) break;
+            }
+        }
         // Let outgoing messages and history take precedence over missing names.
         if (!hasOutgoing && !hasHistory && Clock::now() >= nextNickname) {
             std::uint64_t peer = 0;

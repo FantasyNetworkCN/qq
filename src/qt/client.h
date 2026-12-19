@@ -72,11 +72,22 @@ class Client : public QWidget
         std::string uid;
         Id sequence = 0;
         qint64 time = 0;
-        int unread = 0, pin = -1, role = 0;
+        int unread = 0, pin = -1;
+        struct Member {
+            QString name, title;
+            int role = 0;
+        };
+        QHash<quint64, Member> members;
+        int roleOf(Id member) const
+        {
+            if (group.owner && group.owner == member) return 1;
+            const auto role = members.value(member).role;
+            return group.owner && role == 1 ? 0 : role;
+        }
         bool temporary = false;
         bool nicknamePending = false;
         qint64 nicknameRetryAt = 0;
-        bool muted = false, rolesRequested = false, asFile = false;
+        bool muted = false, asFile = false;
         qq::wtlogin::GroupStatus group;
         History history;
         std::vector<Message> messages;

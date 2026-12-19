@@ -1082,24 +1082,24 @@ void Client::bind()
     api.onGroupStatus = [this](Id group, bool muted, Id members, Id owner) {
         auto &c = chat({group, 82});
         c.group = {muted, members, owner};
-        if (muted && owner != self && !c.rolesRequested) {
-            c.rolesRequested = true;
-            api.loadGroupRoles(group);
-        }
-        if (current == &c)
+        if (current == &c) {
             updateComposer();
-    };
-    api.onGroupRole = [this](Id group, Id member, const auto &, const auto &, int role) {
-        if (member == self) {
-            auto &c = chat({group, 82});
-            c.role = role;
-            if (current == &c)
-                updateComposer();
+            schedule();
         }
     };
-    api.onGroupRolesDone = [this](Id group, const auto &error) {
-        if (!error.empty())
-            chat({group, 82}).rolesRequested = false;
+    api.onGroupRolesReset = [this](Id group) {
+        auto &c = chat({group, 82});
+        c.members.clear();
+        if (current == &c) schedule();
+    };
+    api.onGroupRole = [this](Id group, Id member, const std::string &name, int role,
+                              const std::string &specialTitle) {
+        auto &c = chat({group, 82});
+        c.members[member] = {str(name).simplified(), str(specialTitle).simplified(), role};
+        if (current == &c) {
+            if (member == self) updateComposer();
+            schedule();
+        }
     };
     api.onHistoryDone = [this](Id id, int type, qq::HistoryCursor next, const auto &error) {
         auto &c = chat({id, type});
@@ -1428,7 +1428,7 @@ void Client::redrawList()
 }
 bool Client::locked() const
 {
-    return current && current->isGroup() && current->group.readOnly(self, current->role);
+    return current && current->isGroup() && current->group.readOnly(self, current->roleOf(self));
 }
 bool Client::writable() const
 {
@@ -1544,12 +1544,25 @@ void Client::redrawMessages()
         row->setData(Rows::Out, m.outgoing);
         row->setData(Rows::Id, qulonglong(m.uiId));
         row->setData(Rows::Hit, m.uiId == find.hit);
-        if (c.isGroup() && !m.outgoing) {
-            auto name = m.name.isEmpty() ? QString::number(m.sender) : m.name;
+        if (c.isGroup()) {
+            const auto member = c.members.value(m.sender);
+            const auto role = c.roleOf(m.sender);
+            const QString badge = role == 1 ? "群主" : role == 2 ? "管理员" : "";
+            const auto name = !member.name.isEmpty() ? member.name
+                             : m.outgoing ? QString("我")
+                             : m.name.isEmpty() ? QString::number(m.sender) : m.name;
             row->setData(Rows::Name, name);
-            if (!joined)
+            if (!m.outgoing) row->setData(Rows::Avatar, avatarKey(m.sender, false));
+            if (!joined && (!m.outgoing || !badge.isEmpty() || !member.title.isEmpty())) {
                 row->setData(Rows::Sender, name);
-            row->setData(Rows::Avatar, avatarKey(m.sender, false));
+                row->setData(Rows::RoleBadge, badge);
+                row->setData(Rows::SpecialTitle, member.title);
+                if (!badge.isEmpty() || !member.title.isEmpty()) {
+                    const auto identity = (name + "  " + badge + "  " + member.title).trimmed();
+                    row->setToolTip(identity.toHtmlEscaped());
+                    row->setData(Qt::AccessibleDescriptionRole, identity);
+                }
+            }
         }
         if (m.reply)
             row->setData(Rows::Quote, QVariant::fromValue(describeReply(*m.reply)));

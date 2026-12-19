@@ -92,10 +92,7 @@ public:
     using RecallCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, const std::string &)>;
     using GroupRoleCallback = std::function<void(
-        std::uint64_t, std::uint64_t, const std::string &,
-        const std::string &, int)>;
-    using GroupRolesDoneCallback = std::function<void(
-        std::uint64_t, const std::string &)>;
+        std::uint64_t, std::uint64_t, const std::string &, int, const std::string &)>;
 
     QqLoginApi();
     ~QqLoginApi();
@@ -145,7 +142,6 @@ public:
     void prioritizeNickname(std::uint64_t uin);
     std::function<void(std::uint64_t, const std::string &)> onNickname;
     void watchGroup(std::uint64_t group);
-    void loadGroupRoles(std::uint64_t groupUin);
     void shutdown();
     void readEvents();
     int eventFd() const;
@@ -171,7 +167,7 @@ public:
     RecallCallback onRecall;
     std::function<void(std::uint64_t, bool, std::uint64_t, std::uint64_t)> onGroupStatus;
     GroupRoleCallback onGroupRole;
-    GroupRolesDoneCallback onGroupRolesDone;
+    std::function<void(std::uint64_t)> onGroupRolesReset;
     using FileProgressCallback = std::function<void(
         std::uint64_t, std::uint64_t, std::uint64_t, double, int,
         const std::string &)>;
@@ -299,8 +295,6 @@ private:
     std::atomic<std::uint64_t> watchedGroup_{0};
     std::mutex nicknameMutex_;
     std::deque<std::uint64_t> nicknameRequests_;
-    std::mutex groupRolesMutex_;
-    std::deque<std::uint64_t> groupRoleRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;
     std::unordered_set<std::string> emittedPinned_;
 };

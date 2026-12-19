@@ -594,6 +594,33 @@ void testConnectionLifecycle()
     require(session.fetchNickname(333).empty(), "wrong account nickname accepted");
     push(peer, "OidbSvcTrpcTcp.0xfe1_2", nicknameResponse(333, 1));
     require(session.fetchNickname(333).empty(), "rejected nickname applied");
+    auto memberPage = [](std::uint64_t group, int role, const Bytes &next) {
+        qq::BinaryWriter identity, card, member, body, response;
+        writeProtoUInt(identity, 4, 456);
+        writeProtoMessage(member, 1, identity.data());
+        writeProtoString(member, 10, "昵称");
+        writeProtoString(card, 2, "群名片");
+        writeProtoMessage(member, 11, card.data());
+        writeProtoString(member, 17, "专属头衔");
+        writeProtoUInt(member, 107, role);
+        writeProtoUInt(body, 1, group);
+        writeProtoMessage(body, 2, member.data());
+        if (!next.empty()) writeProtoMessage(body, 15, next);
+        writeProtoMessage(response, 4, body.data());
+        return response.take();
+    };
+    Bytes cursor;
+    const std::string members = "OidbSvcTrpcTcp.0xfe7_3";
+    push(peer, members, memberPage(999, 2, {3, 4}));
+    auto page = session.fetchGroupMemberPage(999, cursor);
+    require(page.size() == 1 && page.front().uin == 456 && page.front().permission == 2
+                && page.front().name == "群名片" && page.front().title == "专属头衔"
+                && cursor == Bytes({3, 4}), "group title, card, permission or cursor missing");
+    push(peer, members, memberPage(999, 1, {}));
+    page = session.fetchGroupMemberPage(999, cursor);
+    require(page.front().permission == 1 && cursor.empty(), "owner or final page missing");
+    push(peer, members, memberPage(123, 2, {}));
+    requireThrows([&] { session.fetchGroupMemberPage(999, cursor); }, "foreign group accepted");
     const std::string kick = "trpc.qq_new_tech.status_svc.StatusService.KickNT";
     push(peer, kick, {});
     requireThrows([&] { session.heartbeatSeconds(); }, "synchronous kick ignored");

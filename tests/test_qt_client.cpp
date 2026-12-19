@@ -77,6 +77,25 @@ struct ClientTest {
         api.onHistoryDone(102, 82, {}, {});
         QTest::qWait(80);
         check(c.messages->count() == 5, "history missing");
+        api.onGroupStatus(102, false, 378, 42);
+        api.onGroupRole(102, 42, "夏天", 1, "发起人");
+        api.onGroupRole(102, 55, "小林", 2, "产品体验官");
+        api.onGroupRole(104, 55, "另一群", 1, "不要串群");
+        QTest::qWait(70);
+        auto checkBadge = [&](int row, QString role, QString title) {
+            auto item = c.messages->item(row);
+            check(item && item->data(Rows::RoleBadge).toString() == role &&
+                      item->data(Rows::SpecialTitle).toString() == title, "wrong role or title");
+        };
+        checkBadge(0, "群主", "发起人");
+        checkBadge(1, "", "");
+        checkBadge(4, "管理员", "产品体验官");
+        capture("group-badges");
+        api.onGroupRolesReset(102);
+        api.onGroupRole(102, 55, "小林", 0, "普通成员头衔");
+        QTest::qWait(70);
+        checkBadge(0, "群主", "");
+        checkBadge(4, "", "普通成员头衔");
         c.editor->setPlainText("保留这份草稿");
         api.onGroupStatus(102, true, 378, 101);
         check(c.lock->isVisible() && !c.composer->isVisible(), "mute ignored");
@@ -84,9 +103,11 @@ struct ClientTest {
         check(!c.editor->toPlainText().isEmpty(), "mute lost draft");
         QTest::qWait(80);
         capture("chat");
-        api.onGroupRole(102, 12345678, "", "", 2);
+        api.onGroupRole(102, 12345678, "", 2, "值班中");
         check(c.writable(), "admin blocked");
-        api.onGroupRole(102, 12345678, "", "", 0);
+        QTest::qWait(70);
+        checkBadge(3, "管理员", "值班中");
+        api.onGroupRole(102, 12345678, "", 0, "");
         api.onGroupStatus(102, false, 378, 101);
         c.setFolder(2);
         check(c.list->count() == 4, "group filter");

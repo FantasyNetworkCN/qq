@@ -3789,79 +3789,79 @@ GroupStatus Session::fetchGroupStatus(std::uint64_t group)
                             buildOidbEnvelope(0x88d, 0, body.data())), group);
 }
 
-std::vector<GroupMemberRole> Session::fetchGroupMemberRoles(
-    std::uint64_t groupUin)
+std::vector<GroupMemberRole> Session::fetchGroupMemberPage(
+    std::uint64_t groupUin, Bytes &cookie)
 {
     if (groupUin == 0) return {};
     std::vector<GroupMemberRole> result;
-    Bytes cookie;
-    for (int page = 0; page < 100; ++page) {
-        BinaryWriter body;
-        for (const int field : {
-                 10, 11, 12, 13, 16, 17, 18, 20, 21,
-                 100, 101, 102, 103, 104, 105, 106, 107,
-                 200, 201}) {
-            writeProtoUInt(body, field, 1);
-        }
-        BinaryWriter request;
-        writeProtoUInt(request, 1, groupUin);
-        writeProtoUInt(request, 2, 5);
-        writeProtoUInt(request, 3, 2);
-        writeProtoMessage(request, 4, body.data());
-        if (!cookie.empty()) writeProtoMessage(request, 15, cookie);
-        const Bytes response = requestService(
-            "OidbSvcTrpcTcp.0xfe7_3",
-            buildOidbEnvelope(0xfe7, 3, request.take()));
-        std::int32_t code = 0;
-        std::string error;
-        Bytes responseBody;
-        for (const auto &field : parseProtoFields(response)) {
-            if (field.number == 3 && field.wire == 0) {
-                code = static_cast<std::int32_t>(field.value);
-            } else if (field.number == 4 && field.wire == 2) {
-                responseBody = field.data;
-            } else if (field.number == 5 && field.wire == 2) {
-                error.assign(field.data.begin(), field.data.end());
-            }
-        }
-        if (code != 0) {
-            throw std::runtime_error(error.empty()
-                ? "QQ group member request failed: " + std::to_string(code)
-                : error);
-        }
-        Bytes nextCookie;
-        for (const auto &field : parseProtoFields(responseBody)) {
-            if (field.number == 2 && field.wire == 2) {
-                GroupMemberRole member;
-                for (const auto &entry : parseProtoFields(field.data)) {
-                    if (entry.number == 1 && entry.wire == 2) {
-                        for (const auto &id : parseProtoFields(entry.data)) {
-                            if (id.number == 2 && id.wire == 2) {
-                                member.uid.assign(
-                                    id.data.begin(), id.data.end());
-                            } else if (id.number == 4 && id.wire == 0) {
-                                member.uin = id.value;
-                            }
-                        }
-                    } else if (entry.number == 10 && entry.wire == 2) {
-                        member.name.assign(
-                            entry.data.begin(), entry.data.end());
-                    } else if (entry.number == 11 && entry.wire == 2
-                               && member.name.empty()) {
-                        member.name.assign(
-                            entry.data.begin(), entry.data.end());
-                    } else if (entry.number == 107 && entry.wire == 0) {
-                        member.permission = static_cast<int>(entry.value);
-                    }
-                }
-                if (member.uin != 0) result.push_back(std::move(member));
-            } else if (field.number == 15 && field.wire == 2) {
-                nextCookie = field.data;
-            }
-        }
-        if (nextCookie.empty() || nextCookie == cookie) break;
-        cookie = std::move(nextCookie);
+    BinaryWriter body;
+    for (const int field : {10, 11, 17, 107}) {
+        writeProtoUInt(body, field, 1);
     }
+    BinaryWriter request;
+    writeProtoUInt(request, 1, groupUin);
+    writeProtoUInt(request, 2, 5);
+    writeProtoUInt(request, 3, 2);
+    writeProtoMessage(request, 4, body.data());
+    if (!cookie.empty()) writeProtoMessage(request, 15, cookie);
+    const Bytes response = requestService(
+        "OidbSvcTrpcTcp.0xfe7_3",
+        buildOidbEnvelope(0xfe7, 3, request.take()));
+    std::int32_t code = 0;
+    std::string error;
+    Bytes responseBody;
+    for (const auto &field : parseProtoFields(response)) {
+        if (field.number == 3 && field.wire == 0) {
+            code = static_cast<std::int32_t>(field.value);
+        } else if (field.number == 4 && field.wire == 2) {
+            responseBody = field.data;
+        } else if (field.number == 5 && field.wire == 2) {
+            error.assign(field.data.begin(), field.data.end());
+        }
+    }
+    if (code != 0) {
+        throw std::runtime_error(error.empty()
+            ? "QQ group member request failed: " + std::to_string(code)
+            : error);
+    }
+    if (responseBody.empty()
+        || readProtoUIntAt(responseBody, std::array{1}).value_or(groupUin) != groupUin)
+        throw std::runtime_error("unexpected QQ group member response");
+    Bytes nextCookie;
+    for (const auto &field : parseProtoFields(responseBody)) {
+        if (field.number == 2 && field.wire == 2) {
+            GroupMemberRole member;
+            std::string card;
+            for (const auto &entry : parseProtoFields(field.data)) {
+                if (entry.number == 1 && entry.wire == 2) {
+                    for (const auto &id : parseProtoFields(entry.data)) {
+                        if (id.number == 2 && id.wire == 2) {
+                            member.uid.assign(
+                                id.data.begin(), id.data.end());
+                        } else if (id.number == 4 && id.wire == 0) {
+                            member.uin = id.value;
+                        }
+                    }
+                } else if (entry.number == 10 && entry.wire == 2) {
+                    member.name.assign(
+                        entry.data.begin(), entry.data.end());
+                } else if (entry.number == 11 && entry.wire == 2) {
+                    card = readProtoStringAt(entry.data, std::array{2});
+                } else if (entry.number == 17 && entry.wire == 2) {
+                    member.title.assign(entry.data.begin(), entry.data.end());
+                } else if (entry.number == 107 && entry.wire == 0) {
+                    member.permission = static_cast<int>(entry.value);
+                }
+            }
+            if (!card.empty()) member.name = std::move(card);
+            if (member.uin != 0) result.push_back(std::move(member));
+        } else if (field.number == 15 && field.wire == 2) {
+            nextCookie = field.data;
+        }
+    }
+    if (!nextCookie.empty() && nextCookie == cookie)
+        throw std::runtime_error("repeated QQ group member cursor");
+    cookie = std::move(nextCookie);
     return result;
 }
 

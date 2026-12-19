@@ -464,6 +464,13 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit,
     const bool out = i.data(Out).toBool(), joined = i.data(Joined).toBool();
     const auto text = i.data(Preview).toString(), day = i.data(Day).toString();
     const auto name = i.data(Sender).toString();
+    const auto role = i.data(RoleBadge).toString();
+    const auto title = i.data(SpecialTitle).toString();
+    const auto tagFont = fontAt(12, true);
+    const QFontMetrics tagMetrics(tagFont);
+    const int roleWidth = role.isEmpty() ? 0 : tagMetrics.horizontalAdvance(role) + 12;
+    const int titleWidth = title.isEmpty() ? 0 : qMin(116, tagMetrics.horizontalAdvance(title) + 12);
+    const int tagsWidth = (roleWidth ? roleWidth + 6 : 0) + (titleWidth ? titleWidth + 6 : 0);
     const auto quote = i.data(Quote).value<ReplyPreview>();
     const bool quoted = i.data(Quote).isValid();
     const auto media = i.data(Media).toString(), stamp = i.data(Time).toString();
@@ -513,7 +520,7 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit,
     const int textW = qCeil(qMax(widest, wrapTime ? 0. : last + tw)) + 24;
     const int w =
         photo ? imageSize.width()
-              : qMin(limit, std::max({78, textW, QFontMetrics(bold).horizontalAdvance(name) + 26,
+              : qMin(limit, std::max({78, textW, QFontMetrics(bold).horizontalAdvance(name) + 26 + tagsWidth,
                                       quoted ? quote.preferredWidth() + 20 : 0,
                                       imageSize.width() + 16, voice ? 246 : 0, file ? 344 : 0}));
     const int y = (joined ? 2 : 8) + (day.isEmpty() ? 0 : 36);
@@ -521,7 +528,7 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit,
     int top = y + (photo ? 0 : 8);
     const int nameY = top;
     if (!name.isEmpty())
-        top += 21;
+        top += tagsWidth ? 24 : 21;
     const QRect quoteArea = quoted ? QRect(x + 10, top, w - 20, 42) : QRect{};
     if (quoteHit)
         *quoteHit = quoteArea;
@@ -569,9 +576,32 @@ int Rows::bubble(QPainter *p, const QRect &r, const QModelIndex &i, QRect *hit,
                                 {edge + (out ? -1 : 1), y + h - 13}});
     }
     if (!name.isEmpty()) {
+        // Keep role labels intact; elide long titles and names independently.
+        const int reservedName = qMin(48, QFontMetrics(bold).horizontalAdvance(name));
+        const int titleSpace = qMin(titleWidth, qMax(0, w - 24 - (roleWidth ? roleWidth + 6 : 0)
+                                                    - reservedName - 6));
+        const int nameSpace = w - 24 - (roleWidth ? roleWidth + 6 : 0)
+            - (titleSpace ? titleSpace + 6 : 0);
         p->setFont(bold);
         p->setPen(blue);
-        p->drawText(x + 12, nameY + 15, p->fontMetrics().elidedText(name, Qt::ElideRight, w - 24));
+        const auto shown = p->fontMetrics().elidedText(name, Qt::ElideRight, nameSpace);
+        p->drawText(x + 12, nameY + 15, shown);
+        int left = x + 12 + p->fontMetrics().horizontalAdvance(shown) + 6;
+        const auto tag = [&](const QString &text, int width, QColor bg, QColor fg) {
+            if (!width) return;
+            const QRect rect(left, nameY, width, 19);
+            p->setPen(Qt::NoPen);
+            p->setBrush(bg);
+            p->drawRoundedRect(rect, 5, 5);
+            p->setPen(fg);
+            p->setFont(tagFont);
+            p->drawText(rect, Qt::AlignCenter,
+                        tagMetrics.elidedText(text, Qt::ElideRight, width - 10));
+            left += width + 6;
+        };
+        if (role == "群主") tag(role, roleWidth, QColor("#63491d"), QColor("#ffda87"));
+        else tag(role, roleWidth, QColor("#18504b"), QColor("#91efda"));
+        tag(title, titleSpace, QColor("#493b68"), QColor("#e0ccff"));
     }
     if (quoted)
         quote.paint(*p, quoteArea,

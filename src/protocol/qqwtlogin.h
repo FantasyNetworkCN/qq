@@ -248,6 +248,7 @@ struct GroupMemberRole
     std::uint64_t uin = 0;
     std::string uid;
     std::string name;
+    std::string title;
     int permission = 0; // 0 member, 1 owner, 2 administrator
 };
 
@@ -282,8 +283,8 @@ public:
     GroupStatus fetchGroupStatus(std::uint64_t group);
     static GroupStatus parseGroupStatus(const std::vector<std::uint8_t> &response,
                                         std::uint64_t group);
-    std::vector<GroupMemberRole> fetchGroupMemberRoles(
-        std::uint64_t groupUin);
+    std::vector<GroupMemberRole> fetchGroupMemberPage(
+        std::uint64_t groupUin, std::vector<std::uint8_t> &cookie);
     std::vector<std::uint8_t> requestService(
         const std::string &command, const std::vector<std::uint8_t> &payload);
     std::uint64_t sendTextMessage(std::uint64_t peerUin,
