@@ -633,6 +633,11 @@ void QqLoginApi::readEvents()
                 }
                 onLogin(payload);
             }
+        } else if (kind == "temporary_peer" && fields.size() == 4) {
+            if (onTemporaryPeer) {
+                onTemporaryPeer(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
+                                decodeText(std::string(fields[2])), decodeText(std::string(fields[3])));
+            }
         } else if (kind == "contact" && fields.size() >= 4) {
             try {
                 const std::uint64_t uin =
@@ -1836,8 +1841,8 @@ void QqLoginApi::messageLoop()
                     const auto recent =
                         qq::wtlogin::Session::parseInfoSyncPush(payload, session_->state().uin);
                     for (const auto &chat : recent) {
-                        for (const auto &voice : chat.syncedVoices) {
-                            emitIncomingMessage(voice, true);
+                        for (const auto &message : chat.syncedMessages) {
+                            emitIncomingMessage(message, true);
                         }
                         emitEvent(
                             "recent\t" + std::to_string(chat.uin) + "\t"
@@ -1877,6 +1882,11 @@ void QqLoginApi::messageLoop()
 void QqLoginApi::emitIncomingMessage(const qq::wtlogin::IncomingMessage &message,
                                      bool history)
 {
+    if (message.temporary && message.chatUin) {
+        const auto &peerUid = message.outgoing ? message.toUid : message.fromUid;
+        emitEvent("temporary_peer\t" + std::to_string(message.chatUin) + "\t"
+                  + encodeText(message.chatName) + "\t" + encodeText(peerUid));
+    }
     qq::wtlogin::IncomingMessage outgoing = message;
     if ((outgoing.mediaKind == qq::MediaKind::Image
          || outgoing.mediaKind == qq::MediaKind::Video)

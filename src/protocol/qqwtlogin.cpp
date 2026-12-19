@@ -5525,19 +5525,19 @@ IncomingMessage Session::parseMessagePush(const Bytes &payload,
         result.text = "[语音]";
     }
     result.fromUin = fromUin;
-    result.outgoing =
-        (result.type == 166 || result.type == 208 || result.type == 528
-         || result.type == 82 || result.type == 529)
-        && selfUin != 0 && fromUin == selfUin;
+    result.temporary = result.type == 140 || result.type == 141;
+    const bool direct = result.temporary || result.type == 166 || result.type == 208
+        || result.type == 528 || result.type == 529;
+    result.outgoing = (direct || result.type == 82) && selfUin && fromUin == selfUin;
     if (result.type == 82 && groupUin != 0) {
         result.chatUin = groupUin;
         result.chatName = groupName;
-    } else if (result.type == 166 || result.type == 208
-               || result.type == 528 || result.type == 529) {
+    } else if (direct) {
+        // Temporary messages are peer conversations even when the routing
+        // header also identifies the group from which the session originated.
         result.chatUin = result.outgoing ? toUin : fromUin;
-        if (result.chatUin == 0) result.chatUin = toUin;
-        // QQ uses 208 for C2C voice, 528 for C2C rich cards and 529 for C2C
-        // files. They all belong to the private timeline and page as type 166.
+        if (!result.chatUin && !result.temporary) result.chatUin = toUin;
+        if (result.temporary && !result.outgoing) result.chatName = result.senderName;
         result.type = 166;
     }
     if (!msgContent.empty() && std::getenv("QQ_PROTOCOL_DEBUG")) {
@@ -5580,9 +5580,9 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload,
             current.lastActivity = chat.lastActivity;
             if (!chat.lastText.empty()) current.lastText = std::move(chat.lastText);
         }
-        current.syncedVoices.insert(current.syncedVoices.end(),
-            std::make_move_iterator(chat.syncedVoices.begin()),
-            std::make_move_iterator(chat.syncedVoices.end()));
+        current.syncedMessages.insert(current.syncedMessages.end(),
+            std::make_move_iterator(chat.syncedMessages.begin()),
+            std::make_move_iterator(chat.syncedMessages.end()));
         if (current.name.empty() && !chat.name.empty()) current.name = chat.name;
     };
 
@@ -5653,9 +5653,11 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload,
                 if (notification.number != 4 || notification.wire != 2) continue;
                 RecentChat chat;
                 chat.type = 166;
+                chat.uin = readProtoUIntAt(notification.data, std::array{1}).value_or(0);
+                auto peerUid = readProtoStringAt(notification.data, std::array{2});
+                if (peerUid == std::to_string(chat.uin)) peerUid.clear();
                 std::int64_t latestMessageTime = 0;
                 for (const auto &entry : parseProtoFields(notification.data)) {
-                    if (entry.number == 1 && entry.wire == 0) chat.uin = entry.value;
                     if (entry.number == 5 && entry.wire == 0) {
                         chat.lastActivity = static_cast<std::int64_t>(entry.value);
                     }
@@ -5663,7 +5665,15 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload,
                         BinaryWriter wrapper;
                         writeProtoMessage(wrapper, 1, entry.data);
                         auto message = parseMessagePush(wrapper.data(), selfUin);
-                        if (message.text.empty() && !message.reply) continue;
+                        if ((message.text.empty() && !message.reply) || message.text == "[已删除]") continue;
+                        if (message.temporary) {
+                            if (!chat.uin) chat.uin = message.chatUin;
+                            if (message.chatUin && message.chatUin != chat.uin
+                                && !(message.outgoing && message.chatUin == selfUin)) continue;
+                            if (!message.chatName.empty()) chat.name = message.chatName;
+                            if (peerUid.empty() && message.chatUin == chat.uin)
+                                peerUid = message.outgoing ? message.toUid : message.fromUid;
+                        }
                         chat.lastActivity = std::max(chat.lastActivity, message.time);
                         if (message.time >= latestMessageTime) {
                             latestMessageTime = message.time;
@@ -5673,12 +5683,18 @@ std::vector<RecentChat> Session::parseInfoSyncPush(const Bytes &payload,
                             chat.lastSequence = message.sequence;
                         }
                         if (message.type == 166 && message.fromUin != 0
-                            && message.mediaKind == MediaKind::Voice) {
-                            chat.syncedVoices.push_back(std::move(message));
+                            && (message.temporary || message.mediaKind == MediaKind::Voice)) {
+                            chat.syncedMessages.push_back(std::move(message));
                         }
                     }
                 }
-                for (auto &voice : chat.syncedVoices) voice.chatUin = chat.uin;
+                for (auto &message : chat.syncedMessages) {
+                    message.chatUin = chat.uin;
+                    if (!peerUid.empty()) {
+                        if (message.outgoing) message.toUid = peerUid;
+                        else message.fromUid = peerUid;
+                    }
+                }
                 merge(std::move(chat));
             }
         }

@@ -73,6 +73,7 @@ class Client : public QWidget
         Id sequence = 0;
         qint64 time = 0;
         int unread = 0, pin = -1, role = 0;
+        bool temporary = false;
         bool muted = false, rolesRequested = false, asFile = false;
         qq::wtlogin::GroupStatus group;
         History history;

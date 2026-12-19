@@ -151,6 +151,7 @@ public:
     StateCallback onState;
     LoginCallback onLogin;
     ContactCallback onContact;
+    ContactCallback onTemporaryPeer;
     GroupCallback onGroup;
     ContactsDoneCallback onContactsDone;
     MessageCallback onMessage;

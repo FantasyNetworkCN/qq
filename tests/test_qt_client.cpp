@@ -610,6 +610,28 @@ struct ClientTest {
         check(c.picker->grid->count() == 1, "removed cloud sticker still present in recent");
         QTest::mouseClick(c.smile, Qt::LeftButton);
         check(!c.picker->isVisible(), "click did not close panel");
+        api.onTemporaryPeer(333, "临时联系人", "u_temp");
+        api.onMessage(333, 166, 333, now, "临时联系人", "临时联系人", "临时会话测试", false,
+                      false, qq::MediaKind::NoMedia, {}, {}, false, false, 7, {}, std::nullopt, {},
+                      0, {}, {}, {}, {}, {}, "u_temp", 77, 0, 0, 0);
+        c.setFolder(3);
+        auto &temp = c.chats.at({333, 166});
+        check(temp.temporary && temp.uid == "u_temp" && temp.unread == 1 &&
+              std::find(c.visible.begin(), c.visible.end(), &temp) != c.visible.end(),
+              "temporary chat absent from private list");
+        c.select(&temp);
+        QTest::qWait(60);
+        check(c.subtitle->text().contains("临时会话") && c.messages->count() == 1 &&
+                  temp.history.state == Client::History::State::Loading,
+              "temporary chat did not show message or request history");
+        capture("temporary");
+        api.onMessage(333, 166, 333, now, "临时联系人", "临时联系人", "临时会话测试", false,
+                      true, qq::MediaKind::NoMedia, {}, {}, false, false, 7, {}, std::nullopt, {},
+                      0, {}, {}, {}, {}, {}, "u_temp", 77, 0, 0, 0);
+        api.onContact(333, "好友备注", "u_temp");
+        api.onTemporaryPeer(333, "旧昵称", "u_temp");
+        check(!temp.temporary && temp.name == "好友备注" && temp.messages.size() == 1,
+              "friend conversion lost or duplicated a temporary chat");
         api.onState(State::SignedOut, "账号已被强制下线");
         check(c.pages->currentWidget() == c.signedOut && !c.writable(), "signout not terminal");
         capture("signedout");

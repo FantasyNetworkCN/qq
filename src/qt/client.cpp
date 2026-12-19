@@ -972,12 +972,26 @@ void Client::bind()
         resize(1080, 720);
         updateState(State::Succeeded, "在线");
     };
+    api.onTemporaryPeer = [this](Id id, const std::string &name, const std::string &uid) {
+        if (!id || id == self) return;
+        auto &c = chat({id, 166});
+        if (!contacts[c.key].first.empty()) return;
+        c.temporary = true;
+        if (!name.empty()) c.name = str(name);
+        if (!uid.empty()) {
+            c.uid = uid;
+            byUid[uid] = id;
+        }
+        if (current == &c) load();
+        schedule();
+    };
     api.onContact = [this](Id id, const auto &name, const auto &uid) {
         Key k{id, 166};
         contacts[k] = {uid, str(name)};
         if (!uid.empty())
             byUid[uid] = id;
         if (auto it = chats.find(k); it != chats.end()) {
+            it->second.temporary = false;
             it->second.uid = uid;
             if (!name.empty())
                 it->second.name = str(name);
@@ -1004,7 +1018,7 @@ void Client::bind()
         if (!id)
             return;
         auto &c = chat({id, type});
-        if (!name.empty())
+        if (!name.empty() && contacts[c.key].second.isEmpty())
             c.name = str(name);
         if (time >= c.time) {
             c.time = time;
@@ -1358,7 +1372,8 @@ void Client::redrawList()
         const bool draft = c != current && !c->draft.isEmpty();
         item->setData(Rows::Name, c->name);
         item->setData(Rows::Draft, draft);
-        item->setData(Rows::Preview, draft ? "草稿：" + c->draft : c->preview);
+        item->setData(Rows::Preview, draft ? "草稿：" + c->draft
+                                           : c->temporary ? "临时会话 · " + c->preview : c->preview);
         item->setData(Rows::Time, stamp(c->time));
         item->setData(Rows::Badge, c->unread);
         item->setData(Rows::Pin, c->pin >= 0);
@@ -1391,7 +1406,7 @@ void Client::updateComposer()
     title->setText(c.name);
     QString detail = c.isGroup()
                          ? (c.group.members ? QString::number(c.group.members) + " 位成员" : "群聊")
-                         : "好友";
+                         : c.temporary ? "临时会话" : "好友";
     if (c.group.allMuted)
         detail += "  ·  全员禁言";
     if (c.pin >= 0)

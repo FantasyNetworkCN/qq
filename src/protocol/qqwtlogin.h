@@ -111,6 +111,7 @@ struct ChatContact
 
 struct IncomingMessage
 {
+    bool temporary = false;
     int type = 0;
     std::uint64_t chatUin = 0;
     std::uint64_t fromUin = 0;
@@ -217,8 +218,8 @@ struct RecentChat
     std::string lastText;
     std::int64_t lastActivity = 0;
     std::uint64_t lastSequence = 0;
-    // Voice records in this sync batch, independent of the latest preview.
-    std::vector<IncomingMessage> syncedVoices;
+    // Retain records that cannot be reconstructed from the friend list alone.
+    std::vector<IncomingMessage> syncedMessages;
     int unreadCount = 0;
     bool muted = false;
     bool muteKnown = false;

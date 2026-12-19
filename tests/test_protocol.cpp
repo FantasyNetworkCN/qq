@@ -912,6 +912,54 @@ void testMessagePushParsing()
             "own group message was not marked outgoing");
 }
 
+void testTemporaryChat()
+{
+    using qq::wtlogin::Session;
+    constexpr std::uint64_t self = 123, peer = 456;
+    auto record = [](int type, bool outgoing, bool missingTo) {
+        qq::BinaryWriter routing, common, source;
+        writeProtoUInt(routing, 1, outgoing ? self : peer);
+        writeProtoString(routing, 2, outgoing ? "u_self" : "u_peer");
+        if (!missingTo) {
+            writeProtoUInt(routing, 5, outgoing ? peer : self);
+            writeProtoString(routing, 6, outgoing ? "u_peer" : "u_self");
+        }
+        writeProtoUInt(source, 1, 2);
+        writeProtoUInt(source, 4, 9999);
+        writeProtoString(source, 6, outgoing ? "我的昵称" : "临时联系人");
+        writeProtoMessage(routing, 7, source.data());
+        writeProtoMessage(common, 1, routing.data());
+        const auto base = parseProto(messageCommon(peer, self, 0, type,
+            outgoing ? "sent" : "received", outgoing ? 601 : 600, outgoing ? 42 : 41));
+        for (int field : {2, 3}) writeProtoMessage(common, field, protoField(base, field, 2).data);
+        return common.take();
+    };
+    for (int type : {140, 141}) {
+        auto incoming = Session::parseMessagePush(messagePush(record(type, false, false)), self);
+        require(incoming.temporary && incoming.type == 166 && incoming.chatUin == peer
+                    && incoming.fromUid == "u_peer" && incoming.chatName == "临时联系人"
+                    && incoming.text == "received" && !incoming.outgoing, "incoming temporary chat lost");
+        auto outgoing = Session::parseMessagePush(messagePush(record(type, true, false)), self);
+        require(outgoing.temporary && outgoing.outgoing && outgoing.chatUin == peer
+                    && outgoing.toUid == "u_peer" && outgoing.chatName.empty(), "temporary echo misrouted");
+    }
+    qq::BinaryWriter batch, notifications, sync, history;
+    writeProtoUInt(batch, 1, peer);
+    writeProtoString(batch, 2, "u_peer");
+    writeProtoMessage(batch, 8, record(141, false, false));
+    writeProtoMessage(batch, 8, record(141, true, true));
+    writeProtoMessage(notifications, 4, batch.data());
+    writeProtoMessage(sync, 8, notifications.data());
+    const auto chats = Session::parseInfoSyncPush(sync.data(), self);
+    require(chats.size() == 1 && chats[0].uin == peer && chats[0].lastText == "sent"
+                && chats[0].syncedMessages.size() == 2 && chats[0].syncedMessages[1].chatUin == peer
+                && chats[0].syncedMessages[1].toUid == "u_peer", "temporary history sync lost");
+    writeProtoMessage(history, 7, record(141, true, true));
+    const auto page = qq::wtlogin::parseDirectHistoryResponse(history.data(), self, {800, 0}, peer);
+    require(page.messages.size() == 1 && page.messages[0].chatUin == peer
+                && page.messages[0].temporary, "temporary history not assigned to requested peer");
+}
+
 void testMixedRichText()
 {
     qq::BinaryWriter rich;
@@ -1677,9 +1725,9 @@ void testVoiceSyncDirection()
     };
     for (bool outgoing : {false, true}) {
         const auto chats = makeSync(outgoing ? self : peer, outgoing ? peer : self, 290);
-        require(chats.size() == 1 && chats.front().syncedVoices.size() == 1,
+        require(chats.size() == 1 && chats.front().syncedMessages.size() == 1,
                 "empty sync event replaced the actual voice message");
-        const auto &message = chats.front().syncedVoices.front();
+        const auto &message = chats.front().syncedMessages.front();
         require(message.outgoing == outgoing && message.chatUin == peer
                     && message.mediaKind == qq::MediaKind::Voice
                     && message.mediaUrl == "https://example.test/voice.silk",
@@ -1687,12 +1735,12 @@ void testVoiceSyncDirection()
     }
     for (const bool sameNotification : {false, true}) {
         const auto compact = makeSync(self, peer, 199, true, sameNotification);
-        require(compact.size() == 1 && compact.front().syncedVoices.size() == 2,
+        require(compact.size() == 1 && compact.front().syncedMessages.size() == 2,
                 "a newer synced message hid earlier voice records");
         require(compact.front().lastText == "newer" && compact.front().lastSequence == 44
                     && compact.front().lastActivity == 601,
                 "retained voices overrode a more recent chat preview");
-        const auto &placeholder = compact.front().syncedVoices.back();
+        const auto &placeholder = compact.front().syncedMessages.back();
         require(placeholder.mediaKind == qq::MediaKind::Voice && placeholder.outgoing
                     && placeholder.chatUin == peer && placeholder.sequence == 43
                     && placeholder.mediaUrl.empty() && placeholder.mediaNode.empty(),
@@ -1917,6 +1965,7 @@ int main(int argc, char **argv)
         testServiceRequest();
         testSendMessagePayload();
         testMessagePushParsing();
+        testTemporaryChat();
         testMixedRichText();
         testReplyQuote();
         testGenericFiles();
