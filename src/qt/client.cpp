@@ -529,6 +529,56 @@ void Client::buildUi()
     input->layout()->addWidget(smile);
     picker = new Stickers(mainPage);
     picker->dismiss = [this] { setPicker(false, false); };
+    picker->requestFavorites = [this] {
+        if (logged)
+            api.loadFavoriteFaces();
+    };
+    api.onFavoriteFaces = [this](const std::vector<std::string> &urls, const std::string &error) {
+        if (!logged)
+            return;
+        QStringList list;
+        for (const auto &url : urls)
+            list.append(str(url));
+        picker->setFavorites(list, str(error));
+    };
+    picker->prepareFavorite = [this]() -> Stickers::SendFavorite {
+        if (!writable()) {
+            report("当前会话暂时无法发送表情");
+            return {};
+        }
+        const auto target = current->key;
+        const auto reply = current->reply;
+        return [this, target, reply](const QByteArray &data) {
+            // Never re-target a delayed download or pick up a newer reply/draft.
+            if (!writable() || current->key != target || current->reply != reply)
+                return false;
+            QImage image = QImage::fromData(data);
+            if (image.isNull() || image.sizeInBytes() > 12 * 1024 * 1024) {
+                report("收藏表情过大或无法读取");
+                return false;
+            }
+            Message m;
+            m.uiId = ++serial;
+            m.time = QDateTime::currentSecsSinceEpoch();
+            m.outgoing = true;
+            m.sender = self;
+            m.pending = true;
+            m.reply = reply;
+            if (stored + m.bytes() + 128 > 32 * 1024 * 1024) {
+                report("消息缓存已满，请重新登录");
+                return false;
+            }
+            queueImage(*current, m, data, image.size(), {});
+            insert(*current, std::move(m));
+            current->reply.reset();
+            updateComposer();
+            editor->setFocus();
+            schedule(true);
+            if (!picker->docked)
+                setPicker(false, false);
+            return true;
+        };
+    };
     picker->choose = [this](QString value, int face) {
         if (!logged || !current || locked())
             return false;
@@ -536,22 +586,6 @@ void Client::buildUi()
             auto token = "[" + Stickers::faceName(face) + "]";
             current->faceTokens[token] = face;
             editor->insertPlainText(token);
-        } else if (QDir::isAbsolutePath(value)) {
-            if (!current->image.isNull() || !current->attachment.isEmpty()) {
-                report("请先发送或取消现有附件");
-                return false;
-            }
-            QImageReader reader(value);
-            reader.setDecideFormatFromContent(true);
-            const auto size = reader.size();
-            if (!size.isValid() || qint64(size.width()) * size.height() > 8000000 ||
-                QFileInfo(value).size() > 8 * 1024 * 1024) {
-                report("该表情已失效或尺寸过大");
-                return false;
-            }
-            current->attachment = value;
-            current->asFile = false;
-            updateComposer();
         } else
             editor->insertPlainText(value);
         editor->setFocus();
@@ -867,6 +901,8 @@ void Client::report(QString text)
 void Client::updateState(State next, QString text)
 {
     state = next;
+    if (next != State::Succeeded)
+        picker->cancelSelection();
     stateText->setText(text);
     if (next == State::SignedOut) {
         setPicker(false, false);
@@ -929,7 +965,6 @@ void Client::bind()
     };
     api.onLogin = [this](const auto &payload) {
         self = str(payload).section('\t', 0, 0).section('=', 1).toULongLong();
-        picker->setAccount(self, str(payload).section('\t', 2, 2).section('=', 1));
         qr->clear();
         logged = true;
         pages->setCurrentWidget(mainPage);
@@ -1059,10 +1094,53 @@ void Client::bind()
                 return;
             }
         }
+        if (out && sender == self &&
+            (kind == qq::MediaKind::Image || kind == qq::MediaKind::Sticker)) {
+            // Reconcile only our own outgoing media in this conversation. Never
+            // collapse by caption or time: two clicks can send identical stickers.
+            for (auto it = c.messages.rbegin(); it != c.messages.rend(); ++it) {
+                auto &local = *it;
+                if (!local.outgoing || local.kind != qq::MediaKind::Image || !local.random ||
+                    (!local.imageEcho && local.url != "local"))
+                    continue;
+                if (local.serverId && serverId && local.serverId != serverId)
+                    continue;
+                const auto &ack = local.imageReceipt;
+                const bool matched =
+                    (serverId && local.serverId == serverId) ||
+                    (random && std::uint32_t(random) == std::uint32_t(local.random)) ||
+                    ack.matches(seq, clientSeq);
+                if (!matched)
+                    continue;
+                stored -= local.bytes();
+                local.imageEcho = true;
+                local.pending = local.failed = false;
+                if (seq)
+                    local.seq = seq;
+                if (serverId)
+                    local.serverId = serverId;
+                if (clientSeq)
+                    local.clientSeq = clientSeq;
+                if (!uid.empty())
+                    local.senderUid = uid;
+                if (!url.empty())
+                    local.url = url;
+                if (!download.empty())
+                    local.download = download;
+                if (stored + local.bytes() > 32 * 1024 * 1024) {
+                    local.url = "local";
+                    local.download = {};
+                }
+                stored += local.bytes();
+                c.sequence = std::max(c.sequence, seq);
+                schedule();
+                return;
+            }
+        }
         if (seq && std::any_of(c.messages.begin(), c.messages.end(),
                                [&](auto &m) { return m.seq == seq && m.sender == sender; }))
             return;
-        if (out && !history) {
+        if (out && !history && kind == qq::MediaKind::NoMedia) {
             for (auto &m : c.messages)
                 if (m.pending && m.text == text && m.kind == qq::MediaKind::NoMedia) {
                     m.pending = false;
@@ -1205,6 +1283,7 @@ void Client::select(Chat *c)
         header->setCurrentIndex(0);
         query->clear();
         find = {};
+        picker->cancelSelection();
         current = c;
         editor->setPlainText(c->draft);
         editor->moveCursor(QTextCursor::End);
@@ -1335,6 +1414,8 @@ void Client::updateComposer()
         p.end();
         avatar->setPixmap(round);
     }
+    if (locked())
+        picker->cancelSelection();
     if (locked() && picker->isVisible())
         setPicker(false, false);
     lock->setVisible(locked());
@@ -1553,6 +1634,30 @@ void Client::stage(const QMimeData *data)
     }
     updateComposer();
 }
+void Client::queueImage(Chat &c, Message &m, const QByteArray &encoded, QSize size,
+                        const std::vector<qq::MentionTarget> &mentions)
+{
+    QqLoginApi::ImageSend data;
+    data.bytes.assign(encoded.begin(), encoded.end());
+    data.width = size.width();
+    data.height = size.height();
+    data.pictureFormat = encoded.startsWith("GIF8")       ? 2000
+                         : encoded.startsWith("RIFF")     ? 1002
+                         : encoded.startsWith("\xff\xd8") ? 1000
+                                                          : 1001;
+    std::vector<QqLoginApi::ImageSend> images;
+    images.push_back(std::move(data));
+    m.random = api.sendBatch(c.key.first, c.uid, m.text, std::move(images), c.key.second, m.uiId,
+                             m.reply, mentions);
+    m.kind = qq::MediaKind::Image;
+    m.url = "local";
+    m.animated = encoded.startsWith("GIF8") || encoded.startsWith("RIFF");
+    m.imageSize = size;
+    storeImage(m.uiId, encoded);
+    if (m.text.empty())
+        m.text = "[图片]";
+}
+
 void Client::submit()
 {
     if (!writable())
@@ -1640,25 +1745,14 @@ void Client::submit()
     if (!image.isNull()) {
         QByteArray encoded = gif;
         QBuffer buffer(&encoded);
-        if (gif.isEmpty())
+        const bool encode = encoded.isEmpty();
+        if (encode)
             buffer.open(QIODevice::WriteOnly);
-        if ((gif.isEmpty() && !image.save(&buffer, "PNG")) || encoded.size() > 8 * 1024 * 1024) {
+        if ((encode && !image.save(&buffer, "PNG")) || encoded.size() > 8 * 1024 * 1024) {
             report("图片超过 8 MiB，请以文件发送");
             return;
         }
-        QqLoginApi::ImageSend data;
-        data.bytes.assign(encoded.begin(), encoded.end());
-        data.width = image.width();
-        data.height = image.height();
-        data.pictureFormat = gif.isEmpty() ? 1001 : 2000;
-        api.sendBatch(id, c.uid, text, {std::move(data)}, type, m.uiId, c.reply, c.mentions);
-        m.kind = qq::MediaKind::Image;
-        m.url = "local";
-        m.animated = !gif.isEmpty();
-        m.imageSize = image.size();
-        storeImage(m.uiId, encoded);
-        if (m.text.empty())
-            m.text = "[图片]";
+        queueImage(c, m, encoded, image.size(), c.mentions);
     } else if (!c.attachment.isEmpty()) {
         if (!text.empty() || c.reply) {
             report("文件请单独发送，先移除文字和回复");
@@ -1965,6 +2059,8 @@ void Client::bindMedia()
         for (auto &[key, c] : chats)
             for (auto &m : c.messages)
                 if (m.uiId == id) {
+                    if (failed && m.imageEcho)
+                        return;
                     m.pending = !progress.isEmpty();
                     m.failed = failed;
                     m.status = progress;
@@ -1974,7 +2070,40 @@ void Client::bindMedia()
                     return;
                 }
     };
-    api.onImageSent = [finish](Id, int, Id local, Id seq) { finish(local, false, seq); };
+    api.onImageSent = [this](Id peer, int type, Id local, qq::ImageReceipt receipt) {
+        auto &items = chat({peer, type}).messages;
+        const auto it = std::find_if(items.begin(), items.end(),
+                                     [local](const Message &m) { return m.uiId == local; });
+        if (it == items.end())
+            return;
+        it->imageReceipt = receipt;
+        it->pending = it->failed = false;
+        if (!it->imageEcho) {
+            it->seq = receipt.sequence;
+            // History may arrive before the receipt without the original nonce.
+            auto echo = std::find_if(items.begin(), items.end(), [&](const Message &m) {
+                return m.uiId != local && m.outgoing && m.sender == self && !m.pending &&
+                       !m.imageEcho && m.url != "local" &&
+                       (m.kind == qq::MediaKind::Image || m.kind == qq::MediaKind::Sticker) &&
+                       receipt.matches(m.seq, m.clientSeq);
+            });
+            if (echo != items.end()) {
+                stored -= it->bytes() + echo->bytes();
+                it->imageEcho = true;
+                if (echo->seq)
+                    it->seq = echo->seq;
+                it->serverId = echo->serverId;
+                it->clientSeq = echo->clientSeq;
+                it->senderUid = std::move(echo->senderUid);
+                if (!echo->url.empty())
+                    it->url = std::move(echo->url);
+                it->download = std::move(echo->download);
+                stored += it->bytes();
+                items.erase(echo);
+            }
+        }
+        schedule();
+    };
     api.onImageSendError = [this, finish](Id, int, Id local, const auto &error) {
         finish(local, true, 0);
         report(str(error));

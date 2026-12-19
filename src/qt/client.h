@@ -41,6 +41,8 @@ class Client : public QWidget
     using History = qq::ui::ChatHistory;
     struct Message {
         Id uiId = 0, sender = 0, seq = 0, serverId = 0, random = 0, clientSeq = 0, size = 0;
+        qq::ImageReceipt imageReceipt;
+        bool imageEcho = false;
         bool animated = false;
         QSize imageSize;
         unsigned voiceSeconds = 0;
@@ -186,6 +188,8 @@ class Client : public QWidget
     void updateComposer();
     void locate(int step);
     void insert(Chat &, Message);
+    void queueImage(Chat &chat, Message &message, const QByteArray &bytes, QSize size,
+                    const std::vector<qq::MentionTarget> &mentions);
     void submit();
     void stage(const QMimeData *);
     Id clipboardRequest = 0;

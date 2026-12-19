@@ -458,6 +458,37 @@ void testLoginRequest()
                   "missing QR authorization ticket was accepted");
 }
 
+void testFavoriteFaces()
+{
+    using namespace qq::wtlogin;
+    const auto request = parseProto(buildFavoriteFacesRequest(12345, AppInfo{}));
+    require(protoField(request, 2, 0).value == 12345 && protoField(request, 3, 0).value == 1
+                && protoField(request, 6, 0).value == 1, "favorite list request mismatch");
+    auto platform = parseProto(protoField(request, 1, 2).data);
+    require(protoField(platform, 1, 0).value == 1 && !protoField(platform, 3, 2).data.empty(),
+            "desktop platform missing");
+    requireThrows([] { buildFavoriteFacesRequest(0, AppInfo{}); }, "anonymous favorites allowed");
+    qq::BinaryWriter info, response;
+    writeProtoString(info, 1, "two/three");
+    writeProtoString(info, 1, "removed");
+    writeProtoString(info, 1, "one");
+    writeProtoString(info, 1, "two/three");
+    writeProtoString(info, 1, "newest");
+    writeProtoString(info, 2, "removed");
+    writeProtoString(info, 3, "qq_expression");
+    writeProtoUInt(response, 1, 0);
+    writeProtoUInt(response, 3, 1);
+    writeProtoMessage(response, 4, info.data());
+    const auto files = parseFavoriteFaces(response.data(), 12345);
+    require(files == std::vector<std::string>{"https://p.qpic.cn/qq_expression/12345/newest/0",
+        "https://p.qpic.cn/qq_expression/12345/two%2Fthree/0",
+        "https://p.qpic.cn/qq_expression/12345/one/0"}, "favorite CDN or ordering mismatch");
+    require(parseFavoriteFaces({34,0},12345).empty(), "empty favorites treated as failure");
+    requireThrows([] { parseFavoriteFaces({8,1,34,0},12345); }, "server error treated as empty");
+    requireThrows([] { parseFavoriteFaces({8,0},12345); }, "missing favorites treated as empty");
+    requireThrows([] { parseFavoriteFaces({34,2,10},12345); }, "truncated favorites accepted");
+}
+
 void testGroupStatus()
 {
     using qq::wtlogin::Session;
@@ -542,6 +573,9 @@ void testConnectionLifecycle()
     push(peer, "trpc.qq_new_tech.status_svc.StatusService.SsoHeartBeat", {24, 45});
     require(session.heartbeatSeconds() == 45, "heartbeat interval ignored");
     require(poll() && data == Bytes{42}, "heartbeat swallowed incoming message");
+    push(peer, "Faceroam.OpReq", {34, 5, 10, 3, 'a', 'b', 'c'});
+    require(session.fetchFavoriteFaces() == std::vector<std::string>{"https://p.qpic.cn/qq_expression/123/abc/0"},
+            "favorite service did not use current authenticated session");
     const std::string kick = "trpc.qq_new_tech.status_svc.StatusService.KickNT";
     push(peer, kick, {});
     requireThrows([&] { session.heartbeatSeconds(); }, "synchronous kick ignored");
@@ -1871,6 +1905,7 @@ int main(int argc, char **argv)
             std::cout << "native signing tests passed\n";
             return 0;
         }
+        testFavoriteFaces();
         testGroupStatus();
         testConnectionLifecycle();
         testHash();

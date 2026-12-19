@@ -269,6 +269,7 @@ public:
     bool isOpen() const;
     bool kicked() const { return kicked_; }
     int heartbeatSeconds();
+    std::vector<std::string> fetchFavoriteFaces();
 
     QrCodeInfo requestQrCode();
     PollResult poll();
@@ -315,7 +316,8 @@ public:
         std::uint64_t peerUin, const std::string &peerUid,
         std::vector<ImageAttachment> images, int type,
         std::function<void()> onComplete = {});
-    std::uint64_t sendPreparedBatchMessage(
+    ImageReceipt sendPreparedBatchMessage(
+        std::uint32_t random,
         std::uint64_t peerUin, const std::string &peerUid,
         const std::string &text, const BatchUploadData &uploaded, int type,
         const std::optional<ReplyQuote> &reply = std::nullopt,
@@ -378,6 +380,8 @@ private:
 
 std::vector<std::uint8_t> buildQrRequest(const AppInfo &appInfo,
                                          const SessionState &state);
+std::vector<std::uint8_t> buildFavoriteFacesRequest(std::uint64_t uin, const AppInfo &app);
+std::vector<std::string> parseFavoriteFaces(const std::vector<std::uint8_t> &data, std::uint64_t uin);
 std::vector<std::uint8_t> buildSendTextRequest(
     std::uint64_t peerUin, const std::string &peerUid,
     const std::string &text, std::uint64_t clientSequence,

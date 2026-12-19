@@ -19,6 +19,19 @@ struct FaceSpan
     bool operator==(const FaceSpan &) const = default;
 };
 
+// Send and sync may use different sequence spaces, especially in C2C chats.
+struct ImageReceipt
+{
+    std::uint64_t sequence = 0;
+    std::uint64_t alternate = 0;
+
+    bool matches(std::uint64_t seq, std::uint64_t clientSeq) const
+    {
+        return (seq && (seq == sequence || seq == alternate))
+            || (clientSeq && (clientSeq == sequence || clientSeq == alternate));
+    }
+};
+
 struct ReplyQuote
 {
     std::uint64_t sequence = 0;

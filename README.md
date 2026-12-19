@@ -10,7 +10,7 @@
 - 在项目内用纯 C++ 计算每个请求的安全签名
 - 登录票据持久化到 `~/.cache/qq-login-api/session.bin`（权限 `0600`）
 
-应用运行时使用一个 C++ 进程。安全签名由项目自身实现，不加载任何官方 QQ 二进制，
+应用运行时使用一个 C++ 进程。安全签名由项目自身实现，登录和表情收藏不加载官方 QQ 二进制，
 不依赖 `wrapper.node`、`qq-signing/` 或 `vendor/`。界面、报文构造、TCP 收发和登录状态机
 均由项目自身实现。
 
@@ -23,7 +23,7 @@ ctest --test-dir build --output-on-failure
 ./build/qq
 ```
 
-`qq` 是唯一的桌面客户端。Linux 构建需要 Qt 6 Widgets、Multimedia、MultimediaWidgets（测试另需 Qt Test）、OpenSSL、zlib、JPEG、libpng、ICU、libqrencode、json-c、FFmpeg 和 DBus。运行时需安装 Qt Multimedia 后端。无需选择窗口系统，由 Qt 自动加载适合桌面环境的平台插件。
+`qq` 是唯一的桌面客户端。Linux 构建需要 Qt 6 Widgets、Network、Multimedia、MultimediaWidgets（测试另需 Qt Test）、OpenSSL、zlib、JPEG、libpng、ICU、libqrencode、json-c、FFmpeg 和 DBus。运行时需安装 Qt Multimedia 后端。无需选择窗口系统，由 Qt 自动加载适合桌面环境的平台插件。
 
 ### 消息输入框
 
@@ -73,6 +73,7 @@ ctest --test-dir build --output-on-failure
 ### 表情与复制图片
 
 - 悬停笑脸显示浮窗，点击笑脸固定到右侧，再次点击或按 `Esc` 收起。只有 Emoji 和表情两个页签，动图随表情展示。
-- 表情底栏包括最近使用、QQ 黄豆、我的收藏和本机可读取的表情包，滚轮可横向浏览。黄豆按名称或编号搜索，可与文字一起发送；收藏图片先加入待发送附件。最近使用按账号保留最多 32 项引用，不复制收藏原图。
-- 未匹配到当前账号时，点击表情栏 `＋` 关联本机 QQ 的 `nt_data/Emoji` 目录。本机缓存不等于云端已收藏的完整包列表，部分包可能只有静态预览。
+- 底栏依次是最近使用、QQ 黄豆、我的收藏。黄豆资源编入 Qt 程序。最近使用只在当前会话内保留最多 32 项。
+- 首次点击心形图标时，使用当前 QQ 会话请求云端个人收藏，点击刷新按钮可重新同步。不会读取官方 QQ 安装目录、个人目录、历史记录或旧关联配置。收藏列表与图片仅保存在内存里。最新收藏排在最前。单击收藏表情直接发送，保留输入框中的文字和附件；切换会话将取消尚未加载完的发送。
+- 已收到真实账号成功加载收藏列表的反馈。此处只查询个人收藏，不包括表情商城套装、增删或排序操作。
 - 右键图片选择「复制图片」，或在大图预览中按 `Ctrl+C`。有文字说明的图片另提供「复制文字」。

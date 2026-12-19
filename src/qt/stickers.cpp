@@ -1,5 +1,6 @@
 #include "stickers.h"
 #include "controls.h"
+#include <QNetworkReply>
 #include <QtWidgets>
 
 namespace
@@ -38,6 +39,12 @@ class Tile final : public QStyledItemDelegate
                 QRect target({}, size);
                 target.moveCenter(rect.center());
                 p->drawPixmap(target, pix);
+            } else {
+                p->setPen(Qt::NoPen);
+                p->setBrush(QColor("#23384b"));
+                p->drawRoundedRect(rect, 9, 9);
+                p->setPen(QColor("#9bb6cc"));
+                p->drawText(rect, Qt::AlignCenter, "…");
             }
         }
         p->restore();
@@ -51,17 +58,9 @@ const auto emojiList =
         "🦊 🐣 🦋 🌱 🌸 🌹 🌞 🌙 ⭐ ✨ 🔥 💧 🌈 ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 💔 💕 👍 👎 👌 ✌️ 👋 👏 🙌 "
         "🤝 🙏 💪 🎉 🎁 🎂 🍰 🍎 🍔 🍜 🍺 ☕ 🎵 🎮 🚀 💡 📷 ✅ ❌ ❗ ❓")
         .split(' ');
-QString emojiRoot(QString path)
-{
-    if (QDir(path + "/nt_data/Emoji").exists())
-        path += "/nt_data/Emoji";
-    if (!QDir(path + "/personal_emoji/Ori").exists() && !QDir(path + "/marketface").exists())
-        return {};
-    return QFileInfo(path).canonicalFilePath();
-}
 QString stockRoot()
 {
-    return QCoreApplication::applicationDirPath() + "/resources/qq-faces";
+    return ":/resources/qq-faces";
 }
 } // namespace
 QString Stickers::facePath(int id)
@@ -79,7 +78,7 @@ QString Stickers::faceName(int id)
 }
 Stickers::Stickers(QWidget *parent) : QFrame(parent)
 {
-    pool.setMaxThreadCount(2);
+
     setObjectName("stickers");
     setAttribute(Qt::WA_StyledBackground);
     setStyleSheet(R"(
@@ -145,14 +144,12 @@ Stickers::Stickers(QWidget *parent) : QFrame(parent)
     auto footer = new QHBoxLayout;
     footer->setSpacing(0);
     layout->addLayout(footer);
-    link = new QPushButton("＋");
-    link->setFixedWidth(36);
-    link->setToolTip("关联本机 QQ 表情目录");
-    link->setAccessibleName(link->toolTip());
-    footer->addWidget(link);
     footer->addWidget(strip, 1);
-    connect(link, &QPushButton::clicked, this, &Stickers::associate);
+    refresh = new Action(Action::Refresh, "刷新我的收藏");
+    footer->addWidget(refresh);
+    connect(refresh, &QPushButton::clicked, this, &Stickers::reloadFavorites);
     connect(emoji, &QPushButton::clicked, this, [this] {
+        cancelSelection();
         emoji->setChecked(true);
         stickers->setChecked(false);
         search->clear();
@@ -175,131 +172,81 @@ Stickers::Stickers(QWidget *parent) : QFrame(parent)
     });
     connect(grid, &QListWidget::itemEntered, this, &Stickers::preview);
     connect(grid->verticalScrollBar(), &QScrollBar::valueChanged, this, &Stickers::stopAnimation);
+    populate();
     hide();
 }
-Stickers::~Stickers()
+void Stickers::reloadFavorites()
 {
-    pool.clear();
-    pool.waitForDone();
+    if (loading || !requestFavorites)
+        return;
+    cancelSelection();
+    loading = true;
+    problem.clear();
+    rebuild();
+    requestFavorites();
 }
-void Stickers::setAccount(quint64 id, const QString &uid)
+
+void Stickers::setFavorites(const QStringList &urls, const QString &error)
 {
-    const auto config =
-        QDir::homePath() + "/.cache/qq-login-api/stickers-" + QString::number(id) + ".ini";
-    settings = std::make_unique<QSettings>(config, QSettings::IniFormat);
-    recent = settings->value("recent").toStringList().mid(0, 32);
-    auto dir = settings->value("source").toString();
-    if (dir.isEmpty() && uid.startsWith("u_")) {
-        const auto hash = QCryptographicHash::hash(uid.toUtf8(), QCryptographicHash::Md5).toHex();
-        dir = QDir::homePath() + "/.config/QQ/nt_qq_" + QString::fromLatin1(hash);
+    loading = false;
+    problem = error;
+    if (error.isEmpty()) {
+        loaded = true;
+        cancelSelection();
+        packs[2].items.clear();
+        for (const auto &key : std::as_const(failed))
+            thumbs.remove(key);
+        failed.clear();
+        QSet<QString> valid;
+        for (const auto &url : urls) {
+            if (!url.startsWith("https://p.qpic.cn/") || valid.contains(url))
+                continue;
+            valid.insert(url);
+            packs[2].items.append({url, QString("收藏表情 %1").arg(valid.size())});
+        }
+        recent.removeIf(
+            [&](const QString &key) { return !key.startsWith(":/") && !valid.contains(key); });
     }
-    populate(dir.isEmpty() ? QString{} : emojiRoot(dir));
+    if (pack != 1 || !search->text().isEmpty())
+        rebuild();
 }
-void Stickers::associate()
+
+void Stickers::populate()
 {
-    if (!settings)
-        return;
-    auto root = QDir::homePath() + "/.config/QQ";
-    auto dirs = QDir(root).entryList({"nt_qq_*"}, QDir::Dirs | QDir::NoSymLinks);
-    QString path;
-    if (dirs.size() == 1 && !emojiRoot(root + "/" + dirs.first()).isEmpty()) {
-        if (QMessageBox::question(
-                this, "关联本机 QQ 表情",
-                "检测到一个 QQ 资料目录。确认它属于当前账号并只读加载收藏和表情包？",
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
-            return;
-        path = root + "/" + dirs.first();
-    } else
-        path = QFileDialog::getExistingDirectory(this, "选择当前账号的 nt_data/Emoji 目录", root,
-                                                 QFileDialog::ShowDirsOnly |
-                                                     QFileDialog::DontUseNativeDialog);
-    if (path.isEmpty())
-        return;
-    auto dir = emojiRoot(path);
-    if (dir.isEmpty()) {
-        QMessageBox::information(this, "表情", "没有找到 QQ 收藏或表情包，请检查目录。");
-        return;
-    }
-    settings->setValue("source", dir);
-    populate(dir);
-    showPack(2);
-}
-void Stickers::populate(const QString &path)
-{
-    packs = {{"最近使用", {}}, {"QQ 黄豆", {}}, {"我的收藏 · 本机", {}}};
+    packs = {{"最近使用", {}}, {"QQ 黄豆", {}}, {"我的收藏", {}}};
     for (auto file : QDir(stockRoot()).entryInfoList({"*.png"}, QDir::Files)) {
         bool ok = false;
         int id = file.baseName().toInt(&ok);
         if (ok)
-            packs[1].items.append({file.filePath(), faceName(id), id});
+            packs[1].items.append({facePath(id), faceName(id), id});
     }
     std::sort(packs[1].items.begin(), packs[1].items.end(),
               [](const auto &a, const auto &b) { return a.face < b.face; });
-    if (!path.isEmpty()) {
-        for (auto f : QDir(path + "/personal_emoji/Ori")
-                          .entryInfoList({"*.gif", "*.jpg", "*.jpeg", "*.png", "*.webp"},
-                                         QDir::Files | QDir::NoSymLinks, QDir::Time))
-            if (f.size() > 0 && f.size() <= 8 * 1024 * 1024)
-                packs[2].items.append({f.filePath(), f.baseName()});
-        QDir market(path + "/marketface");
-        for (auto dir : market.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks,
-                                             QDir::Time)) {
-            bool ok = false;
-            dir.fileName().toUInt(&ok);
-            if (!ok)
-                continue;
-            Pack group{"本机表情包 " + dir.fileName(), {}};
-            QDir folder(dir.filePath());
-            const auto meta = folder.entryList({"*.jtmp"}, QDir::Files | QDir::NoSymLinks);
-            if (!meta.empty()) {
-                QFile file(folder.filePath(meta.first()));
-                if (file.open(QIODevice::ReadOnly))
-                    group.title = QJsonDocument::fromJson(file.read(1024 * 1024))
-                                      .object()
-                                      .value("name")
-                                      .toString(group.title);
-            }
-            QSet<QString> seen;
-            for (auto f : folder.entryInfoList({"*_aio.png", "*_thu.png", "*.gif", "*.webp"},
-                                               QDir::Files | QDir::NoSymLinks)) {
-                auto key = f.baseName().section('_', 0, 0);
-                if (seen.contains(key) || f.size() == 0 || f.size() > 8 * 1024 * 1024)
-                    continue;
-                group.items.append({f.filePath(), group.title});
-                seen.insert(key);
-            }
-            if (!group.items.empty())
-                packs.append(group);
-        }
-    }
-    strip->clear();
     for (int i = 0; i < packs.size(); ++i) {
         auto item = new QListWidgetItem(i == 0 ? "◷" : i == 2 ? "♡" : "☺");
         if (i == 1)
             item->setData(Path, facePath(14));
-        if (i >= 3)
-            item->setData(Path, packs[i].items.first().path);
-        item->setToolTip(packs[i].title.toHtmlEscaped());
+        item->setToolTip(packs[i].title);
+        item->setData(Qt::AccessibleTextRole, packs[i].title);
         item->setSizeHint({40, 40});
         strip->addItem(item);
     }
-    QSet<QString> available;
-    for (const auto &group : std::as_const(packs))
-        for (const auto &item : group.items)
-            available.insert(item.path);
-    recent.removeIf([&](const auto &key) { return !available.contains(key); });
-    showPack(recent.empty() ? 1 : 0);
+    showPack(1);
 }
 void Stickers::showPack(int index)
 {
     if (index < 0 || index >= packs.size())
         return;
+    cancelSelection();
     pack = index;
     stickers->setChecked(true);
     emoji->setChecked(false);
     strip->setCurrentRow(index);
     search->clear();
-    rebuild();
+    if (index == 2 && !loaded && !loading)
+        reloadFavorites();
+    else
+        rebuild();
 }
 void Stickers::rebuild()
 {
@@ -308,7 +255,8 @@ void Stickers::rebuild()
     stopAnimation();
     grid->clear();
     const bool unicode = emoji->isChecked();
-    link->setVisible(!unicode);
+    refresh->setVisible(!unicode && pack == 2);
+    refresh->setEnabled(!loading);
     strip->setVisible(!unicode);
     const auto q = search->text().trimmed();
     const int side = unicode ? 38 : pack == 1 && q.isEmpty() ? 42 : 64;
@@ -348,77 +296,162 @@ void Stickers::rebuild()
     const auto name =
         q.isEmpty() ? (unicode ? QString("Emoji") : packs[pack].title) : QString("搜索结果");
     heading->setText("  " + name.left(22) + "  ·  " + QString::number(grid->count()));
+    if (!unicode && pack == 2 && q.isEmpty()) {
+        if (loading)
+            heading->setText("  正在同步我的收藏…");
+        else if (!problem.isEmpty())
+            heading->setText("  同步失败，点击刷新重试");
+    }
     grid->setVisible(grid->count());
     empty->setVisible(!grid->count());
-    empty->setText(!q.isEmpty() ? "没有匹配的表情"
-                   : pack == 0  ? "最近使用的表情会显示在这里"
-                                : "点击左下角 ＋ 关联本机 QQ 表情");
+    empty->setText(!q.isEmpty()         ? "没有匹配的表情"
+                   : pack == 0          ? "最近使用的表情会显示在这里"
+                   : loading            ? "正在同步…"
+                   : !problem.isEmpty() ? problem
+                                        : "还没有收藏的表情");
     grid->scrollToTop();
 }
+void Stickers::remember(const QString &key)
+{
+    recent.removeAll(key);
+    recent.prepend(key);
+    recent = recent.mid(0, 32);
+    if (pack == 0 && search->text().isEmpty())
+        QTimer::singleShot(0, this, &Stickers::rebuild);
+}
+
 void Stickers::pick(QListWidgetItem *item)
 {
-    const auto path = item->data(Path).toString();
-    if (!choose || !choose(path.isEmpty() ? item->text() : path, item->data(Face).toInt()))
+    cancelSelection();
+    const auto key = item->data(Path).toString();
+    if (key.startsWith("https://p.qpic.cn/")) {
+        if (!prepareFavorite)
+            return;
+        auto send = prepareFavorite();
+        if (!send)
+            return;
+        if (auto bytes = originals.object(key)) {
+            if (send(*bytes))
+                remember(key);
+        } else {
+            selected = key;
+            sendSelected = std::move(send);
+            if (failed.remove(key))
+                thumbs.remove(key);
+            fetch(key);
+            heading->setText("  正在加载所选表情…");
+        }
         return;
-    if (!path.isEmpty()) {
-        recent.removeAll(path);
-        recent.prepend(path);
-        recent = recent.mid(0, 32);
-        if (settings)
-            settings->setValue("recent", recent);
-        if (pack == 0 && search->text().isEmpty())
-            QTimer::singleShot(0, this, &Stickers::rebuild);
     }
+    if (choose && choose(key.isEmpty() ? item->text() : key, item->data(Face).toInt()) &&
+        !key.isEmpty())
+        remember(key);
 }
-QPixmap Stickers::thumbnail(const QString &path)
+
+void Stickers::fetch(const QString &key)
 {
-    if (path == hover && animation && !animation->currentPixmap().isNull())
-        return animation->currentPixmap();
-    if (auto pix = thumbs.object(path))
-        return *pix;
-    if (!pending.contains(path) && pending.size() < 48) {
-        pending.insert(path);
-        pool.start([this, path] {
-            QImageReader reader(path);
-            reader.setDecideFormatFromContent(true);
-            auto size = reader.size();
-            QImage result;
-            if (size.isValid() && qint64(size.width()) * size.height() <= 8000000) {
-                reader.setScaledSize(size.scaled(112, 112, Qt::KeepAspectRatio));
-                result = reader.read();
-            }
-            QMetaObject::invokeMethod(
-                this,
-                [this, path, result] {
-                    pending.remove(path);
-                    thumbs.insert(path, new QPixmap(QPixmap::fromImage(result)),
-                                  qMax(1, int(result.sizeInBytes() / 1024)));
-                    grid->viewport()->update();
-                    strip->viewport()->update();
-                },
-                Qt::QueuedConnection);
-        });
+    if (!key.startsWith("https://p.qpic.cn/") || failed.contains(key) || pending.contains(key))
+        return;
+    if (pending.size() >= 4)
+        return;
+    pending.insert(key);
+    QNetworkRequest request(QUrl::fromEncoded(key.toLatin1()));
+    request.setAttribute(QNetworkRequest::CacheLoadControlAttribute,
+                         QNetworkRequest::AlwaysNetwork);
+    request.setAttribute(QNetworkRequest::CacheSaveControlAttribute, false);
+    request.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
+    request.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
+    request.setTransferTimeout(12000);
+    auto reply = network.get(request);
+    constexpr qint64 limit = 8 * 1024 * 1024;
+    reply->setReadBufferSize(limit + 1);
+    connect(reply, &QNetworkReply::readyRead, reply, [reply] {
+        if (reply->bytesAvailable() > limit)
+            reply->abort();
+    });
+    connect(reply, &QNetworkReply::finished, this, [this, key, reply] {
+        const auto bytes =
+            reply->error() == QNetworkReply::NoError ? reply->readAll() : QByteArray{};
+        reply->deleteLater();
+        received(key, bytes);
+    });
+}
+
+void Stickers::received(const QString &key, const QByteArray &bytes)
+{
+    pending.remove(key);
+    if (!selected.isEmpty() && selected != key && !pending.contains(selected))
+        fetch(selected);
+    QBuffer device;
+    device.setData(bytes);
+    device.open(QIODevice::ReadOnly);
+    QImageReader reader(&device);
+    const auto size = reader.size();
+    const auto format = reader.format();
+    QImage image;
+    if (!bytes.isEmpty() && bytes.size() <= 8 * 1024 * 1024 && size.isValid() &&
+        qint64(size.width()) * size.height() <= 8000000 &&
+        (format == "png" || format == "gif" || format == "jpeg" || format == "webp")) {
+        reader.setScaledSize(size.scaled(112, 112, Qt::KeepAspectRatio));
+        image = reader.read();
     }
+    if (image.isNull()) {
+        failed.insert(key);
+        QPixmap retry(96, 96);
+        retry.fill(QColor("#243748"));
+        QPainter painter(&retry);
+        painter.setPen(QColor("#b5d3e7"));
+        painter.drawText(retry.rect(), Qt::AlignCenter, "重试");
+        painter.end();
+        thumbs.insert(key, new QPixmap(retry), 36);
+    } else {
+        originals.insert(key, new QByteArray(bytes), qMax(1, int(bytes.size() / 1024)));
+        thumbs.insert(key, new QPixmap(QPixmap::fromImage(image)),
+                      qMax(1, int(image.sizeInBytes() / 1024)));
+        if (hover == key)
+            animate(bytes);
+    }
+    if (selected == key) {
+        auto send = std::move(sendSelected);
+        cancelSelection();
+        if (image.isNull())
+            heading->setText("  加载失败，点击表情重试");
+        else {
+            heading->setText("  " + packs[pack].title);
+            if (send && send(bytes))
+                remember(key);
+        }
+    }
+    grid->viewport()->update();
+}
+
+QPixmap Stickers::thumbnail(const QString &key)
+{
+    if (key == hover && animation && !animation->currentPixmap().isNull())
+        return animation->currentPixmap();
+    if (auto pix = thumbs.object(key))
+        return *pix;
+    if (key.startsWith(":/"))
+        return QPixmap(key);
+    if (isVisible() && !failed.contains(key))
+        fetch(key);
     return {};
 }
 void Stickers::preview(QListWidgetItem *item)
 {
     stopAnimation();
     hover = item->data(Path).toString();
-    if (hover.isEmpty() || item->data(Face).toInt() >= 0)
-        return;
-    QFile f(hover);
-    if (!f.open(QIODevice::ReadOnly) || f.size() > 8 * 1024 * 1024)
-        return;
-    QImageReader reader(&f);
-    reader.setDecideFormatFromContent(true);
-    const auto size = reader.size();
-    if (!size.isValid() || qint64(size.width()) * size.height() > 8000000 || !f.seek(0))
-        return;
-    animation = makeMovie(f.readAll(), this);
+    if (auto bytes = originals.object(hover))
+        animate(*bytes);
+}
+void Stickers::animate(const QByteArray &data)
+{
+    delete animation;
+    animation = makeMovie(data, this);
     if (!animation)
         return;
-    animation->setScaledSize(size.scaled(112, 112, Qt::KeepAspectRatio));
+    if (auto image = thumbs.object(hover))
+        animation->setScaledSize(image->size());
     connect(animation, &QMovie::frameChanged, this, [this] { grid->viewport()->update(); });
     animation->start();
 }

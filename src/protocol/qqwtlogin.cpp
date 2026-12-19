@@ -23,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <utility>
+#include <unordered_set>
 #include <thread>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -3543,6 +3544,59 @@ void Session::queuePush(const std::string &command, const Bytes &payload)
     }
 }
 
+Bytes buildFavoriteFacesRequest(std::uint64_t uin, const AppInfo &app)
+{
+    if (!uin) throw std::invalid_argument("missing favorite account");
+    BinaryWriter platform, request;
+    writeProtoUInt(platform, 1, 1);
+    writeProtoString(platform, 2, app.os);
+    writeProtoString(platform, 3, app.currentVersion);
+    writeProtoMessage(request, 1, platform.data());
+    writeProtoUInt(request, 2, uin);
+    writeProtoUInt(request, 3, 1);
+    writeProtoUInt(request, 6, 1);
+    return request.take();
+}
+
+std::vector<std::string> parseFavoriteFaces(const Bytes &data, std::uint64_t uin)
+{
+    if (!uin || data.empty() || data.size() > 4 * 1024 * 1024)
+        throw std::runtime_error("invalid favorite response");
+    const auto code = readProtoUIntAt(data, std::array{1}).value_or(0);
+    if (code || readProtoUIntAt(data, std::array{3}).value_or(1) != 1)
+        throw std::runtime_error("favorite request rejected");
+    const auto infos = readProtoMessages(data, 4);
+    if (infos.size() != 1) throw std::runtime_error("favorite list missing");
+    const auto &info = infos.front();
+    auto bid = readProtoStringAt(info, std::array{3});
+    if (bid.empty()) bid = "qq_expression";
+    const auto files = readProtoMessages(info, 1);
+    if (files.empty()) return {};
+    if (files.size() > 10000 || bid.size() > 128 || bid == "." || bid == "..")
+        throw std::runtime_error("invalid favorite list");
+    // Treat server fields as path components, never as URLs or local paths.
+    const auto prefix = "https://p.qpic.cn/" + percentEncodeFileName(bid) + "/" + std::to_string(uin) + "/";
+    std::unordered_set<std::string> removed, seen;
+    for (const auto &value : readProtoMessages(info, 2)) removed.emplace(value.begin(), value.end());
+    std::vector<std::string> urls;
+    // Faceroam lists oldest first. Deduplicate from the end so a re-added
+    // sticker keeps its latest position, without changing server-side order.
+    for (auto it = files.rbegin(); it != files.rend(); ++it) {
+        const std::string file(it->begin(), it->end());
+        if (file.empty() || file.size() > 512 || file == "." || file == "..")
+            throw std::runtime_error("invalid favorite identifier");
+        if (!removed.contains(file) && seen.insert(file).second)
+            urls.push_back(prefix + percentEncodeFileName(file) + "/0");
+    }
+    return urls;
+}
+
+std::vector<std::string> Session::fetchFavoriteFaces()
+{
+    const auto response = requestService("Faceroam.OpReq", buildFavoriteFacesRequest(state_.uin, appInfo_));
+    return parseFavoriteFaces(response, state_.uin);
+}
+
 int Session::heartbeatSeconds()
 {
     BinaryWriter request;
@@ -4046,7 +4100,8 @@ std::future<BatchUploadData> Session::beginBatchImageUpload(
         });
 }
 
-std::uint64_t Session::sendPreparedBatchMessage(
+ImageReceipt Session::sendPreparedBatchMessage(
+    std::uint32_t random,
     std::uint64_t peerUin, const std::string &peerUid,
     const std::string &text, const BatchUploadData &uploaded, int type,
     const std::optional<ReplyQuote> &reply,
@@ -4066,11 +4121,6 @@ std::uint64_t Session::sendPreparedBatchMessage(
                 ? uploaded.compats[index] : Bytes{},
         });
     }
-    const Bytes randomBytes = crypto::randomBytes(4);
-    const std::uint32_t random =
-        (static_cast<std::uint32_t>(randomBytes[0]) << 24)
-        | (static_cast<std::uint32_t>(randomBytes[1]) << 16)
-        | (static_cast<std::uint32_t>(randomBytes[2]) << 8) | randomBytes[3];
     const std::uint64_t clientSequence =
         (static_cast<std::uint64_t>(unixTime()) << 20) | (random & 0xfffff);
     const Bytes payload = buildSendBatchPayload(
@@ -4080,16 +4130,16 @@ std::uint64_t Session::sendPreparedBatchMessage(
         requestService("MessageSvc.PbSendMsg", payload);
     std::int32_t result = 0;
     std::string error;
-    std::uint64_t sequence = clientSequence;
+    std::uint64_t seq11 = 0, seq14 = 0;
     for (const auto &field : parseProtoFields(response)) {
         if (field.number == 1 && field.wire == 0) {
             result = static_cast<std::int32_t>(field.value);
         } else if (field.number == 2 && field.wire == 2) {
             error.assign(field.data.begin(), field.data.end());
         } else if (field.number == 11 && field.wire == 0) {
-            sequence = field.value;
+            seq11 = field.value;
         } else if (field.number == 14 && field.wire == 0 && field.value != 0) {
-            sequence = field.value;
+            seq14 = field.value;
         }
     }
     if (result != 0) {
@@ -4098,7 +4148,7 @@ std::uint64_t Session::sendPreparedBatchMessage(
                                            + std::to_string(result)
                                      : error);
     }
-    return sequence;
+    return {seq14 ? seq14 : (seq11 ? seq11 : clientSequence), seq14 ? seq11 : 0};
 }
 
 Bytes buildDirectHistoryRequest(const std::string &peerUid, HistoryCursor cursor,

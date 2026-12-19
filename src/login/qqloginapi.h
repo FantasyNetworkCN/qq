@@ -69,7 +69,7 @@ public:
     using SendErrorCallback = std::function<void(
         std::uint64_t, int, const std::string &, const std::string &)>;
     using ImageSentCallback = std::function<void(
-        std::uint64_t, int, std::uint64_t, std::uint64_t)>;
+        std::uint64_t, int, std::uint64_t, qq::ImageReceipt)>;
     using ImageSendErrorCallback = std::function<void(
         std::uint64_t, int, std::uint64_t, const std::string &)>;
     using RecentCallback = std::function<void(
@@ -113,7 +113,7 @@ public:
                    std::vector<std::uint8_t> image, int type,
                    std::uint32_t width, std::uint32_t height,
                    std::uint32_t pictureFormat, std::uint64_t localId);
-    void sendBatch(std::uint64_t uin, const std::string &uid,
+    std::uint32_t sendBatch(std::uint64_t uin, const std::string &uid,
                    const std::string &text, std::vector<ImageSend> images,
                    int type, std::uint64_t localId,
                    std::optional<qq::ReplyQuote> reply = std::nullopt,
@@ -139,6 +139,8 @@ public:
                        int type, std::uint64_t sequence,
                        std::uint32_t random, std::int64_t time,
                        std::uint64_t clientSequence);
+    void loadFavoriteFaces();
+    std::function<void(std::vector<std::string>, const std::string &)> onFavoriteFaces;
     void watchGroup(std::uint64_t group);
     void loadGroupRoles(std::uint64_t groupUin);
     void shutdown();
@@ -199,6 +201,7 @@ private:
     State state_ = State::Starting;
     std::thread worker_;
     std::mutex eventMutex_;
+    std::atomic_bool favoritesRequested_{false};
     std::atomic_bool disconnected_{false};
     std::atomic_bool retryRequested_{false};
     std::atomic_bool stopRequested_{false};
@@ -220,6 +223,7 @@ private:
         std::uint64_t localId = 0;
         bool imageMessage = false;
         std::vector<ImageSend> imageBatch;
+        std::uint32_t imageRandom = 0;
         bool batchMessage = false;
         bool fileMessage = false;
         std::string filePath;

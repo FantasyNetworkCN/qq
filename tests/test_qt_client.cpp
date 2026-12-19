@@ -475,18 +475,8 @@ struct ClientTest {
         c.jumpToReply({999, 42, {}, {}, {}});
         check(!c.pendingReplyJump && c.hint->text().contains("未找到"),
               "missing quote silently ignored");
-        QTemporaryDir profile;
-        check(profile.isValid(), "temporary sticker source");
-        const auto originals = profile.path() + "/personal_emoji/Ori";
-        const auto collection = profile.path() + "/marketface/123456";
-        QDir().mkpath(originals);
-        QDir().mkpath(collection);
-        check(portrait.save(collection + "/sample_aio.png"), "pack fixture");
-        QFile motion(originals + "/animated.jpg");
-        check(motion.open(QIODevice::WriteOnly) && motion.write(gif) == gif.size(),
-              "animated favorite");
-        motion.close();
-        c.picker->populate(profile.path());
+        int syncs = 0;
+        c.picker->requestFavorites = [&] { ++syncs; };
         c.activateWindow();
         QTest::qWait(40);
         const auto local = c.smile->rect().center();
@@ -501,7 +491,7 @@ struct ClientTest {
         }
         QTest::qWait(410);
         check(c.picker->isVisible() && !c.picker->docked, "hover did not open picker");
-        check(c.picker->strip->count() == 4 && c.picker->grid->count() >= 190,
+        check(c.picker->strip->count() == 3 && c.picker->grid->count() >= 190,
               "wrong pack order or missing faces");
         capture("hover");
         QTest::mouseClick(c.smile, Qt::LeftButton);
@@ -526,13 +516,98 @@ struct ClientTest {
         c.picker->showPack(0);
         check(c.picker->grid->count() == 1, "recent face missing");
         c.picker->showPack(2);
-        check(c.picker->grid->count() == 1, "favorite missing");
+        check(syncs == 1 && c.picker->loading, "favorites not requested on demand");
+        api.onFavoriteFaces({}, "服务暂时不可用");
+        check(!c.picker->loading && !c.picker->problem.isEmpty(),
+              "failed request reported as empty");
+        c.picker->reloadFavorites();
+        api.onFavoriteFaces({}, {});
+        check(c.picker->loaded && c.picker->grid->count() == 0 && c.picker->problem.isEmpty(),
+              "empty favorites");
+        c.picker->reloadFavorites();
+        const QString keyUrl = "https://p.qpic.cn/fixture/12345678/one/0";
+        api.onFavoriteFaces({keyUrl.toStdString(), keyUrl.toStdString(), "file:///tmp/ignored"},
+                            {});
+        check(c.picker->grid->count() == 1 && syncs == 3, "favorite list did not validate sources");
+        c.picker->received(keyUrl, gif);
+        c.editor->setPlainText("不应一起发送");
+        c.current->attachment = "unsent.txt";
+        const auto before = c.current->messages.size();
+        QTest::qWait(40);
+        const auto favoriteTile = c.picker->grid->visualItemRect(c.picker->grid->item(0));
+        QTest::mouseClick(c.picker->grid->viewport(), Qt::LeftButton, {}, favoriteTile.center());
+        check(c.current->messages.size() == before + 1 &&
+                  c.movies.contains("m" + QString::number(c.serial)),
+              "favorite did not send immediately");
+        check(c.editor->toPlainText() == "不应一起发送" && c.current->attachment == "unsent.txt" &&
+                  c.current->image.isNull(),
+              "favorite altered draft");
+        const auto &sentItems = c.current->messages;
+        check(std::any_of(sentItems.begin(), sentItems.end(),
+                          [&](const auto &msg) {
+                              return msg.uiId == c.serial && msg.pending && msg.text == "[图片]" &&
+                                     msg.kind == qq::MediaKind::Image;
+                          }),
+              "favorite leaked caption");
+        c.picker->originals.remove(keyUrl);
+        c.picker->pending.insert(keyUrl);
         c.picker->pick(c.picker->grid->item(0));
-        check(c.current->attachment == motion.fileName(), "favorite not staged");
-        c.submit();
-        check(c.movies.contains("m" + QString::number(c.serial)), "animated jpg lost GIF data");
-        c.picker->showPack(3);
-        check(c.picker->grid->count() == 1, "pack item missing");
+        check(c.current->messages.size() == before + 1, "sent before download");
+        c.picker->received(keyUrl, gif);
+        check(c.current->messages.size() == before + 2, "downloaded sticker did not send");
+        auto delayed = c.picker->prepareFavorite();
+        c.select(&c.chats.at({101, 166}));
+        check(!delayed(gif), "delayed favorite sent to different chat");
+        // A single direct sticker can be echoed before or after its send receipt.
+        const auto initial = c.current->messages.size();
+        auto sendSticker = [&] {
+            auto send = c.picker->prepareFavorite();
+            check(send && send(gif), "private sticker send failed");
+            const auto &messages = c.current->messages;
+            const auto it = std::find_if(messages.begin(), messages.end(),
+                                         [&](const auto &msg) { return msg.uiId == c.serial; });
+            check(it != messages.end() && it->random, "missing wire nonce");
+            return std::pair(it->uiId, it->random);
+        };
+        auto echo = [&](quint64 seq, quint64 random, quint64 ntSeq, bool history = false,
+                        quint64 sender = 12345678) {
+            api.onMessage(101, 166, sender, now, "", "", "[图片]", sender == 12345678, history,
+                          qq::MediaKind::Image, "https://example.invalid/image", {}, true, true,
+                          seq, {}, std::nullopt, {}, 0, {}, {}, {}, {}, {}, {}, seq + 9000, random,
+                          ntSeq, 0);
+        };
+        const auto [first, nonce1] = sendSticker();
+        api.onImageSent(101, 166, first, {701, 501});
+        echo(501, nonce1, 701);
+        echo(501, nonce1, 701, true);
+        check(c.current->messages.size() == initial + 1, "ack-first sticker duplicated");
+        const auto [secondSticker, nonce2] = sendSticker();
+        echo(502, nonce2, 702);
+        api.onImageSent(101, 166, secondSticker, {702, 0});
+        check(c.current->messages.size() == initial + 2,
+              "push-first sticker duplicated or real resend lost");
+        const auto [third, nonce3] = sendSticker();
+        echo(503, 0, 703, true);
+        api.onImageSent(101, 166, third, {703, 0});
+        check(c.current->messages.size() == initial + 3, "early history not reconciled");
+        const auto [fourth, nonce4] = sendSticker();
+        api.onImageSent(101, 166, fourth, {704, 0});
+        echo(504, 0, 704);
+        echo(505, nonce4, 704, false, 101);
+        check(c.current->messages.size() == initial + 5,
+              "private echo or peer sticker incorrectly merged");
+        c.redraw();
+        check(c.messages->count() == int(initial + 5), "duplicate bubbles after redraw");
+
+        c.select(&c.chats.at({100, 82}));
+        api.onGroupStatus(100, true, 20, 42);
+        check(!c.picker->prepareFavorite(), "muted favorite sent");
+        api.onGroupStatus(100, false, 20, 42);
+        c.setPicker(true, true);
+        c.picker->showPack(0);
+        check(c.picker->grid->count() == 2, "recent cloud sticker missing");
+        api.onFavoriteFaces({}, {});
+        check(c.picker->grid->count() == 1, "removed cloud sticker still present in recent");
         QTest::mouseClick(c.smile, Qt::LeftButton);
         check(!c.picker->isVisible(), "click did not close panel");
         api.onState(State::SignedOut, "账号已被强制下线");

@@ -419,14 +419,20 @@ void QqLoginApi::sendImage(std::uint64_t uin, const std::string &uid,
     wakeWorker();
 }
 
-void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
+std::uint32_t QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
                            const std::string &text,
                            std::vector<ImageSend> images, int type,
                            std::uint64_t localId,
                            std::optional<qq::ReplyQuote> reply,
                            std::vector<qq::MentionTarget> mentions)
 {
-    if (uin == 0 || images.empty() || (type == 166 && uid.empty())) return;
+    if (uin == 0 || images.empty() || (type == 166 && uid.empty())) return 0;
+    // Allocate the wire nonce before enqueueing so an early push can be matched.
+    std::uint32_t random = 0;
+    do {
+        const auto bytes = qq::crypto::randomBytes(sizeof(random));
+        std::memcpy(&random, bytes.data(), sizeof(random));
+    } while (!random);
     const std::lock_guard lock(outgoingMutex_);
     OutgoingMessage message;
     message.uin = uin;
@@ -436,11 +442,13 @@ void QqLoginApi::sendBatch(std::uint64_t uin, const std::string &uid,
     message.imageBatch = std::move(images);
     message.localId = localId;
     message.batchMessage = true;
+    message.imageRandom = random;
     message.reply = std::move(reply);
     message.mentions = std::move(mentions);
     message.queuedAt = std::chrono::steady_clock::now();
     outgoing_.push_back(std::move(message));
     wakeWorker();
+    return random;
 }
 
 void QqLoginApi::sendFile(std::uint64_t uin, const std::string &uid,
@@ -524,6 +532,16 @@ void QqLoginApi::recallMessage(
     wakeWorker();
 }
 
+void QqLoginApi::loadFavoriteFaces()
+{
+    if (state_ != State::Succeeded) {
+        if (onFavoriteFaces) onFavoriteFaces({}, "当前离线，请连接后重试");
+        return;
+    }
+    favoritesRequested_ = true;
+    wakeWorker();
+}
+
 void QqLoginApi::watchGroup(std::uint64_t group)
 {
     if (watchedGroup_.exchange(group) != group) wakeWorker();
@@ -600,6 +618,10 @@ void QqLoginApi::readEvents()
             setState(State::SignedOut, fields.size() > 1 && fields[1] == "kick"
                 ? "账号已被强制下线，可能已在其他设备登录"
                 : "无法恢复会话，请重新扫码登录");
+        } else if (kind == "favorites" && fields.size() >= 2 && onFavoriteFaces) {
+            std::vector<std::string> urls;
+            for (std::size_t i = 2; i < fields.size(); ++i) urls.emplace_back(fields[i]);
+            onFavoriteFaces(std::move(urls), std::string(fields[1]));
         } else if (kind == "logged_in") {
             setState(State::Succeeded, "已登录");
             if (onLogin) {
@@ -608,10 +630,6 @@ void QqLoginApi::readEvents()
                 if (fields.size() >= 3) {
                     payload += "\t";
                     payload += fields[2];
-                }
-                if (fields.size() >= 4) {
-                    payload += "\t";
-                    payload += fields[3];
                 }
                 onLogin(payload);
             }
@@ -847,14 +865,15 @@ void QqLoginApi::readEvents()
                     std::string(fields[3]));
             } catch (const std::exception &) {
             }
-        } else if (kind == "image_sent" && fields.size() >= 5) {
+        } else if (kind == "image_sent" && fields.size() == 6) {
             try {
                 if (onImageSent) {
                     onImageSent(
                         std::stoull(std::string(fields[1])),
                         std::stoi(std::string(fields[2])),
                         std::stoull(std::string(fields[3])),
-                        std::stoull(std::string(fields[4])));
+                        qq::ImageReceipt{std::stoull(std::string(fields[4])),
+                                         std::stoull(std::string(fields[5]))});
                 }
             } catch (const std::exception &) {
             }
@@ -1028,8 +1047,7 @@ void QqLoginApi::enterOnline(std::uint64_t uin)
     }
     saveSession();
     emitEvent("logged_in\tuin=" + std::to_string(uin)
-              + "\tdevice=" + cleanField(session_->state().deviceName)
-              + "\tuid=" + cleanField(session_->state().uid));
+              + "\tdevice=" + cleanField(session_->state().deviceName));
     syncContacts();
     int attempt = 0;
     for (;;) {
@@ -1180,6 +1198,16 @@ void QqLoginApi::messageLoop()
         }
         eventfd_t wakeCount{};
         while (::eventfd_read(workerWakeFd_, &wakeCount) < 0 && errno == EINTR) {}
+        if (favoritesRequested_.exchange(false)) {
+            try {
+                std::string event = "favorites\t";
+                for (const auto &url : session_->fetchFavoriteFaces()) event += "\t" + url;
+                emitEvent(event);
+            } catch (const std::exception &) {
+                emitEvent("favorites\t收藏同步失败，请稍后重试");
+                if (!session_->isOpen()) break;
+            }
+        }
         const auto group = watchedGroup_.load();
         if (group && (group != lastGroup || Clock::now() >= nextGroupCheck)) {
             nextGroupCheck = Clock::now() + std::chrono::seconds(30);
@@ -1288,8 +1316,9 @@ void QqLoginApi::messageLoop()
                 const auto upload = pendingBatch->future.get();
                 requireWritable(pendingBatch->message);
                 const auto uploadedAt = Clock::now();
-                const std::uint64_t sequence =
+                const auto receipt =
                     session_->sendPreparedBatchMessage(
+                        pendingBatch->message.imageRandom,
                         pendingBatch->message.uin, pendingBatch->message.uid,
                         pendingBatch->message.text, upload,
                         pendingBatch->message.type,
@@ -1306,7 +1335,8 @@ void QqLoginApi::messageLoop()
                     "image_sent\t" + std::to_string(pendingBatch->message.uin)
                     + "\t" + std::to_string(pendingBatch->message.type)
                     + "\t" + std::to_string(pendingBatch->message.localId)
-                    + "\t" + std::to_string(sequence));
+                    + "\t" + std::to_string(receipt.sequence)
+                    + "\t" + std::to_string(receipt.alternate));
             } catch (const std::exception &error) {
                 emitEvent(
                     "image_send_error\t"
@@ -1397,7 +1427,7 @@ void QqLoginApi::messageLoop()
                               + std::to_string(outgoing.uin) + "\t"
                               + std::to_string(outgoing.type) + "\t"
                               + std::to_string(outgoing.localId) + "\t"
-                              + std::to_string(sequence));
+                              + std::to_string(sequence) + "\t0");
                 } else if (outgoing.type == 82) {
                     sentSequence = session_->sendGroupTextMessage(
                         outgoing.uin, outgoing.text, outgoing.reply,
