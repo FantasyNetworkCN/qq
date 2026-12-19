@@ -230,6 +230,8 @@ private:
         std::optional<qq::ReplyQuote> reply;
         std::chrono::steady_clock::time_point queuedAt;
     };
+    friend struct ClientTest;
+    bool takeOutgoing(OutgoingMessage &out, bool fileBusy, bool imageBusy);
     std::mutex outgoingMutex_;
     std::deque<OutgoingMessage> outgoing_;
     struct HistoryRequest

@@ -2363,10 +2363,12 @@ Bytes buildSendTextPayload(std::uint64_t peerUin, const std::string &peerUid,
 
 Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
                        const std::string &path, const Bytes &body,
-                       Session *session)
+                       Session *session, TcpSocket *connection = nullptr)
 {
-    qq::TcpSocket socket;
-    if (!socket.connect(host, port, 15000)) return {};
+    TcpSocket local;
+    auto &socket = connection ? *connection : local;
+    if (socket.isOpen() && socket.waitReadable(0)) socket.close();
+    if (!socket.isOpen() && !socket.connect(host, port, 15000)) return {};
     const std::string request =
         "POST " + path + " HTTP/1.1\r\n"
         "Host: " + host + ":" + std::to_string(port) + "\r\n"
@@ -2374,7 +2376,7 @@ Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
         "Accept: */*\r\n"
         "Content-Type: application/octet-stream\r\n"
         "Content-Length: " + std::to_string(body.size()) + "\r\n"
-        "Connection: close\r\n\r\n";
+        + (connection ? "Connection: keep-alive\r\n\r\n" : "Connection: close\r\n\r\n");
     Bytes payload(request.begin(), request.end());
     payload.insert(payload.end(), body.begin(), body.end());
     if (!socket.writeAll(payload)) return {};
@@ -2384,6 +2386,7 @@ Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
     std::optional<std::size_t> contentLength;
     bool chunked = false;
     bool complete = false;
+    bool persistent = false;
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds(30);
     for (;;) {
@@ -2413,6 +2416,8 @@ Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
                                return static_cast<char>(std::tolower(character));
                            });
             if (headers.find(" 200 ") == std::string::npos) return {};
+            persistent = headers.starts_with("http/1.1 ")
+                && headers.find("\r\nconnection: close") == std::string::npos;
             chunked = headers.find("transfer-encoding: chunked") != std::string::npos;
             const auto lengthHeader = headers.find("\r\ncontent-length:");
             if (!chunked && lengthHeader != std::string::npos) {
@@ -2469,6 +2474,8 @@ Bytes httpPostInsecure(const std::string &host, std::uint16_t port,
         }
     }
     if (!complete || bodyOffset == 0) return {};
+    // Reuse only an explicitly framed HTTP/1.1 response, never a close-delimited body.
+    if (connection && (!persistent || !contentLength || chunked)) socket.close();
     Bytes result(response.begin() + bodyOffset, response.end());
     if (chunked) result = decodeChunkedBody(result);
     return result;
@@ -4949,25 +4956,34 @@ void uploadFileData(
         if (progress) progress(file.size);
         return;
     }
+    // Independent HTTP streams share only the read-only file and accounting.
+    const std::uint64_t chunkSize = file.group ? 1024 * 1024 : 32 * 1024;
+    const std::uint64_t chunks = file.size ? 1 + (file.size - 1) / chunkSize : 1;
+    struct Lane {
+        TcpSocket socket;
+        std::size_t endpoint = 0;
+    };
+    std::array<Lane, 4> lanes;
+    std::atomic_bool stopped{false};
+    const auto path = "/cgi-bin/httpconn?htcmd=0x6FF0087&uin=" + std::to_string(file.selfUin);
     std::ifstream input(file.path, std::ios::binary);
     if (!input) throw std::runtime_error("无法读取待发送文件");
-    const std::size_t chunkSize = file.group ? 1024 * 1024 : 32 * 1024;
-    std::uint64_t offset = 0;
-    std::uint32_t sequence = 0;
-    std::size_t endpointIndex = 0;
-    do {
-        if (cancelled && cancelled()) throw std::runtime_error("已取消发送");
-        const auto length = static_cast<std::size_t>(
-            std::min<std::uint64_t>(chunkSize, file.size - offset));
+    std::mutex inputMutex;
+    const auto post = [&](Lane &lane, std::uint64_t index) {
+        const auto offset = index * chunkSize;
+        const auto length = static_cast<std::size_t>(std::min(chunkSize, file.size - offset));
         Bytes chunk(length);
-        if (length && !input.read(reinterpret_cast<char *>(chunk.data()), length)) {
-            throw std::runtime_error("文件读取失败");
+        {
+            const std::lock_guard lock(inputMutex);
+            if (!input.seekg(offset)
+                || (length && !input.read(reinterpret_cast<char *>(chunk.data()), length)))
+                throw std::runtime_error("文件读取失败");
         }
         BinaryWriter base;
         writeProtoUInt(base, 1, 1);
         writeProtoString(base, 2, std::to_string(file.selfUin));
         writeProtoString(base, 3, "PicUp.DataUp");
-        writeProtoUInt(base, 4, ++sequence);
+        writeProtoUInt(base, 4, index + 1);
         writeProtoUInt(base, 5, 0);
         writeProtoUInt(base, 6, file.appId);
         writeProtoUInt(base, 7, 16);
@@ -4999,29 +5015,94 @@ void uploadFileData(
         frame.writeBytes(head.data());
         frame.writeBytes(chunk);
         frame.writeU8(0x29);
-        debugDump("file-chunk-request", frame.data());
+        const auto candidates = file.hosts.empty() ? 1 : file.hosts.size();
+        const auto attempts = std::min<std::size_t>(candidates, 4);
         Bytes response;
-        const std::size_t candidates = file.hosts.empty() ? 1 : file.hosts.size();
-        const std::size_t attempts = std::min<std::size_t>(candidates, 4);
         for (std::size_t attempt = 0; attempt < attempts; ++attempt) {
-            const std::string &host = file.hosts.empty()
-                ? file.host : file.hosts[endpointIndex % file.hosts.size()];
-            const std::uint16_t port = file.ports.empty()
-                ? file.port : file.ports[endpointIndex % file.ports.size()];
-            response = httpPostInsecure(
-                host, port,
-                "/cgi-bin/httpconn?htcmd=0x6FF0087&uin=" + std::to_string(file.selfUin),
-                frame.data(), nullptr);
+            const auto &host = file.hosts.empty()
+                ? file.host : file.hosts[lane.endpoint % file.hosts.size()];
+            const auto port = file.ports.empty()
+                ? file.port : file.ports[lane.endpoint % file.ports.size()];
+            const bool reused = lane.socket.isOpen();
+            response = httpPostInsecure(host, port, path, frame.data(), nullptr,
+                                        file.group ? nullptr : &lane.socket);
             if (!response.empty()) break;
-            ++endpointIndex;
+            lane.socket.close();
+            // A peer may silently expire an idle keep-alive connection.
+            if (reused && !stopped) {
+                response = httpPostInsecure(host, port, path, frame.data(), nullptr, &lane.socket);
+                if (!response.empty()) break;
+                lane.socket.close();
+            }
+            ++lane.endpoint;
         }
-        debugDump("file-chunk-response", response);
         checkFileChunkResponse(response);
-        offset += length;
-        if (progress) progress(offset);
-    } while (offset < file.size);
+    };
+
+    std::uint64_t confirmed = 0;
+    const auto acknowledge = [&](std::uint64_t index) {
+        confirmed += std::min<std::uint64_t>(chunkSize, file.size - index * chunkSize);
+        if (progress) progress(confirmed);
+    };
+    const auto serial = [&](std::uint64_t index) {
+        if (cancelled && cancelled()) throw std::runtime_error("已取消发送");
+        post(lanes[0], index);
+        acknowledge(index);
+    };
+    // Establish the upload on the first chunk. The last chunk can trigger
+    // finalization, so it must never overtake any unacknowledged data.
+    serial(0);
+    if (chunks > 3 && !file.group) {
+        std::mutex guard;
+        std::uint64_t next = 1;
+        std::vector<std::uint64_t> retry;
+        const auto worker = [&](Lane &lane) {
+            for (;;) {
+                std::uint64_t index;
+                {
+                    std::lock_guard lock(guard);
+                    if (stopped || next >= chunks - 1) return;
+                    if (cancelled && cancelled()) {
+                        stopped = true;
+                        throw std::runtime_error("已取消发送");
+                    }
+                    index = next++;
+                }
+                try {
+                    post(lane, index);
+                } catch (const std::exception &) {
+                    // Stop scheduling new work. Drain other in-flight requests,
+                    // then retry only unconfirmed chunks serially and in order.
+                    std::lock_guard lock(guard);
+                    stopped = true;
+                    retry.push_back(index);
+                    return;
+                }
+                std::lock_guard lock(guard);
+                acknowledge(index);
+            }
+        };
+        std::vector<std::future<void>> workers;
+        for (std::size_t i = 1; i < std::min<std::uint64_t>(chunks - 2, lanes.size()); ++i)
+            workers.push_back(std::async(std::launch::async, worker, std::ref(lanes[i])));
+        worker(lanes[0]);
+        for (auto &task : workers) task.get();
+        for (std::size_t i = 1; i < lanes.size(); ++i) lanes[i].socket.close();
+        if (!retry.empty()) {
+            lanes[0].socket.close();
+            stopped = false;
+            std::sort(retry.begin(), retry.end());
+            for (const auto index : retry) serial(index);
+            for (; next < chunks - 1; ++next) serial(next);
+        }
+    } else {
+        for (std::uint64_t i = 1; i + 1 < chunks; ++i) serial(i);
+    }
+    if (chunks > 1) serial(chunks - 1);
     if (::stat(file.path.c_str(), &info) != 0
         || static_cast<std::uint64_t>(info.st_size) != file.size
+        || static_cast<std::uint64_t>(info.st_dev) != file.device
+        || static_cast<std::uint64_t>(info.st_ino) != file.inode
         || info.st_mtim.tv_sec * 1000000000LL + info.st_mtim.tv_nsec
             != file.modified) {
         throw std::runtime_error("上传期间文件已被修改，请重新选择");

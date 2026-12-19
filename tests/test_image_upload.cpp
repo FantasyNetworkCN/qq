@@ -142,6 +142,34 @@ void testFileHashing()
             "missing file must fail before starting an upload");
 }
 
+void testLoopbackUpload()
+{
+    const char *fixture = std::getenv("QQ_UPLOAD_FIXTURE");
+    const char *port = std::getenv("QQ_UPLOAD_TEST_PORT");
+    if (!fixture || !port) return;
+    auto file = hashUploadFile(fixture);
+    file.host = "127.0.0.1";
+    file.port = static_cast<std::uint16_t>(std::stoi(port));
+    file.selfUin = 123;
+    file.group = std::getenv("QQ_UPLOAD_TEST_GROUP") != nullptr;
+    const bool cancel = std::getenv("QQ_UPLOAD_TEST_CANCEL") != nullptr;
+    std::uint64_t previous = 0;
+    std::size_t callbacks = 0;
+    try {
+        uploadFileData(file, [&](std::uint64_t bytes) {
+            require(bytes > previous && bytes <= file.size, "non-monotonic upload progress");
+            previous = bytes;
+            ++callbacks;
+        }, [&] { return cancel && callbacks >= 2; });
+    } catch (const std::runtime_error &e) {
+        if (cancel && std::string_view(e.what()) == "已取消发送" && previous < file.size) return;
+        throw;
+    }
+    const auto chunk = file.group ? 1024 * 1024 : 32 * 1024;
+    require(!cancel && previous == file.size && callbacks == (file.size + chunk - 1) / chunk,
+            "incorrect final upload progress");
+}
+
 void testFileUploadAcknowledgements()
 {
     const auto expectError = [](const auto &action, std::string_view expected) {
@@ -195,6 +223,10 @@ void testFileUploadAcknowledgements()
 int main()
 {
     try {
+        if (std::getenv("QQ_UPLOAD_TEST_PORT")) {
+            testLoopbackUpload();
+            return 0;
+        }
         testUploadSignature();
         testImageElements();
         testBatchMentions();

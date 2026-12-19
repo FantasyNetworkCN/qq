@@ -1154,6 +1154,23 @@ void QqLoginApi::syncContacts()
     }
 }
 
+bool QqLoginApi::takeOutgoing(OutgoingMessage &out, bool fileBusy, bool imageBusy)
+{
+    // The file and image futures are independent. Skip only a busy upload
+    // kind, preserving FIFO within each kind and keeping text dispatchable.
+    const std::lock_guard lock(outgoingMutex_);
+    const auto next = std::find_if(outgoing_.begin(), outgoing_.end(),
+        [fileBusy, imageBusy](const OutgoingMessage &message) {
+            if (message.fileMessage) return !fileBusy;
+            if (message.batchMessage || message.imageMessage) return !imageBusy;
+            return true;
+        });
+    if (next == outgoing_.end()) return false;
+    out = std::move(*next);
+    outgoing_.erase(next);
+    return true;
+}
+
 void QqLoginApi::messageLoop()
 {
     using Clock = std::chrono::steady_clock;
@@ -1257,8 +1274,9 @@ void QqLoginApi::messageLoop()
                         std::launch::async, [this, file, localId]() mutable {
                             const auto started = Clock::now();
                             auto lastReport = started;
+                            std::deque<std::pair<Clock::time_point, std::uint64_t>> samples{{started, 0}};
                             qq::wtlogin::uploadFileData(
-                                file, [this, localId, &file, &started,
+                                file, [this, localId, &file, &samples,
                                        &lastReport](std::uint64_t bytes) {
                                     const auto now = Clock::now();
                                     if (bytes != file.size
@@ -1267,12 +1285,12 @@ void QqLoginApi::messageLoop()
                                         return;
                                     }
                                     lastReport = now;
-                                    const double elapsed =
-                                        std::chrono::duration<double>(
-                                            now - started).count();
-                                    const double speed = elapsed > 0
-                                        ? static_cast<double>(bytes) / elapsed
-                                        : 0;
+                                    while (samples.size() > 1 && now - samples[1].first >= std::chrono::seconds(2))
+                                        samples.pop_front();
+                                    const auto [since, previous] = samples.front();
+                                    const double elapsed = std::chrono::duration<double>(now - since).count();
+                                    const double speed = elapsed > 0 ? (bytes - previous) / elapsed : 0;
+                                    samples.emplace_back(now, bytes);
                                     emitEvent(
                                         "file_progress\t"
                                         + std::to_string(localId) + "\t"
@@ -1359,25 +1377,8 @@ void QqLoginApi::messageLoop()
             pendingBatch.reset();
         }
         OutgoingMessage outgoing;
-        bool hasOutgoing = false;
-        {
-            const std::lock_guard lock(outgoingMutex_);
-            if (!outgoing_.empty()) {
-                auto selected = outgoing_.begin();
-                if (pendingBatch || pendingFile) {
-                    selected = std::find_if(
-                        outgoing_.begin(), outgoing_.end(),
-                        [](const OutgoingMessage &message) {
-                            return !message.batchMessage && !message.fileMessage;
-                        });
-                }
-                if (selected != outgoing_.end()) {
-                    outgoing = std::move(*selected);
-                    outgoing_.erase(selected);
-                    hasOutgoing = true;
-                }
-            }
-        }
+        const bool hasOutgoing = takeOutgoing(outgoing, pendingFile.has_value(),
+                                              pendingBatch.has_value());
         if (hasOutgoing) {
             try {
                 requireWritable(outgoing);

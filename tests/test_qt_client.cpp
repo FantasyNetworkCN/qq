@@ -22,8 +22,27 @@ struct ClientTest {
         if (!ok)
             throw std::runtime_error(message);
     }
+    static void testUploadScheduling()
+    {
+        QqLoginApi api;
+        QqLoginApi::OutgoingMessage next;
+        api.sendFile(102, "", "first.zip", 82, 1);
+        api.sendFile(102, "", "second.zip", 82, 2);
+        api.sendBatch(102, "", "", {{{1}, 1, 1, 1001}}, 82, 3);
+        api.sendBatch(101, "u_peer", "", {{{2}, 1, 1, 2000}}, 166, 4);
+        api.sendMessage(102, "", "text", 82);
+        check(api.takeOutgoing(next, false, false) && next.localId == 1, "first file skipped");
+        check(api.takeOutgoing(next, true, false) && next.batchMessage && next.localId == 3,
+              "uploading file blocked photo behind queued file");
+        check(api.takeOutgoing(next, true, true) && next.text == "text", "uploads blocked text");
+        check(!api.takeOutgoing(next, true, true), "busy upload was overwritten");
+        check(api.takeOutgoing(next, true, false) && next.localId == 4, "file blocked sticker");
+        check(api.takeOutgoing(next, false, true) && next.localId == 2, "image blocked file");
+        check(!api.takeOutgoing(next, false, false), "duplicate dispatch");
+    }
     static void run()
     {
+        testUploadScheduling();
         Client c;
         c.show();
         QTest::qWait(40);
@@ -399,8 +418,21 @@ struct ClientTest {
               "raw file was converted to a photo");
         api.onFileProgress(upload, 32, 64, 128, 3, {});
         check(c.tasks[upload].bytes == 32 && c.tasks[upload].active(), "upload progress missing");
+        c.stage(&attachment);
+        check(!c.asFile->isChecked() && c.send->isEnabled(), "file mode persisted for next photo");
+        c.submit();
+        const auto photoId = c.serial;
+        check(photoId != upload && c.tasks[upload].active(), "photo displaced active file");
+        api.onImageSent(102, 82, photoId, {200, 0});
+        const auto &timeline = c.current->messages;
+        check(std::any_of(timeline.begin(), timeline.end(), [photoId](const auto &m) {
+                  return m.uiId == photoId && m.kind == qq::MediaKind::Image && !m.pending;
+              }) && c.tasks[upload].active(), "photo receipt changed pending file");
         api.onFileSent(upload, 102, 82, "原图.png", 64, "id", "uuid", "hash", "md5", 201);
-        check(c.tasks[upload].state == Transfer::State::Completed && !sent->pending,
+        check(c.tasks[upload].state == Transfer::State::Completed &&
+                  std::any_of(timeline.begin(), timeline.end(), [upload](const auto &m) {
+                      return m.uiId == upload && !m.pending;
+                  }),
               "upload receipt missing");
         // The whole horizontal strip is a reply target, not just the bubble.
         if (c.gallery)
