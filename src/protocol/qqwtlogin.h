@@ -278,6 +278,7 @@ public:
     bool registerOnline(std::string &message);
     std::vector<ChatContact> fetchChatContacts();
     std::vector<ChatGroup> fetchChatGroups();
+    std::string fetchNickname(std::uint64_t uin);
     GroupStatus fetchGroupStatus(std::uint64_t group);
     static GroupStatus parseGroupStatus(const std::vector<std::uint8_t> &response,
                                         std::uint64_t group);

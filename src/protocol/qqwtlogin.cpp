@@ -2712,7 +2712,7 @@ struct PreparedImageUpload
 };
 
 Bytes buildOidbEnvelope(std::uint32_t command, std::uint32_t service,
-                        const Bytes &body)
+                        const Bytes &body, bool byUin = false)
 {
     BinaryWriter oidb;
     writeProtoUInt(oidb, 1, command);
@@ -2720,7 +2720,7 @@ Bytes buildOidbEnvelope(std::uint32_t command, std::uint32_t service,
     writeProtoUInt(oidb, 3, 0);
     writeProtoMessage(oidb, 4, body);
     writeProtoString(oidb, 5, "");
-    writeProtoUInt(oidb, 12, 0);
+    writeProtoUInt(oidb, 12, byUin ? 1 : 0);
     return oidb.take();
 }
 
@@ -3748,6 +3748,33 @@ GroupStatus Session::parseGroupStatus(const Bytes &response, std::uint64_t group
         }
     }
     throw std::runtime_error("missing group status");
+}
+
+std::string Session::fetchNickname(std::uint64_t uin)
+{
+    if (!uin) return {};
+    BinaryWriter key, request;
+    writeProtoUInt(key, 1, 20002); // nickname only
+    writeProtoUInt(request, 1, uin);
+    writeProtoMessage(request, 3, key.data());
+    const auto response = requestService("OidbSvcTrpcTcp.0xfe1_2",
+        buildOidbEnvelope(0xfe1, 2, request.data(), true));
+    if (readProtoUIntAt(response, std::array{3}).value_or(0)) return {};
+    for (const auto &body : readProtoMessages(response, 4)) {
+        for (const auto &profile : readProtoMessages(body, 1)) {
+            if (readProtoUIntAt(profile, std::array{3}).value_or(uin) != uin) continue;
+            for (const auto &properties : readProtoMessages(profile, 2)) {
+                for (const auto &entry : readProtoMessages(properties, 2)) {
+                    if (readProtoUIntAt(entry, std::array{1}) != 20002) continue;
+                    auto name = readProtoStringAt(entry, std::array{2});
+                    if (name.empty() || name.size() > 512) continue;
+                    int rank = 0;
+                    return cleanChatName(std::move(name), uin, rank);
+                }
+            }
+        }
+    }
+    return {};
 }
 
 GroupStatus Session::fetchGroupStatus(std::uint64_t group)

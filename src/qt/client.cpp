@@ -933,8 +933,10 @@ void Client::updateState(State next, QString text)
     notice->setVisible(!online);
     retry->setVisible(next == State::Offline);
     account->setText(QString::number(self) + "\n" + (online ? QString("在线") : text));
-    if (online)
+    if (online) {
+        if (current) resolveName(*current, {}, true);
         load();
+    }
     if (next == State::Offline)
         notifications.notify("QQ 连接中断", text.toStdString(), 0);
     updateComposer();
@@ -953,6 +955,31 @@ Client::Chat &Client::chat(Key key)
     }
     return c;
 }
+void Client::resolveName(Chat &c, const QString &candidate, bool prioritize)
+{
+    const auto peer = c.key.first;
+    if (c.isGroup()) {
+        if (!candidate.isEmpty() && contacts[c.key].second.isEmpty()) c.name = candidate;
+        return;
+    }
+    const auto number = QString::number(peer);
+    const auto usable = [&](const QString &value) {
+        const auto name = value.trimmed();
+        return !name.isEmpty() && name != number && name != "QQ " + number
+            && name != "QQ号 " + number && name != "QQ" + number;
+    };
+    const auto &contact = contacts[c.key].second;
+    if (usable(contact))
+        c.name = contact;
+    else if (!usable(c.name) && usable(candidate))
+        c.name = candidate.simplified();
+    if (usable(c.name) || !peer || !logged || state != State::Succeeded || c.nicknamePending ||
+        QDateTime::currentSecsSinceEpoch() < c.nicknameRetryAt)
+        return;
+    c.nicknamePending = true;
+    api.requestNickname(peer, prioritize);
+}
+
 void Client::bind()
 {
     api.onState = [this](State s, const std::string &text) { updateState(s, str(text)); };
@@ -972,12 +999,21 @@ void Client::bind()
         resize(1080, 720);
         updateState(State::Succeeded, "在线");
     };
+    api.onNickname = [this](Id id, const std::string &name) {
+        const auto it = chats.find({id, 166});
+        if (!logged || it == chats.end()) return;
+        auto &c = it->second;
+        c.nicknamePending = false;
+        c.nicknameRetryAt = QDateTime::currentSecsSinceEpoch() + 60;
+        resolveName(c, str(name));
+        schedule();
+    };
     api.onTemporaryPeer = [this](Id id, const std::string &name, const std::string &uid) {
         if (!id || id == self) return;
         auto &c = chat({id, 166});
         if (!contacts[c.key].first.empty()) return;
         c.temporary = true;
-        if (!name.empty()) c.name = str(name);
+        resolveName(c, str(name), current == &c);
         if (!uid.empty()) {
             c.uid = uid;
             byUid[uid] = id;
@@ -993,8 +1029,7 @@ void Client::bind()
         if (auto it = chats.find(k); it != chats.end()) {
             it->second.temporary = false;
             it->second.uid = uid;
-            if (!name.empty())
-                it->second.name = str(name);
+            resolveName(it->second, str(name));
             if (current == &it->second)
                 load();
             schedule();
@@ -1018,8 +1053,7 @@ void Client::bind()
         if (!id)
             return;
         auto &c = chat({id, type});
-        if (!name.empty() && contacts[c.key].second.isEmpty())
-            c.name = str(name);
+        resolveName(c, str(name));
         if (time >= c.time) {
             c.time = time;
             if (!last.empty())
@@ -1089,8 +1123,9 @@ void Client::bind()
         if (!id)
             return;
         auto &c = chat({id, type});
-        if (!name.empty() && contacts[c.key].second.isEmpty())
-            c.name = str(name);
+        const auto candidate = !c.isGroup() && !out && sender == id && !from.empty()
+            ? str(from) : str(name);
+        resolveName(c, candidate);
         if (kind == qq::MediaKind::Voice) {
             for (auto &existing : c.messages) {
                 if (existing.kind != kind ||
@@ -1306,6 +1341,8 @@ void Client::select(Chat *c)
         hint->hide();
     }
     c->unread = 0;
+    if (c->nicknamePending) api.prioritizeNickname(c->key.first);
+    else resolveName(*c, {}, true);
     load(History::Trigger::Reselect);
     schedule(true);
     updateComposer();

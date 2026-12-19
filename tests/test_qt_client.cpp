@@ -610,8 +610,9 @@ struct ClientTest {
         check(c.picker->grid->count() == 1, "removed cloud sticker still present in recent");
         QTest::mouseClick(c.smile, Qt::LeftButton);
         check(!c.picker->isVisible(), "click did not close panel");
-        api.onTemporaryPeer(333, "临时联系人", "u_temp");
-        api.onMessage(333, 166, 333, now, "临时联系人", "临时联系人", "临时会话测试", false,
+        api.onTemporaryPeer(333, "", "u_temp");
+        check(c.chats.at({333, 166}).nicknamePending, "missing name did not trigger lookup");
+        api.onMessage(333, 166, 333, now, "", "", "临时会话测试", false,
                       false, qq::MediaKind::NoMedia, {}, {}, false, false, 7, {}, std::nullopt, {},
                       0, {}, {}, {}, {}, {}, "u_temp", 77, 0, 0, 0);
         c.setFolder(3);
@@ -624,12 +625,19 @@ struct ClientTest {
         check(c.subtitle->text().contains("临时会话") && c.messages->count() == 1 &&
                   temp.history.state == Client::History::State::Loading,
               "temporary chat did not show message or request history");
+        api.onNickname(333, "小夏");
+        api.onRecent(333, 166, "QQ 333", "临时会话测试", now, 7, 0, false, false);
+        QTest::qWait(60);
+        check(c.title->text() == "小夏" && c.list->currentItem() &&
+                  c.list->currentItem()->data(Rows::Name).toString() == "小夏" && !temp.nicknamePending,
+              "nickname did not replace QQ number in both locations");
         capture("temporary");
-        api.onMessage(333, 166, 333, now, "临时联系人", "临时联系人", "临时会话测试", false,
+        api.onMessage(333, 166, 333, now, "", "", "临时会话测试", false,
                       true, qq::MediaKind::NoMedia, {}, {}, false, false, 7, {}, std::nullopt, {},
                       0, {}, {}, {}, {}, {}, "u_temp", 77, 0, 0, 0);
         api.onContact(333, "好友备注", "u_temp");
         api.onTemporaryPeer(333, "旧昵称", "u_temp");
+        api.onNickname(333, "迟到的昵称");
         check(!temp.temporary && temp.name == "好友备注" && temp.messages.size() == 1,
               "friend conversion lost or duplicated a temporary chat");
         api.onState(State::SignedOut, "账号已被强制下线");

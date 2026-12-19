@@ -74,6 +74,8 @@ class Client : public QWidget
         qint64 time = 0;
         int unread = 0, pin = -1, role = 0;
         bool temporary = false;
+        bool nicknamePending = false;
+        qint64 nicknameRetryAt = 0;
         bool muted = false, rolesRequested = false, asFile = false;
         qq::wtlogin::GroupStatus group;
         History history;
@@ -181,6 +183,7 @@ class Client : public QWidget
     void setFolder(int);
     void select(Chat *);
     Chat &chat(Key);
+    void resolveName(Chat &c, const QString &candidate = {}, bool prioritize = false);
     void load(History::Trigger trigger = History::Trigger::Automatic);
     void schedule(bool bottom = false);
     void redraw();

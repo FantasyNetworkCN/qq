@@ -542,6 +542,23 @@ void QqLoginApi::loadFavoriteFaces()
     wakeWorker();
 }
 
+void QqLoginApi::requestNickname(std::uint64_t uin, bool prioritize)
+{
+    if (!uin) return;
+    const std::lock_guard lock(nicknameMutex_);
+    if (prioritize) nicknameRequests_.push_front(uin);
+    else nicknameRequests_.push_back(uin);
+    wakeWorker();
+}
+
+void QqLoginApi::prioritizeNickname(std::uint64_t uin)
+{
+    const std::lock_guard lock(nicknameMutex_);
+    const auto it = std::find(nicknameRequests_.begin(), nicknameRequests_.end(), uin);
+    if (it != nicknameRequests_.end())
+        std::rotate(nicknameRequests_.begin(), it, std::next(it));
+}
+
 void QqLoginApi::watchGroup(std::uint64_t group)
 {
     if (watchedGroup_.exchange(group) != group) wakeWorker();
@@ -633,6 +650,9 @@ void QqLoginApi::readEvents()
                 }
                 onLogin(payload);
             }
+        } else if (kind == "nickname" && fields.size() == 3) {
+            if (onNickname) onNickname(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
+                                       decodeText(std::string(fields[2])));
         } else if (kind == "temporary_peer" && fields.size() == 4) {
             if (onTemporaryPeer) {
                 onTemporaryPeer(std::strtoull(std::string(fields[1]).c_str(), nullptr, 10),
@@ -1189,6 +1209,7 @@ void QqLoginApi::messageLoop()
     };
     std::uint64_t lastGroup = 0;
     auto nextGroupCheck = Clock::time_point::min();
+    auto nextNickname = Clock::time_point::min();
     auto nextHeartbeat = Clock::now() + std::chrono::seconds(30);
     while (session_->isOpen() && !stopRequested_ && !restartRequested_ && !cancelRequested_) {
         if (Clock::now() >= nextHeartbeat) {
@@ -1801,6 +1822,28 @@ void QqLoginApi::messageLoop()
             }
         }
 
+        // Let outgoing messages and history take precedence over missing names.
+        if (!hasOutgoing && !hasHistory && Clock::now() >= nextNickname) {
+            std::uint64_t peer = 0;
+            {
+                const std::lock_guard lock(nicknameMutex_);
+                if (!nicknameRequests_.empty()) {
+                    peer = nicknameRequests_.front();
+                    nicknameRequests_.pop_front();
+                }
+            }
+            if (peer) {
+                std::string nickname;
+                try {
+                    nickname = session_->fetchNickname(peer);
+                } catch (const std::exception &) {
+                    // Keep the conversation usable when the profile is unavailable.
+                }
+                emitEvent("nickname\t" + std::to_string(peer) + "\t" + encodeText(nickname));
+                nextNickname = Clock::now() + std::chrono::milliseconds(500);
+                if (!session_->isOpen()) break;
+            }
+        }
         std::string command;
         Bytes payload;
         try {

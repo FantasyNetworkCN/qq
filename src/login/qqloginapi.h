@@ -141,6 +141,9 @@ public:
                        std::uint64_t clientSequence);
     void loadFavoriteFaces();
     std::function<void(std::vector<std::string>, const std::string &)> onFavoriteFaces;
+    void requestNickname(std::uint64_t uin, bool prioritize);
+    void prioritizeNickname(std::uint64_t uin);
+    std::function<void(std::uint64_t, const std::string &)> onNickname;
     void watchGroup(std::uint64_t group);
     void loadGroupRoles(std::uint64_t groupUin);
     void shutdown();
@@ -294,6 +297,8 @@ private:
     std::unordered_set<std::uint64_t> mutedGroups_;
     std::unordered_set<std::uint64_t> managedGroups_;
     std::atomic<std::uint64_t> watchedGroup_{0};
+    std::mutex nicknameMutex_;
+    std::deque<std::uint64_t> nicknameRequests_;
     std::mutex groupRolesMutex_;
     std::deque<std::uint64_t> groupRoleRequests_;
     std::unordered_map<std::string, std::uint64_t> uinByUid_;

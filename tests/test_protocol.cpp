@@ -576,6 +576,24 @@ void testConnectionLifecycle()
     push(peer, "Faceroam.OpReq", {34, 5, 10, 3, 'a', 'b', 'c'});
     require(session.fetchFavoriteFaces() == std::vector<std::string>{"https://p.qpic.cn/qq_expression/123/abc/0"},
             "favorite service did not use current authenticated session");
+    auto nicknameResponse = [](std::uint64_t uin, int result) {
+        qq::BinaryWriter entry, properties, profile, body, envelope;
+        writeProtoUInt(entry, 1, 20002);
+        writeProtoString(entry, 2, "  小夏  ");
+        writeProtoMessage(properties, 2, entry.data());
+        writeProtoMessage(profile, 2, properties.data());
+        writeProtoUInt(profile, 3, uin);
+        writeProtoMessage(body, 1, profile.data());
+        writeProtoUInt(envelope, 3, result);
+        writeProtoMessage(envelope, 4, body.data());
+        return envelope.take();
+    };
+    push(peer, "OidbSvcTrpcTcp.0xfe1_2", nicknameResponse(333, 0));
+    require(session.fetchNickname(333) == "小夏", "missing temporary nickname");
+    push(peer, "OidbSvcTrpcTcp.0xfe1_2", nicknameResponse(444, 0));
+    require(session.fetchNickname(333).empty(), "wrong account nickname accepted");
+    push(peer, "OidbSvcTrpcTcp.0xfe1_2", nicknameResponse(333, 1));
+    require(session.fetchNickname(333).empty(), "rejected nickname applied");
     const std::string kick = "trpc.qq_new_tech.status_svc.StatusService.KickNT";
     push(peer, kick, {});
     requireThrows([&] { session.heartbeatSeconds(); }, "synchronous kick ignored");
